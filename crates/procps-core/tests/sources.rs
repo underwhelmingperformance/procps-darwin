@@ -36,7 +36,7 @@ const fn outcome<T>(field: &Field<T>) -> &'static str {
 /// has the outcomes of its three fields, the regions group the outcomes of
 /// the totals and the regions, and the descriptors group the outcomes of the
 /// count and the descriptors, separated by slashes.
-fn outcomes(process: &Process) -> [Option<String>; 7] {
+fn outcomes(process: &Process) -> [Option<String>; 8] {
     fn one<T>(field: Option<&Field<T>>) -> Option<String> {
         field.map(|field| outcome(field).to_owned())
     }
@@ -68,12 +68,13 @@ fn outcomes(process: &Process) -> [Option<String>; 7] {
             (count, descriptors) => Some(format!("{count:?} with {descriptors:?}")),
         },
         one(process.working_directory.as_ref()),
+        one(process.task_memory.as_ref()),
     ]
 }
 
 /// `outcomes` for a process in which every group has the outcome `kind`.
-fn every_group(kind: &str) -> [Option<String>; 7] {
-    let mut groups = [(); 7].map(|()| Some(kind.to_owned()));
+fn every_group(kind: &str) -> [Option<String>; 8] {
+    let mut groups = [(); 8].map(|()| Some(kind.to_owned()));
     groups[2] = Some(format!("{kind}/{kind}/{kind}"));
     groups[4] = Some(format!("{kind}/{kind}"));
     groups[5] = Some(format!("{kind}/{kind}"));
@@ -103,6 +104,7 @@ fn fixture_process(pid: i32) -> Result<Process, darwin_proc::Error> {
             resources: Field::Denied,
             counters: Field::Denied,
         }),
+        task_memory: Some(Field::Denied),
         threads: Some(Field::Available(Vec::new())),
         working_directory: Some(Field::Available(PathBuf::from("/"))),
         ..Process::from_identity(info, Field::Unsupported, Field::Available(Pid::from(pid)))
@@ -158,6 +160,7 @@ fn a_fixture_leaves_out_the_groups_that_the_request_did_not_ask_for()
             None,
             None,
             Some("unsupported/unsupported".to_owned()),
+            None,
             None,
             None,
         ]]
@@ -293,7 +296,7 @@ fn a_default_snapshot_lists_every_process_with_only_its_identity()
 
     assert_eq!(
         (this_process, ascending, snapshot.system.is_some()),
-        (Some([const { None }; 7]), true, false)
+        (Some([const { None }; 8]), true, false)
     );
 
     Ok(())
@@ -473,6 +476,7 @@ fn a_fixture_reports_a_requested_group_that_it_lacks_as_unsupported()
             Some("unsupported".to_owned()),
             None,
             Some("unsupported/unsupported/unsupported".to_owned()),
+            None,
             None,
             None,
             None,
