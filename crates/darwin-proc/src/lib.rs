@@ -39,7 +39,7 @@ mod user;
 
 pub use arguments::{Arguments, MalformedArguments};
 pub use calendar::CalendarTime;
-pub use catch::{SignalResponse, catch_signals, unblock_signal};
+pub use catch::{SignalResponse, catch_signals, ignore_signal, unblock_signal};
 pub use error::{Call, Error};
 pub use info::{AccountingFlags, Credentials, ProcessFlags, ProcessInfo, Status, Terminal};
 pub use locale::{CaseFolding, Locale, decode_each_byte, set_locale};

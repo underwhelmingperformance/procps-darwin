@@ -197,6 +197,56 @@ pub fn unblock_signal(signal: libc::c_int) -> Result<(), Error> {
     Ok(())
 }
 
+/// Ignores `signal`, as `signal(signal, SIG_IGN)` does. A child that the
+/// caller creates with `fork` afterwards inherits the ignored disposition,
+/// but an API that spawns processes can reset the disposition before the
+/// child executes its program.
+///
+/// ```
+/// darwin_proc::ignore_signal(libc::SIGHUP)?;
+/// # Ok::<(), darwin_proc::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::Os`] with `EINVAL` for a signal number outside Darwin's
+/// range, or for `SIGKILL` or `SIGSTOP`, which a process cannot ignore, and
+/// with the error of `sigaction(2)` if it fails.
+pub fn ignore_signal(signal: libc::c_int) -> Result<(), Error> {
+    let error = |source| Error::Os {
+        call: Call::SignalAction,
+        source,
+    };
+
+    if index(signal).is_none() || signal == libc::SIGKILL || signal == libc::SIGSTOP {
+        return Err(error(io::Error::from_raw_os_error(libc::EINVAL)));
+    }
+
+    let mut empty = MaybeUninit::<libc::sigset_t>::uninit();
+
+    // SAFETY: `sigemptyset` initialises the set that `empty` points to.
+    unsafe {
+        libc::sigemptyset(empty.as_mut_ptr());
+    }
+
+    let action = libc::sigaction {
+        sa_sigaction: libc::SIG_IGN,
+        // SAFETY: `sigemptyset` initialised the set.
+        sa_mask: unsafe { empty.assume_init() },
+        sa_flags: 0,
+    };
+
+    // SAFETY: `action` is a valid `sigaction` that installs no handler, and
+    // the previous action is not requested, so the null pointer is allowed.
+    let result = unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
+
+    if result == -1 {
+        return Err(error(io::Error::last_os_error()));
+    }
+
+    Ok(())
+}
+
 /// [`catch_signals`], with `installer` to replace each signal's action.
 fn catch_with(
     responses: impl IntoIterator<Item = (libc::c_int, SignalResponse)>,
@@ -505,6 +555,38 @@ mod tests {
         assert_eq!(
             (refused, installer.steps),
             (vec![Some(libc::EINVAL), Some(libc::EINVAL)], Vec::new())
+        );
+    }
+
+    #[test]
+    fn an_ignored_signal_has_no_handler() {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        let ignored = super::ignore_signal(libc::SIGWINCH).is_ok();
+
+        // SAFETY: a null new action leaves the action unchanged, and
+        // `sigaction` writes the current action to `action`.
+        let handler = unsafe {
+            libc::sigaction(libc::SIGWINCH, std::ptr::null(), action.as_mut_ptr());
+            action.assume_init().sa_sigaction
+        };
+        let refused: Vec<Option<i32>> = [0, libc::SIGKILL, 32]
+            .into_iter()
+            .map(|signal| match super::ignore_signal(signal) {
+                Err(Error::Os {
+                    call: Call::SignalAction,
+                    source,
+                }) => source.raw_os_error(),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            (ignored, handler, refused),
+            (
+                true,
+                libc::SIG_IGN,
+                vec![Some(libc::EINVAL), Some(libc::EINVAL), Some(libc::EINVAL)]
+            )
         );
     }
 
