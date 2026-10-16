@@ -713,6 +713,10 @@ read-access check. For such a process, procps-ng shows `trs` as 0 and `drs` as
 the whole virtual size. Task 5.4 applies `Caller::may_read_private` to reproduce
 that output.
 
+The resident anonymous, resident file-backed and compressed memory from
+`task_info` with `TASK_VM_INFO` go to every user, as `RssAnon`, `RssFile` and
+`VmSwap` in `/proc/<pid>/status` do.
+
 The `PROC_PIDTASKINFO` counters go to every user. The faults, page-ins and
 context switches correspond to counts in `stat` and `status`. Linux has no
 per-process count of Mach messages or system calls, and those counts reveal no

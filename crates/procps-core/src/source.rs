@@ -214,6 +214,10 @@ impl LocalSource {
             });
         }
 
+        if request.wants(FieldGroup::TaskMemory) {
+            process.task_memory = Some(field(pid, pid.task_memory())?);
+        }
+
         if request.wants(FieldGroup::Threads) {
             process.threads = Some(field(pid, pid.threads())?);
         }

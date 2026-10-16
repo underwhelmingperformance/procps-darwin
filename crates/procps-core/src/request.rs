@@ -35,6 +35,9 @@ pub enum FieldGroup {
     FileDescriptors,
     /// The working directory.
     WorkingDirectory,
+    /// The resident anonymous and file-backed memory and the compressed
+    /// memory, from `task_info` with `TASK_VM_INFO`.
+    TaskMemory,
 }
 
 impl FieldGroup {
@@ -45,7 +48,7 @@ impl FieldGroup {
     ///
     /// assert_eq!(FieldGroup::ALL.first(), Some(&FieldGroup::Arguments));
     /// ```
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Arguments,
         Self::Environment,
         Self::Usage,
@@ -53,6 +56,7 @@ impl FieldGroup {
         Self::Regions,
         Self::FileDescriptors,
         Self::WorkingDirectory,
+        Self::TaskMemory,
     ];
 }
 

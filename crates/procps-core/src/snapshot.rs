@@ -11,7 +11,7 @@ use std::{
 
 use darwin_proc::{
     LoadAverage, Memory, Pid, ProcessInfo, ProcessorTicks, Region, ResourceCounters, ResourceUsage,
-    ShareMode, Swap, TaskInfo, TaskTotals, ThreadInfo,
+    ShareMode, Swap, TaskInfo, TaskMemory, TaskTotals, ThreadInfo,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,9 @@ pub struct Process {
     pub environment: Option<Field<Vec<OsString>>>,
     /// CPU time, memory and I/O.
     pub usage: Option<Usage>,
+    /// The memory by kind. The helper sends it to every user, as Linux shows
+    /// every user the sizes in `/proc/<pid>/status`.
+    pub task_memory: Option<Field<TaskMemory>>,
     /// The threads.
     pub threads: Option<Field<Vec<ThreadInfo>>>,
     /// The region totals. The helper sends them to every user.
@@ -101,6 +104,7 @@ impl Process {
             arguments: None,
             environment: None,
             usage: None,
+            task_memory: None,
             threads: None,
             region_totals: None,
             regions: None,
@@ -152,6 +156,11 @@ impl Process {
                 Field::Unsupported,
             ),
             usage: group(self.usage, wants(FieldGroup::Usage), unsupported),
+            task_memory: group(
+                self.task_memory,
+                wants(FieldGroup::TaskMemory),
+                Field::Unsupported,
+            ),
             threads: group(self.threads, wants(FieldGroup::Threads), Field::Unsupported),
             region_totals: group(
                 region_totals,
