@@ -9,12 +9,14 @@
 //! one command in that session, and records its exit status, standard output
 //! and standard error, and what happened to each fixture. The pids differ on
 //! every run, so the harness replaces each one with its name in braces before
-//! the output is compared or stored.
+//! the output is compared or stored. A scenario can also mask the parts of
+//! `top`'s output that differ between runs or between Linux and macOS.
 
 mod credentials;
 mod error;
 mod fixture;
 mod host;
+mod mask;
 mod outcome;
 mod pids;
 mod programs;

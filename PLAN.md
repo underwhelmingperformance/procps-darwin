@@ -425,10 +425,27 @@ copies cannot be hard links to the host: when a hard link to an executable file
 is deleted, macOS can kill a process that is starting from the same file under
 another name.
 
-Output that depends on processes outside the session, such as `ps -e`, bare `ps`
-and the summary area of `top`, cannot be checked this way; it belongs in
-`FixtureSource` tests, or in a later harness feature that keeps only the
-session's rows.
+Output that depends on processes outside the session, such as `ps -e` and bare
+`ps`, cannot be checked this way; it belongs in `FixtureSource` tests, or in a
+later harness feature that keeps only the session's rows.
+
+`top`'s summary area shows the time, the load and the system's processors and
+memory, and its memory and user columns differ between Linux and macOS. A
+scenario's `[mask]` table makes the session leader replace them on standard
+output before it masks the pids. `top-summary = "collapsed"` replaces each run
+of summary lines in a frame with one `[top summary]` line.
+`top-summary = "labels"` keeps only the labels of each line, such as `%Cpu(s):`
+and `MiB Mem :`, which show the layout that `-1` and `-E` choose. Both keep the
+line of task or thread counts. A scenario that selects only the session's
+processes can compare those counts, because the fixtures stay in the states that
+the scenario gives them. `top-columns` lists column headers, and each character
+of those columns becomes `*` in every row. A masked column's range starts one
+character after the end of the previous header and ends one character before the
+start of the next header. The headers do not mark the edges of the cells, so the
+range also covers the end of the previous cell when that cell's header is
+justified to the left, and the start of the next cell when that cell's header is
+justified to the right. The scenarios therefore mask only columns whose
+neighbours' values are no wider than their headers.
 
 The command's environment contains `PATH`, `HOME`, `LC_ALL=C` and `TZ=UTC`. A
 scenario's `[environment]` table adds other variables, such as
