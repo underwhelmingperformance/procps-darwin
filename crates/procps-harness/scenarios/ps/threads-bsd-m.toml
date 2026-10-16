@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "m lists each process and then its threads, with dashes for the columns of the other kind of row"
-command = ["ps", "m", "-o", "pid,tname,bsdtime,args", "-p", "{a1},{b1}"]
+command = ["ps", "m", "-p", "{a1},{b1}"]
 
 [[fixture]]
 name = "a1"

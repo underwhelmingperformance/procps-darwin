@@ -1,10 +1,10 @@
 status = 0
 stdout = """
-  PID NLWP COMMAND
-{a1}    3 harness-alpha
-{a1}    3 harness-alpha
-{a1}    3 harness-alpha
-{b1}    1 harness-beta
+  PID NLWP S COMMAND
+{a1}    3 S harness-alpha
+{a1}    3 S harness-alpha
+{a1}    3 S harness-alpha
+{b1}    1 S harness-beta
 """
 stderr = ""
 
