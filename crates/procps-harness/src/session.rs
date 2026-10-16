@@ -231,9 +231,11 @@ fn lead() -> Result<Report, Error> {
 
     names.extend([(COMMAND.to_owned(), command)]);
 
+    let mut outcome = Outcome::try_from(output)?;
+    outcome.stdout = request.scenario.mask.apply(&outcome.stdout);
     let outcome = Outcome {
         fixtures: fixtures.finish()?,
-        ..Outcome::try_from(output)?.masked(&names)
+        ..outcome.masked(&names)
     };
 
     Ok(Report::Finished { outcome })

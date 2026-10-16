@@ -212,6 +212,13 @@ exporter.
   option. Scenarios then run in parallel without seeing each other's fixtures.
   Generation rejects a scenario whose outcome changes when processes with the
   fixtures' names run outside the session.
+- `top`'s summary area, and some of its columns, differ between runs or between
+  Linux and macOS. A `top` scenario masks them with a `[mask]` table.
+  `top-summary = "collapsed"` replaces each run of summary lines with one line,
+  and `top-summary = "labels"` keeps only their labels. Both keep the line of
+  task counts, so a `top` scenario's fixtures must stay in the states that it
+  gives them. `top-columns` lists the columns whose cells become `*`. `PLAN.md`
+  describes the range that a masked column covers.
 - A scenario's command must not stop the session leader. The harness reports a
   stop that it sees, but it can miss a stop that a `SIGCONT` undoes at once, and
   the outcome then depends on timing.

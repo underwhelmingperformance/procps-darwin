@@ -13,7 +13,7 @@ use std::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, pids::PidNames, signal};
+use crate::{Error, mask::Mask, pids::PidNames, signal};
 
 /// The name of the session leader's pid in commands and masked output.
 pub(crate) const SESSION: &str = "session";
@@ -141,6 +141,9 @@ pub struct Scenario {
     /// harness's value. The leader sets `LC_ALL=C` only if the table sets no
     /// locale variable.
     pub(crate) environment: BTreeMap<String, String>,
+    /// The parts of `top`'s output that change between runs or systems, which
+    /// the session leader replaces before it masks the pids.
+    pub(crate) mask: Mask,
 }
 
 impl Scenario {
@@ -193,6 +196,8 @@ pub(crate) struct ScenarioDocument {
     fixtures: Vec<FixtureSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     environment: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Mask::is_empty")]
+    mask: Mask,
 }
 
 /// Why a scenario file is not a valid scenario.
@@ -233,6 +238,8 @@ pub(crate) enum ScenarioError {
          prefix, such as SIGHUP"
     )]
     Catch { fixture: String, signal: String },
+    #[error("the masked column {0:?} must be one column header, without spaces")]
+    MaskedColumn(String),
 }
 
 /// Checks that `name` and `value` can be a variable in an environment.
@@ -276,6 +283,10 @@ impl TryFrom<ScenarioDocument> for Scenario {
             if name == "TZ" && !is_time_zone(value) {
                 return Err(ScenarioError::TimeZone(value.clone()));
             }
+        }
+
+        if let Some(column) = document.mask.invalid_column() {
+            return Err(ScenarioError::MaskedColumn(column.to_owned()));
         }
 
         let mut names = HashSet::from([SESSION]);
@@ -344,6 +355,7 @@ impl TryFrom<ScenarioDocument> for Scenario {
             command,
             fixtures: document.fixtures,
             environment: document.environment,
+            mask: document.mask,
         })
     }
 }
@@ -356,6 +368,7 @@ impl From<Scenario> for ScenarioDocument {
             command: scenario.command.iter().map(ToString::to_string).collect(),
             fixtures: scenario.fixtures,
             environment: scenario.environment,
+            mask: scenario.mask,
         }
     }
 }
@@ -608,7 +621,11 @@ mod tests {
     use rstest::rstest;
 
     use super::{Argument, FixtureSpec, Part, Scenario, ScenarioError, ScenarioFile, TomlFile};
-    use crate::{Error, pids::PidNames};
+    use crate::{
+        Error,
+        mask::{Mask, TopSummary},
+        pids::PidNames,
+    };
 
     const BY_NAME: &str = r#"
 description = "pgrep prints the pids of the processes with a name"
@@ -648,6 +665,7 @@ comm = "harness-beta"
                 },
             ],
             environment: BTreeMap::new(),
+            mask: Mask::default(),
         })
     }
 
@@ -796,6 +814,11 @@ comm = "harness-beta"
         "[[fixture]]\nname = \"c1\"\ncomm = \"x\"\ncatch = [\"HUP\"]",
         "fixture \"c1\" cannot catch \"HUP\""
     )]
+    #[case::masked_column_with_space(
+        "[mask]\ntop-columns = [\"TIME +\"]",
+        "the masked column \"TIME +\""
+    )]
+    #[case::unknown_mask("[mask]\nps-columns = [\"PID\"]", "unknown field `ps-columns`")]
     fn an_invalid_scenario_is_rejected(#[case] change: &str, #[case] message: &str) {
         let text = if change.starts_with("command") {
             BY_NAME.replace(
@@ -811,6 +834,28 @@ comm = "harness-beta"
             Err(error) if error.message().contains(message),
             "expected an error containing {message:?}"
         );
+    }
+
+    #[test]
+    fn a_scenario_masks_parts_of_top_s_output() -> Result<(), Box<dyn std::error::Error>> {
+        let scenario: Scenario = format!(
+            "{BY_NAME}\n[mask]\ntop-summary = \"collapsed\"\ntop-columns = [\"USER\", \"RES\"]\n"
+        )
+        .parse()?;
+
+        assert_eq!(
+            scenario,
+            Scenario {
+                mask: Mask {
+                    top_summary: TopSummary::Collapsed,
+                    top_columns: vec!["USER".to_owned(), "RES".to_owned()],
+                },
+                ..by_name()?
+            }
+        );
+        assert_eq!(toml::to_string(&scenario)?.parse::<Scenario>()?, scenario);
+
+        Ok(())
     }
 
     #[rstest]
