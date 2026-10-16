@@ -1515,11 +1515,9 @@ The reference scenarios compare each thread option, the combined listings, a
 quick listing and the sorted listings, and each tree option, a sorted tree and a
 tree of several roots, with procps-ng. The thread IDs differ between Linux and
 Darwin, so the scenarios leave out the `lwp`, `tid` and `spid` columns, and unit
-tests check them. The scenarios also leave out the state of each thread. A
-fixture reports that it is ready before its extra threads have all started to
-wait, and the generation intermittently rejected the scenarios that showed the
-threads' states, because their outcomes differed with and without decoys. Unit
-tests check the states of threads instead.
+tests check them. The scenarios for `H`, `-L`, `-T` and `m` show the state of
+each thread, which is `S` for every fixture thread. Unit tests check other
+states, such as `R` for a running thread.
 
 #### 5.6 Output modifiers (done)
 

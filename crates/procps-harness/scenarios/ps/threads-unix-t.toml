@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-T lists each thread of the selected processes"
-command = ["ps", "-T", "-o", "pid,nlwp,comm", "-p", "{a1}"]
+command = ["ps", "-T", "-o", "pid,nlwp,s,comm", "-p", "{a1}"]
 
 [[fixture]]
 name = "a1"

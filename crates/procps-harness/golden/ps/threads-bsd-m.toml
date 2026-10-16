@@ -1,12 +1,12 @@
 status = 0
 stdout = """
-  PID TTY        TIME COMMAND
-{a1} ?          0:00 harness-alpha --procps-harness-fixture --threads=2
-    - -          0:00 -
-    - -          0:00 -
-    - -          0:00 -
-{b1} ?          0:00 harness-beta --procps-harness-fixture
-    - -          0:00 -
+  PID TTY      STAT   TIME COMMAND
+{a1} ?        -      0:00 harness-alpha --procps-harness-fixture --threads=2
+    - -        Sl     0:00 -
+    - -        Sl     0:00 -
+    - -        Sl     0:00 -
+{b1} ?        -      0:00 harness-beta --procps-harness-fixture
+    - -        S      0:00 -
 """
 stderr = ""
 
