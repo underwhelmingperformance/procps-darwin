@@ -4,7 +4,13 @@
 
 use std::time::Duration;
 
-use crate::{Call, Error, Pid, ffi, libproc::pid_info, time::Timebase};
+use crate::{
+    Call, Error, Pid, Status, ffi,
+    libproc::pid_info,
+    sysctl::zeroed,
+    system::{SendRight, task_self},
+    time::Timebase,
+};
 
 /// A process's memory sizes, CPU time and counters, from `proc_pidinfo` with
 /// `PROC_PIDTASKINFO`.
@@ -146,15 +152,126 @@ impl Pid {
     }
 }
 
+/// A process's memory by kind, from `task_info` with `TASK_VM_INFO`.
+///
+/// ```
+/// use darwin_proc::Pid;
+///
+/// let memory = Pid::current().task_memory()?;
+///
+/// assert!(memory.internal > 0);
+/// # Ok::<(), darwin_proc::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaskMemory {
+    /// The resident anonymous memory in bytes (`internal`), including shared
+    /// anonymous memory and leaving out the reusable pages.
+    pub internal: u64,
+    /// The resident file-backed memory in bytes (`external`).
+    pub external: u64,
+    /// The resident anonymous pages that `malloc` has marked reusable with
+    /// `MADV_FREE_REUSABLE`, in bytes (`reusable`). They stay resident until
+    /// the kernel reclaims them.
+    pub reusable: u64,
+    /// The anonymous memory in the compressor in bytes (`compressed`): pages
+    /// that the kernel has compressed in memory or written to swap.
+    pub compressed: u64,
+}
+
+impl TaskMemory {
+    /// Decodes `raw`.
+    pub(crate) const fn decode(raw: &ffi::TaskVmInfo) -> Self {
+        Self {
+            internal: raw.internal,
+            external: raw.external,
+            reusable: raw.reusable,
+            compressed: raw.compressed,
+        }
+    }
+}
+
+impl Pid {
+    /// Reads the process's [`TaskMemory`].
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    ///
+    /// let memory = Pid::current().task_memory()?;
+    ///
+    /// assert!(memory.external > 0);
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Exited`] if the process does not exist,
+    /// [`Error::Unsupported`] for a zombie, [`Error::Denied`] if the caller may
+    /// not have the process's name port, as for another user's process, or
+    /// [`Error::Mach`] if `task_info` fails.
+    #[tracing::instrument(level = "debug", err(level = "debug"))]
+    pub fn task_memory(self) -> Result<TaskMemory, Error> {
+        let mut port: libc::mach_port_t = 0;
+
+        // SAFETY: `port` is a valid place for the kernel to write the name
+        // port to. `task_self` gives the port of the calling task.
+        let code = unsafe { ffi::task_name_for_pid(task_self(), self.as_raw(), &raw mut port) };
+
+        // `task_name_for_pid` returns `KERN_FAILURE` for a process that does
+        // not exist, for a zombie and for a refusal alike.
+        if code != libc::KERN_SUCCESS {
+            return Err(match self.info() {
+                Err(error) => error,
+                Ok(info) if info.status == Status::Zombie => Error::Unsupported {
+                    pid: self,
+                    call: Call::TaskName,
+                },
+                Ok(_) => Error::Denied {
+                    pid: self,
+                    call: Call::TaskName,
+                },
+            });
+        }
+
+        let port = SendRight(port);
+        let mut raw = zeroed::<ffi::TaskVmInfo>();
+        let mut count = ffi::TASK_VM_INFO_REV0_COUNT;
+
+        // SAFETY: `raw` has room for `count` integers, and the kernel writes
+        // at most that many and sets `count` to the number that it wrote.
+        let code = unsafe {
+            libc::task_info(
+                port.0,
+                ffi::TASK_VM_INFO,
+                (&raw mut raw).cast(),
+                &raw mut count,
+            )
+        };
+
+        if code != libc::KERN_SUCCESS {
+            return Err(match self.info() {
+                Err(error) => error,
+                Ok(_) => Error::Mach {
+                    call: Call::TaskMemory,
+                    code,
+                },
+            });
+        }
+
+        Ok(TaskMemory::decode(&raw))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{SchedulingPolicy, TaskInfo};
-    use crate::{sysctl::zeroed, time::Timebase};
+    use super::{SchedulingPolicy, TaskInfo, TaskMemory};
+    use crate::{Call, Error, Pid, ffi::TaskVmInfo, sysctl::zeroed, time::Timebase};
 
     #[test]
     fn every_field_is_decoded() {
@@ -206,5 +323,75 @@ mod tests {
     #[case::unknown(3, SchedulingPolicy::Other(3))]
     fn a_policy_is_named(#[case] raw: i32, #[case] expected: SchedulingPolicy) {
         assert_eq!(SchedulingPolicy::from(raw), expected);
+    }
+
+    #[test]
+    fn the_memory_kinds_are_decoded() {
+        let mut raw = zeroed::<TaskVmInfo>();
+        raw.resident_size = 7 << 20;
+        raw.internal = 3 << 20;
+        raw.external = 4 << 20;
+        raw.reusable = 6 << 20;
+        raw.compressed = 5 << 20;
+
+        assert_eq!(
+            TaskMemory::decode(&raw),
+            TaskMemory {
+                internal: 3 << 20,
+                external: 4 << 20,
+                reusable: 6 << 20,
+                compressed: 5 << 20,
+            }
+        );
+    }
+
+    #[test]
+    fn a_zombie_has_no_memory_to_read() -> Result<(), Box<dyn std::error::Error>> {
+        // The test binary with a filter that matches no test exits at once.
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "no test has this name"])
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let pid = Pid::from(i32::try_from(child.id())?);
+
+        // `WNOWAIT` waits for the child to exit and leaves it a zombie.
+        rustix::process::waitid(
+            rustix::process::WaitId::Pid(rustix::process::Pid::from_child(&child)),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        )?;
+
+        let memory = pid.task_memory();
+        let mut child = child;
+        child.wait()?;
+
+        assert_matches!(
+            memory,
+            Err(Error::Unsupported { pid: zombie, call: Call::TaskName }) if zombie == pid
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn only_root_can_read_launchd_s_memory() {
+        let launchd = Pid::from(1);
+        let memory = launchd.task_memory();
+
+        if rustix::process::geteuid().is_root() {
+            assert_matches!(memory, Ok(_));
+            return;
+        }
+
+        assert_matches!(
+            memory,
+            Err(Error::Denied { pid, call: Call::TaskName }) if pid == launchd
+        );
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_has_exited() {
+        let pid = Pid::from(100_000);
+
+        assert_matches!(pid.task_memory(), Err(Error::Exited { pid: exited }) if exited == pid);
     }
 }

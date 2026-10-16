@@ -4,7 +4,7 @@
 
 use std::{ffi::CStr, io, sync::OnceLock};
 
-use crate::ffi::{KinfoProc, ProcRegionInfo, RusageInfoV6};
+use crate::ffi::{KinfoProc, ProcRegionInfo, RusageInfoV6, TaskVmInfo};
 
 /// A type that the kernel may fill with any bytes.
 ///
@@ -31,6 +31,9 @@ unsafe impl Plain for ProcRegionInfo {}
 
 // SAFETY: `RusageInfoV6` contains only integers and arrays of integers.
 unsafe impl Plain for RusageInfoV6 {}
+
+// SAFETY: `TaskVmInfo` contains only integers.
+unsafe impl Plain for TaskVmInfo {}
 
 // SAFETY: `proc_vnodepathinfo` contains only integers, `c_char` values and
 // arrays of both.
