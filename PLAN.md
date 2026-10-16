@@ -384,6 +384,26 @@ therefore independent, and the tests run them in parallel. When the leader exits
 or stops, or a timeout passes, the runner sends `SIGKILL` to the leader and to
 its process group.
 
+A fixture reports that it is ready once its extra threads have started, and its
+main thread then blocks in a read of standard input. Receiving `ready` therefore
+does not show that the fixture's threads are asleep. The process that started
+the fixture, the leader or the runner, reads the state of each of the fixture's
+threads, from `/proc` on Linux and with darwin-proc on macOS, and reads them
+again after a yield of the processor until every thread sleeps. Linux can report
+another thread's context switches through `perf_event_open`, but a switch can be
+a brief wait, so the harness would still have to read the state afterwards.
+macOS has no unprivileged interface that reports them.
+
+When the leader starts the command, the harness has seen every thread of each
+fixture in state `S`. After that, an extra thread, which blocks every signal,
+wakes only for a spurious return from `park`. The main thread wakes for a
+signal, or when its standard input closes after the command has finished.
+Scenarios can therefore show the states of fixtures and of their threads.
+
+The harness does not wait for the session leader to sleep. In the reference
+container, the leader was often in state `R` when the command read it, so a
+scenario must not show the leader's state.
+
 The leader and the fixtures run from copies of the host binary, one for each
 process name. A runner and its clones share the copies, and the copies are
 deleted when the last clone is dropped. macOS assesses an executable file before

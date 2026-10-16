@@ -11,9 +11,9 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    thread,
+    thread::{self, Thread},
     time::{Duration, Instant},
 };
 
@@ -23,16 +23,19 @@ use rustix::{
     process::{Pid, Signal, WaitOptions},
 };
 
-use crate::{Credentials, Error, FixtureEnd, scenario::FixtureSpec, signal, spawn::SpawnAlone};
+use crate::{
+    Credentials, Error, FixtureEnd, scenario::FixtureSpec, signal, spawn::SpawnAlone,
+    thread_states::ThreadStates,
+};
 
 /// The argument that makes a host binary run as a fixture process.
 pub(crate) const FIXTURE_ARGUMENT: &str = "--procps-harness-fixture";
 
 const READY: &str = "ready\n";
 
-/// How long a fixture has to report that it is ready: as long as a run's
-/// default timeout, so that a fixture on a heavily loaded machine has time to
-/// start.
+/// The time that a fixture has to report that it is ready, and then the time
+/// that its threads have to fall asleep. Each is as long as a run's default
+/// timeout, so that a fixture on a heavily loaded machine has time to start.
 const READY_LIMIT: Duration = Duration::from_secs(60);
 
 /// The options that a fixture process receives after [`FIXTURE_ARGUMENT`].
@@ -97,9 +100,10 @@ impl FixtureOptions {
 }
 
 /// Runs as a fixture process: catches the signals and starts the threads that
-/// its options specify, then reports that it is ready and waits until its
-/// standard input closes. It then writes a [`FixtureEnd`] to standard output:
-/// the signals that its handlers caught, or `running`.
+/// its options specify, waits until each thread has started, then reports that
+/// it is ready and waits until its standard input closes. It then writes a
+/// [`FixtureEnd`] to standard output: the signals that its handlers caught, or
+/// `running`.
 pub(crate) fn fixture_main() -> ExitCode {
     let Some(options) = FixtureOptions::parse(std::env::args_os().skip(2)) else {
         return ExitCode::FAILURE;
@@ -130,14 +134,10 @@ fn run_fixture(options: &FixtureOptions) -> io::Result<()> {
     // main thread reads them.
     let unblocked = SigSet::all().thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
 
-    for _ in 0..options.threads {
-        thread::Builder::new().spawn(|| {
-            loop {
-                thread::park();
-            }
-        })?;
-    }
-
+    // Each thread reports that it has started just before it parks. A thread
+    // that sleeps after `ready` is therefore parked, and not waiting briefly
+    // during its start-up, for example for a lock.
+    start_threads(options.threads, || {})?;
     unblocked.thread_set_mask()?;
 
     let mut stdout = io::stdout().lock();
@@ -159,6 +159,62 @@ fn run_fixture(options: &FixtureOptions) -> io::Result<()> {
 
     writeln!(stdout, "{end}")?;
     stdout.flush()
+}
+
+/// Starts `count` threads that park for ever, and returns once each of them
+/// has called `before_report` and reported that it has started.
+fn start_threads(count: u8, before_report: impl Fn() + Clone + Send + 'static) -> io::Result<()> {
+    let starts = Starts::new();
+
+    for _ in 0..count {
+        let (starts, before_report) = (Arc::clone(&starts), before_report.clone());
+
+        thread::Builder::new().spawn(move || {
+            before_report();
+            starts.report();
+
+            loop {
+                thread::park();
+            }
+        })?;
+    }
+
+    starts.wait_for(count);
+    Ok(())
+}
+
+/// Counts the start-up reports of threads, and unparks the thread that waits
+/// for them.
+struct Starts {
+    /// The number of threads that have reported.
+    count: AtomicU8,
+    /// The thread that waits for the reports.
+    waiter: Thread,
+}
+
+impl Starts {
+    /// Creates a counter of start-up reports for the current thread to wait
+    /// for.
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            count: AtomicU8::new(0),
+            waiter: thread::current(),
+        })
+    }
+
+    /// Reports that the calling thread has started.
+    fn report(&self) {
+        self.count.fetch_add(1, Ordering::Release);
+        self.waiter.unpark();
+    }
+
+    /// Waits until `count` threads have reported. Only the thread that called
+    /// [`Starts::new`] may call this, because a report unparks that thread.
+    fn wait_for(&self, count: u8) {
+        while self.count.load(Ordering::Acquire) < count {
+            thread::park();
+        }
+    }
 }
 
 /// What a fixture wrote before its readiness deadline.
@@ -308,7 +364,7 @@ pub(crate) fn run_until_ready(program: &Path, name: &str) -> Result<(), Error> {
         reaped: false,
     };
 
-    fixture.wait_until_ready(READY_LIMIT)
+    fixture.wait_for_report(READY_LIMIT)
 }
 
 impl Drop for Fixture {
@@ -359,9 +415,19 @@ impl Fixture {
         Ok(fixture)
     }
 
-    /// Waits at most `limit` for the fixture to report that it is ready. A
-    /// fixture that is not ready by then is killed.
+    /// Waits at most `limit` for the fixture to report that it is ready, and
+    /// then at most `limit` until all of its threads sleep. A fixture that is
+    /// not ready by then is killed.
     fn wait_until_ready(&mut self, limit: Duration) -> Result<(), Error> {
+        self.wait_for_report(limit)?;
+
+        let pid = Pid::from_child(&self.child);
+        self.wait_until_asleep(limit, || ThreadStates::of(pid))
+    }
+
+    /// Waits at most `limit` for the fixture to report that it is ready. A
+    /// fixture that has not reported it by then is killed.
+    fn wait_for_report(&mut self, limit: Duration) -> Result<(), Error> {
         let name = self.name.clone();
         let failure = |source| Error::Fixture {
             name: name.clone(),
@@ -405,6 +471,51 @@ impl Fixture {
         }
 
         Ok(())
+    }
+
+    /// Waits at most `limit` until `read` reports that every thread of the
+    /// fixture sleeps or that the fixture has ended. [`Fixture::finish`] later
+    /// reports how an ended fixture ended. If a thread is still awake when the
+    /// limit passes, the fixture is killed.
+    ///
+    /// The main thread writes `ready` and then blocks in its read of standard
+    /// input, so receiving `ready` does not show that the threads are asleep.
+    /// The loop therefore reads the states again, after it yields the
+    /// processor, until every thread sleeps. Linux can report another thread's
+    /// context switches through `perf_event_open`, but a switch can be a brief
+    /// wait, so the harness would still have to read the state afterwards.
+    /// macOS has no unprivileged interface that reports them.
+    fn wait_until_asleep(
+        &mut self,
+        limit: Duration,
+        mut read: impl FnMut() -> io::Result<ThreadStates>,
+    ) -> Result<(), Error> {
+        let deadline = Instant::now() + limit;
+
+        loop {
+            let states = match read() {
+                Ok(ThreadStates::Asleep | ThreadStates::Ended) => return Ok(()),
+                Ok(ThreadStates::Awake(states)) => states,
+                Err(source) => {
+                    return Err(Error::Fixture {
+                        name: self.name.clone(),
+                        source,
+                    });
+                }
+            };
+
+            if Instant::now() >= deadline {
+                self.kill();
+
+                return Err(Error::FixtureAwake {
+                    name: self.name.clone(),
+                    after: limit,
+                    states,
+                });
+            }
+
+            thread::yield_now();
+        }
     }
 
     fn finish(&mut self) -> Result<FixtureEnd, Error> {
@@ -512,16 +623,24 @@ mod tests {
         ffi::OsString,
         io::{self, BufReader, Write},
         process::{Command, Stdio},
+        sync::{Arc, Mutex, PoisonError, mpsc},
+        thread,
         time::{Duration, Instant},
     };
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
-    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        process::{Pid, Signal, WaitId, WaitIdOptions},
+    };
 
-    use super::{Fixture, FixtureOptions, FixtureState, Reading, read_line_by};
-    use crate::Error;
+    use super::{
+        Fixture, FixtureOptions, FixtureState, Reading, Starts, read_line_by, run_fixture,
+        start_threads,
+    };
+    use crate::{Error, thread_states::ThreadStates};
 
     #[rstest]
     #[case::default(FixtureOptions::default(), &[])]
@@ -598,11 +717,25 @@ mod tests {
         Ok(())
     }
 
-    /// The variable that makes [`waits_for_its_input`] run as a child.
+    /// The variable that makes [`waits_for_its_input`], [`runs_as_a_fixture`]
+    /// and [`runs_as_a_busy_fixture`] run as children.
     const CHILD: &str = "PROCPS_HARNESS_TEST_CHILD";
+
+    /// How long a test waits for output from a child test, counted from the
+    /// child's start. Every wait for output from one child ends by the same
+    /// deadline. libtest in the child writes a line of its own once the child's
+    /// test has run for a minute. A fixture that writes a line other than
+    /// `ready` is taken to be exiting, and the test then waits for it to exit.
+    /// A child that is stuck never exits, so with a limit of a minute or more,
+    /// its test would hang instead of failing.
+    const CHILD_LIMIT: Duration = Duration::from_secs(30);
 
     /// The line that [`waits_for_its_input`] writes once it waits.
     const WAITING: &str = "waiting\n";
+
+    /// The line that [`runs_as_a_fixture`] and [`runs_as_a_busy_fixture`] write
+    /// before they start the fixture.
+    const STARTING: &str = "starting\n";
 
     /// Runs as a child of the tests below. It reports that it waits, then waits
     /// until its standard input closes.
@@ -621,27 +754,74 @@ mod tests {
         Ok(())
     }
 
-    /// Why a test could not start [`waits_for_its_input`] as a fixture.
-    #[derive(Debug, thiserror::Error)]
-    enum WaitingError {
-        #[error("cannot start the child or read its output")]
-        Io(#[from] io::Error),
-        #[error("the child exited before it waited; its output was {0:?}")]
-        Exited(String),
-        #[error("the child did not wait within a minute; its output was {0:?}")]
-        TimedOut(String),
+    /// Runs as a child of the tests below: a fixture with two extra threads.
+    #[test]
+    #[ignore = "the tests below run it as a child"]
+    fn runs_as_a_fixture() -> io::Result<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return Ok(());
+        }
+
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(STARTING.as_bytes())?;
+        stdout.flush()?;
+        drop(stdout);
+
+        run_fixture(&FixtureOptions {
+            threads: 2,
+            catch: vec![],
+        })
     }
 
-    /// A fixture that runs [`waits_for_its_input`], once the child has reported
-    /// that it waits. libtest writes its own lines first.
-    fn waiting_fixture() -> Result<Fixture, WaitingError> {
+    /// Runs as a child of the tests below: a fixture with one more thread,
+    /// which keeps running.
+    #[test]
+    #[ignore = "the tests below run it as a child"]
+    fn runs_as_a_busy_fixture() -> io::Result<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return Ok(());
+        }
+
+        let starts = Starts::new();
+        let running = Arc::clone(&starts);
+        thread::spawn(move || {
+            running.report();
+
+            loop {
+                std::hint::spin_loop();
+            }
+        });
+        starts.wait_for(1);
+
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(STARTING.as_bytes())?;
+        stdout.flush()?;
+        drop(stdout);
+
+        run_fixture(&FixtureOptions::default())
+    }
+
+    /// Why a test could not start a child test as a fixture.
+    #[derive(Debug, thiserror::Error)]
+    enum ChildError {
+        #[error("cannot start the child or read its output")]
+        Io(#[from] io::Error),
+        #[error("the child exited before it wrote {0:?}; its output was {1:?}")]
+        Exited(&'static str, String),
+        #[error("the child did not write {0:?} by its deadline; its output was {1:?}")]
+        TimedOut(&'static str, String),
+    }
+
+    /// A fixture that runs the ignored test `test` as a child, once the child
+    /// has written the line `marker`, which it must do by `deadline`. libtest
+    /// writes its own lines first.
+    fn child_fixture(
+        test: &str,
+        marker: &'static str,
+        deadline: Instant,
+    ) -> Result<Fixture, ChildError> {
         let mut child = Command::new(std::env::current_exe()?)
-            .args([
-                "--ignored",
-                "--exact",
-                "--quiet",
-                "fixture::tests::waits_for_its_input",
-            ])
+            .args(["--ignored", "--exact", "--quiet", test])
             .env(CHILD, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -654,24 +834,33 @@ mod tests {
             child,
             reaped: false,
         };
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut output = String::new();
 
         while let Some(stdout) = fixture.stdout.as_mut() {
             match read_line_by(stdout, deadline)? {
-                Reading::Line(line) if line == WAITING => return Ok(fixture),
+                Reading::Line(line) if line == marker => return Ok(fixture),
                 Reading::Line(line) if line.is_empty() => {
-                    return Err(WaitingError::Exited(output));
+                    return Err(ChildError::Exited(marker, output));
                 }
                 Reading::Line(line) => output.push_str(&line),
                 Reading::TimedOut(line) => {
                     output.push_str(&line);
-                    return Err(WaitingError::TimedOut(output));
+                    return Err(ChildError::TimedOut(marker, output));
                 }
             }
         }
 
-        Err(WaitingError::Exited(output))
+        Err(ChildError::Exited(marker, output))
+    }
+
+    /// A fixture that runs [`waits_for_its_input`], once the child has reported
+    /// that it waits.
+    fn waiting_fixture() -> Result<Fixture, ChildError> {
+        child_fixture(
+            "fixture::tests::waits_for_its_input",
+            WAITING,
+            Instant::now() + CHILD_LIMIT,
+        )
     }
 
     /// Waits until the fixture's process has ended or stopped, without reaping
@@ -738,6 +927,174 @@ mod tests {
                 && state == FixtureState::Running
                 && output.is_empty()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_fixture_is_ready_once_each_of_its_threads_sleeps() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let deadline = Instant::now() + CHILD_LIMIT;
+        let mut fixture = child_fixture("fixture::tests::runs_as_a_fixture", STARTING, deadline)?;
+
+        fixture.wait_until_ready(deadline.saturating_duration_since(Instant::now()))?;
+
+        assert_eq!(
+            ThreadStates::of(Pid::from_child(&fixture.child))?,
+            ThreadStates::Asleep
+        );
+
+        Ok(())
+    }
+
+    // The libtest child has its main thread, the fixture's main thread and the
+    // running thread.
+    #[test]
+    fn a_fixture_with_a_running_thread_is_not_ready() -> Result<(), Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + CHILD_LIMIT;
+        let mut fixture =
+            child_fixture("fixture::tests::runs_as_a_busy_fixture", STARTING, deadline)?;
+        let limit = Duration::from_millis(100);
+        wait_for_output(&mut fixture, deadline)?;
+
+        let result = fixture.wait_until_ready(limit);
+
+        assert_matches!(
+            (result, fixture.reaped),
+            (Err(Error::FixtureAwake { name, after, states }), true)
+                if name == "a1" && after == limit && sorted(&states) == "RSS"
+        );
+
+        Ok(())
+    }
+
+    /// Waits until `deadline` for the fixture to write output that the test
+    /// has not read, and leaves that output unread. A short limit in a test
+    /// then applies only to the wait for the fixture's threads. A fixture that
+    /// writes nothing by `deadline` is an error.
+    fn wait_for_output(fixture: &mut Fixture, deadline: Instant) -> io::Result<()> {
+        let Some(stdout) = fixture.stdout.as_mut() else {
+            return Ok(());
+        };
+
+        if !stdout.buffer().is_empty() {
+            return Ok(());
+        }
+
+        let mut ready = [PollFd::new(stdout.get_ref(), PollFlags::IN)];
+        let limit = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
+            .map_err(io::Error::other)?;
+
+        if poll(&mut ready, Some(&limit))? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the fixture wrote nothing by its deadline",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// The letters of `states`, sorted.
+    fn sorted(states: &str) -> String {
+        let mut letters: Vec<char> = states.chars().collect();
+        letters.sort_unstable();
+        letters.into_iter().collect()
+    }
+
+    // The threads report only once the test releases them. The thread that
+    // calls `start_threads` unparks itself first, so its first `park` returns
+    // before any report arrives, and `Starts::wait_for` has to check the count
+    // again.
+    #[test]
+    fn the_threads_start_before_the_fixture_reports() -> Result<(), Box<dyn std::error::Error>> {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let (done, returned) = mpsc::channel();
+
+        thread::spawn(move || {
+            thread::current().unpark();
+            let result = start_threads(2, move || {
+                let _ = gate.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            });
+            let _ = done.send(result.map_err(|error| error.to_string()));
+        });
+
+        let before = returned.recv_timeout(Duration::from_millis(100));
+        release.send(())?;
+        release.send(())?;
+        let after = returned.recv_timeout(Duration::from_secs(60));
+
+        assert_eq!(
+            (before, after),
+            (Err(mpsc::RecvTimeoutError::Timeout), Ok(Ok(())))
+        );
+
+        Ok(())
+    }
+
+    /// A reader that returns each of `readings` in turn, then fails.
+    fn reading(mut readings: Vec<ThreadStates>) -> impl FnMut() -> io::Result<ThreadStates> {
+        readings.reverse();
+
+        move || {
+            readings
+                .pop()
+                .ok_or_else(|| io::Error::other("no more readings"))
+        }
+    }
+
+    #[test]
+    fn the_states_are_read_again_until_every_thread_sleeps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = waiting_fixture()?;
+        let mut read = reading(vec![
+            ThreadStates::Awake("RR".to_owned()),
+            ThreadStates::Awake("SR".to_owned()),
+            ThreadStates::Asleep,
+        ]);
+
+        let result = fixture.wait_until_asleep(Duration::from_secs(60), &mut read);
+
+        assert_matches!(
+            (result, read().map_err(|error| error.to_string())),
+            (Ok(()), Err(message)) if message == "no more readings"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_fixture_whose_threads_stay_awake_is_killed() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = waiting_fixture()?;
+
+        let result = fixture.wait_until_asleep(
+            Duration::ZERO,
+            reading(vec![ThreadStates::Awake("SR".to_owned())]),
+        );
+
+        assert_matches!(
+            (result, fixture.reaped),
+            (Err(Error::FixtureAwake { name, after, states }), true)
+                if name == "a1" && after == Duration::ZERO && states == "SR"
+        );
+
+        Ok(())
+    }
+
+    // The fixture stays a zombie until it is reaped, so the kernel reports
+    // that it has ended at each read.
+    #[test]
+    fn a_fixture_that_has_ended_is_not_waited_for() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = waiting_fixture()?;
+        let pid = Pid::from_child(&fixture.child);
+        drop(fixture.stdin.take());
+        wait_for_change(&fixture, WaitIdOptions::EXITED)?;
+
+        let states = ThreadStates::of(pid)?;
+        let result = fixture.wait_until_asleep(Duration::from_secs(60), || ThreadStates::of(pid));
+
+        assert_matches!((states, result), (ThreadStates::Ended, Ok(())));
 
         Ok(())
     }

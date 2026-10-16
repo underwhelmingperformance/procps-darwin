@@ -23,6 +23,7 @@ mod scenario;
 mod session;
 mod signal;
 mod spawn;
+mod thread_states;
 
 pub use credentials::Credentials;
 pub use error::Error;

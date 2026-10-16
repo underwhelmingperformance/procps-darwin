@@ -215,6 +215,10 @@ exporter.
 - A scenario's command must not stop the session leader. The harness reports a
   stop that it sees, but it can miss a stop that a `SIGCONT` undoes at once, and
   the outcome then depends on timing.
+- A scenario must not show the session leader's state. Before the command
+  starts, the harness waits until every thread of each fixture sleeps, but it
+  does not wait for the leader, which can still be running when the command
+  reads its state.
 - A scenario's command runs with `LC_ALL=C` and `TZ=UTC`. An `[environment]`
   table in the scenario sets other variables, such as `POSIXLY_CORRECT`, and can
   replace `TZ`. When the table sets `LANG` or an `LC_` variable, the harness

@@ -30,11 +30,11 @@ tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+darwin-proc.workspace = true
+
 [dev-dependencies]
 assert_matches.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
 rustix = { workspace = true, features = ["fs"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-darwin-proc.workspace = true

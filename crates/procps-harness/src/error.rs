@@ -84,6 +84,22 @@ pub enum Error {
         /// What the fixture had written to standard output by then.
         output: String,
     },
+    /// A fixture process reported that it was ready, but some of its threads
+    /// were still not sleeping after `after`, so it was killed.
+    #[error(
+        "fixture {name:?} reported that it was ready, but its threads were still in the states \
+         {states:?} after {after:?}"
+    )]
+    FixtureAwake {
+        /// The fixture's name in the scenario.
+        name: String,
+        /// How long the harness waited for the threads to sleep.
+        after: Duration,
+        /// A letter for the state of each thread, with the meanings that
+        /// Linux gives the letters in `/proc/<pid>/stat`, or `?` for a Darwin
+        /// state that darwin-proc does not know.
+        states: String,
+    },
     /// A fixture process exited by itself before the run stopped it.
     #[error("fixture {name:?} exited with status {status}")]
     FixtureExited {
