@@ -104,59 +104,61 @@ pub(crate) fn fixture_main() -> ExitCode {
     let Some(options) = FixtureOptions::parse(std::env::args_os().skip(2)) else {
         return ExitCode::FAILURE;
     };
-    let wait = || -> io::Result<()> {
-        let caught = options
-            .catch
-            .iter()
-            .map(|&signal| {
-                let flag = Arc::new(AtomicBool::new(false));
-                signal_hook::flag::register(signal.as_raw(), Arc::clone(&flag))?;
-                Ok((signal, flag))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
 
-        // A signal sent to the process goes to a thread that does not block
-        // it, and the handler runs on that thread. The other threads inherit
-        // this mask and block every signal, so each handler runs on the main
-        // thread before its read of standard input returns, and the flags are
-        // complete when the main thread reads them.
-        let unblocked = SigSet::all().thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
-
-        for _ in 0..options.threads {
-            thread::Builder::new().spawn(|| {
-                loop {
-                    thread::park();
-                }
-            })?;
-        }
-
-        unblocked.thread_set_mask()?;
-
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(READY.as_bytes())?;
-        stdout.flush()?;
-
-        io::copy(&mut io::stdin().lock(), &mut io::sink())?;
-
-        let caught: Vec<String> = caught
-            .iter()
-            .filter(|(_, flag)| flag.load(Ordering::Relaxed))
-            .map(|(signal, _)| signal::name(signal.as_raw()))
-            .collect();
-        let end = if caught.is_empty() {
-            FixtureEnd::Running
-        } else {
-            FixtureEnd::Caught(caught)
-        };
-
-        writeln!(stdout, "{end}")?;
-        stdout.flush()
-    };
-
-    match wait() {
+    match run_fixture(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// Runs as a fixture with `options`, as [`fixture_main`] describes.
+fn run_fixture(options: &FixtureOptions) -> io::Result<()> {
+    let caught = options
+        .catch
+        .iter()
+        .map(|&signal| {
+            let flag = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal.as_raw(), Arc::clone(&flag))?;
+            Ok((signal, flag))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+
+    // A signal sent to the process goes to a thread that does not block it,
+    // and the handler runs on that thread. The other threads inherit this mask
+    // and block every signal, so each handler runs on the main thread before
+    // its read of standard input returns, and the flags are complete when the
+    // main thread reads them.
+    let unblocked = SigSet::all().thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+
+    for _ in 0..options.threads {
+        thread::Builder::new().spawn(|| {
+            loop {
+                thread::park();
+            }
+        })?;
+    }
+
+    unblocked.thread_set_mask()?;
+
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(READY.as_bytes())?;
+    stdout.flush()?;
+
+    io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+
+    let caught: Vec<String> = caught
+        .iter()
+        .filter(|(_, flag)| flag.load(Ordering::Relaxed))
+        .map(|(signal, _)| signal::name(signal.as_raw()))
+        .collect();
+    let end = if caught.is_empty() {
+        FixtureEnd::Running
+    } else {
+        FixtureEnd::Caught(caught)
+    };
+
+    writeln!(stdout, "{end}")?;
+    stdout.flush()
 }
 
 /// What a fixture wrote before its readiness deadline.
