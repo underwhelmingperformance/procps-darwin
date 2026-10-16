@@ -117,7 +117,7 @@ fn escape_utf8(text: &[u8], max_cells: usize, buffer: usize) -> Escaped {
 
 /// The screen cells of `character`, as glibc's `wcwidth` gives them in a
 /// UTF-8 locale, or `None` if glibc's `iswprint` rejects the character.
-fn width(character: char) -> Option<usize> {
+pub(crate) fn width(character: char) -> Option<usize> {
     let code = u32::from(character);
     let contains = |first: u32, last: u32| {
         if code < first {

@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-w without a number uses LINES to limit the height of the output"
+command = ["top", "-b", "-n", "1", "-w", "-p", "{a1},{a2}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[[fixture]]
+name = "a2"
+comm = "harness-beta"
+
+[environment]
+COLUMNS = "90"
+LINES = "4"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

@@ -1,0 +1,13 @@
+status = 0
+stdout = """
+[top summary]
+Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"

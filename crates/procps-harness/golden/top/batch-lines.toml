@@ -1,0 +1,13 @@
+status = 0
+stdout = """
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+{a1} ********* 20   0 ***************  0.0 *************** S harness-alpha --procps-har+
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"
+a2 = "running"

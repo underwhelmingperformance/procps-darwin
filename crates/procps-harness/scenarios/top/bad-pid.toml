@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-p reports the rest of the list from the bad pid"
+command = ["top", "-p", "{a1},abc"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"

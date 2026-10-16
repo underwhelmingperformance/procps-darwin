@@ -397,7 +397,7 @@ pub(crate) fn user_ticks(task: &LinuxTask<'_>) -> Option<u64> {
 /// The CPU time of `task` and of the reaped children of its process, in
 /// clock ticks (`TICS_ALL_C`). The threads of a Linux process share the
 /// children's times.
-fn cpu_ticks_with_children(task: &LinuxTask<'_>) -> Option<u64> {
+pub(crate) fn cpu_ticks_with_children(task: &LinuxTask<'_>) -> Option<u64> {
     Some(cpu_ticks(task)? + children_ticks(task.process())?)
 }
 

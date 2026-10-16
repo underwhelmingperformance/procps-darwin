@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-c shows command names in place of command lines"
+command = ["top", "-bn1", "-c", "-p", "{session},{a1},{a2}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[[fixture]]
+name = "a2"
+comm = "harness-beta"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

@@ -139,6 +139,10 @@ pub(crate) trait System {
     /// standard input and `/dev/tty` whose window has rows and columns.
     fn window_size(&self) -> Option<WindowSize>;
 
+    /// The size of the window of standard output, if it is a terminal, as
+    /// `TIOCGWINSZ` reports it. The window can have no rows or no columns.
+    fn stdout_window_size(&self) -> Option<WindowSize>;
+
     /// Whether standard output is a terminal.
     fn stdout_is_terminal(&self) -> bool;
 
@@ -219,6 +223,15 @@ impl System for Host {
 
                 window_of(terminal)
             })
+    }
+
+    fn stdout_window_size(&self) -> Option<WindowSize> {
+        let size = termios::tcgetwinsize(std::io::stdout()).ok()?;
+
+        Some(WindowSize {
+            columns: size.ws_col,
+            rows: size.ws_row,
+        })
     }
 
     fn stdout_is_terminal(&self) -> bool {
@@ -330,6 +343,10 @@ pub(crate) mod testing {
         }
 
         fn window_size(&self) -> Option<WindowSize> {
+            self.window
+        }
+
+        fn stdout_window_size(&self) -> Option<WindowSize> {
             self.window
         }
 

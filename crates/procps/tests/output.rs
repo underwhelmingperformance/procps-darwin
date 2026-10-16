@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Checks how `pgrep`, `pkill` and `ps` handle failed writes to standard output
-//! and standard error. The reference harness always connects both streams to
-//! pipes, so it cannot make a write fail.
+//! Checks how `pgrep`, `pkill`, `ps` and `top` handle failed writes to standard
+//! output and standard error. The reference harness always connects both
+//! streams to pipes, so it cannot make a write fail.
 //!
 //! The tests either open the streams for reading only, so that each write fails
 //! with `EBADF`, or close them. For `pgrep` and `pkill`, a write to the lowest
@@ -137,6 +137,43 @@ fn a_stream_that_is_closed_at_start_up_stays_closed(
         run(tool, arguments, redirection)?,
         (status, stderr.to_owned())
     );
+
+    Ok(())
+}
+
+// procps-ng's `top` duplicates standard error before it redirects standard
+// error to `/dev/null`, and the duplicate takes the lowest closed descriptor.
+// With only standard output closed, `top` therefore writes its output to
+// standard error. With standard input closed as well, the duplicate takes
+// descriptor 0, standard output stays closed, and `close_stdout` reports the
+// failure with `argv[0]`, because procps-ng's `top` does not set
+// `program_invocation_name`. Batch mode flushes each frame, so nothing is
+// pending at the end, and the error comes from `fclose`.
+#[rstest]
+#[case::standard_output(false, ">&-", Some(0), true)]
+#[case::standard_input_and_output(false, "<&- >&-", Some(1), false)]
+#[case::batch_with_standard_input_and_output(true, "<&- >&-", Some(1), false)]
+fn top_writes_to_standard_error_when_standard_output_is_closed(
+    #[case] batch: bool,
+    #[case] redirection: &str,
+    #[case] status: Option<i32>,
+    #[case] usage_on_stderr: bool,
+) -> std::io::Result<()> {
+    let _alone = alone();
+    let tool = env!("CARGO_BIN_EXE_top");
+    let usage = Command::new(tool).arg("-h").output()?.stdout;
+    let arguments = if batch {
+        format!("-b -n 1 -p {}", std::process::id())
+    } else {
+        "-h".to_owned()
+    };
+    let stderr = if usage_on_stderr {
+        String::from_utf8_lossy(&usage).into_owned()
+    } else {
+        format!("{tool}: write error: Bad file descriptor\n")
+    };
+
+    assert_eq!(run(tool, &arguments, redirection)?, (status, stderr));
 
     Ok(())
 }

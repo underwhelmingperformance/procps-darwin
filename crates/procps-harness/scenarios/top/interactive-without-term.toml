@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "without -b and without TERM, curses exits with status 1, and its message goes to /dev/null"
+command = ["top", "-n", "1"]

@@ -1,0 +1,5 @@
+status = 1
+stdout = ""
+stderr = """
+top: option '-A' must be used alone
+"""

@@ -227,3 +227,17 @@ SPDX-FileCopyrightText = [
   "1999-2004 Albert Cahalan",
 ]
 SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# These golden files contain the usage text of procps-ng's top and the names of
+# its fields, from procps-ng's src/top/top_nls.c, so the files have that file's
+# copyright holder and licence: the GNU Library General Public License version
+# 2 or any later version. The procps-harness test in tests/reuse.rs checks that
+# this list contains exactly the golden files of top with that text.
+[[annotations]]
+path = [
+  "crates/procps-harness/golden/top/help-long.toml",
+  "crates/procps-harness/golden/top/help.toml",
+  "crates/procps-harness/golden/top/list-fields.toml",
+]
+SPDX-FileCopyrightText = "2011-2025 Jim Warner <james.warner@comcast.net>"
+SPDX-License-Identifier = "LGPL-2.0-or-later"

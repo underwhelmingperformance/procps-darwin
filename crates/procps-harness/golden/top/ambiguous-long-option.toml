@@ -1,0 +1,5 @@
+status = 1
+stdout = ""
+stderr = """
+top: option '--i' is ambiguous; possibilities: '--idle-toggle' '--iterations'
+"""

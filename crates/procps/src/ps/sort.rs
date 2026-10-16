@@ -167,7 +167,7 @@ pub(crate) enum Value {
 
 impl Value {
     /// The order of `self` and `other`, which come from the same item.
-    fn compare(&self, other: &Self) -> Ordering {
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Missing, Self::Missing) => Ordering::Equal,
             (Self::Missing, _) => Ordering::Less,

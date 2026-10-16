@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-H shows each thread"
+command = ["top", "-b", "-n", "1", "-H", "-p", "{a1}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+threads = 2
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["PID", "USER", "VIRT", "RES", "%MEM", "TIME+"]

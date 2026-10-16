@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "without -w, a COLUMNS narrower than 3 gives 3 columns, and -1 keeps the number of lines the same on every system"
+command = ["top", "-b", "-n", "1", "-1", "-p", "{a1}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[environment]
+COLUMNS = "2"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

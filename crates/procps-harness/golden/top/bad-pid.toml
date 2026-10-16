@@ -1,0 +1,8 @@
+status = 1
+stdout = ""
+stderr = """
+top: bad pid 'abc'
+"""
+
+[fixtures]
+a1 = "running"

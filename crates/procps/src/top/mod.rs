@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `top`.
+
+mod batch;
+mod entry;
+mod error;
+mod fields;
+mod getopt;
+mod number;
+mod options;
+mod parser;
+mod row;
+mod sample;
+mod summary;
+mod terminfo;
+mod text;
+mod window;
+
+pub use entry::entry;

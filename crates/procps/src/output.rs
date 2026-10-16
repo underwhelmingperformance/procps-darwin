@@ -252,6 +252,31 @@ impl Output {
         }
     }
 
+    /// The streams of [`Output::new`], for `top`, which calls
+    /// [`darwin_proc::duplicate_standard_error`] at start-up as procps-ng's
+    /// `top` calls `dup` on standard error. When standard output was closed
+    /// at start-up and the duplicate did not take its descriptor, because
+    /// standard input was closed too or standard error was closed, standard
+    /// output stays closed, so `fclose` fails with `EBADF`.
+    ///
+    /// ```
+    /// let _output = procps::output::Output::with_duplicated_standard_error();
+    /// ```
+    #[must_use]
+    pub fn with_duplicated_standard_error() -> Self {
+        let closed = ClosedStreams::at_start();
+        let duplicated = closed.first() == Some(StandardStream::Output)
+            && !closed.contains(StandardStream::Error);
+        let close_error =
+            (closed.contains(StandardStream::Output) && !duplicated).then_some(Errno::BADF);
+        let Self { stdout, stderr } = Self::new();
+
+        Self {
+            stdout: stdout.closing_with(close_error),
+            stderr,
+        }
+    }
+
     /// Records that the tool opened a pid file from a path. procps-ng keeps
     /// the file open on the lowest free descriptor. When standard input and
     /// standard output were both closed at start-up, that descriptor is

@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "without -b, a known TERM and a standard input that is not a terminal fail the tty get"
+command = ["top", "-n", "1"]
+
+[environment]
+TERM = "dumb"
