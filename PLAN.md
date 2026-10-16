@@ -1575,34 +1575,154 @@ processes. An integration test starts a child with a known nice value.
 
 ### Phase 6: top
 
-#### 6.1 Sampling
+#### 6.1 Sampling (done)
 
-Periodic snapshots and the per-interval deltas for `%CPU`, page-fault deltas and
-I/O, with thread mode and the Irix and Solaris CPU modes.
+Periodic snapshots and the per-interval deltas for `%CPU` and the page faults,
+with thread mode and the Irix and Solaris CPU modes.
 
-#### 6.2 Summary area
+`procps::top` translates the parts of procps-ng's `src/top/top.c` that refresh
+the tasks, the processors and the memory, and the history that `library/pids.c`
+keeps for its deltas. `top` takes a snapshot through `ProcessSource` at each
+refresh, as procps-ng reads `/proc`. It reads once before the first frame and
+waits 200 milliseconds, so that the first frame has deltas, as procps-ng does.
+The first read asks only for the times, the faults and the system statistics,
+which the deltas need, so a field such as `CODE` does not make `top` walk the
+memory regions twice. The history is keyed by each task's ID, as procps-ng keys
+it, and keeps threads apart from processes, because a Darwin thread's ID is not
+a pid. As in procps-ng, a task that the previous refresh did not see counts all
+its ticks, and none of its faults. `%CPU` divides a task's ticks by the seconds
+since the previous refresh, measured with the snapshots' time since boot, and in
+Solaris mode also by the number of processors. procps-ng reads `/proc/meminfo`
+again only when three seconds have passed by the wall clock since it last read
+it. `top` reads the memory and swap figures in every snapshot, and updates the
+figures that the frames show only every three seconds, so the frames show the
+same values as procps-ng's. Reading the figures takes about 4 microseconds,
+which does not justify a separate request to the helper. procps-ng 4.0.7's `top`
+has no I/O deltas, so `top` has none either. The tests replace the source and
+the waits, so they need no sleeps.
+
+#### 6.2 Summary area (done)
 
 Uptime and load, task and thread counts by state, CPU lines (`us`, `sy`, `ni`
 and `id` from Darwin ticks; `wa`, `hi`, `si` and `st` show `0.0`), per-CPU
 lines, the memory and swap lines using the 2.3 mapping, and the bar and block
 graph modes.
 
-procps-ng 4.0.7's `top` can show only the performance cores or only the
-efficiency cores. Apple silicon has both kinds, so that toggle needs each
-processor's core type, which `Host::processors` does not report yet.
+`top` translates `summary_show`, its helpers and `show_special`, which removes
+the formatting directives and cuts each line to the screen's width. procps-ng's
+defaults without a `toprc`, which the reference harness also uses, give each
+processor its own summary entry, print two entries side by side on each line,
+and draw block graphs, which are spaces in batch mode. `-1` combines every
+processor into one entry, and then each entry has a line of its own, as
+procps-ng's `wins_stage_2` decides. `toprc` and interactive commands, which
+tasks 6.5 and 6.6 add, can show numbers without graphs or bar graphs, combine
+several processors into one entry, and print three or four entries on one line.
+Unit tests check the numbers, the bar graphs, the combined processors and three
+entries on one line.
 
-#### 6.3 Fields and sorting
+procps-ng 4.0.7's `top` can show only the performance cores or only the
+efficiency cores, with the interactive `5` command or the `core_types` setting
+of `toprc`. Batch mode has no option for it, and `-1` turns it off, so `top`
+does not read core types yet. Task 6.5 adds the command, with a source in
+`darwin-proc`. On Apple silicon, each processor's entry in IOKit's device tree,
+`IODeviceTree:/cpus/cpu<N>`, has its `logical-cpu-id` and a `cluster-type`, so
+the cores can be told apart without the hyper-threads that procps-ng's library
+looks for. The cluster types are not only `E` and `P`, because hwloc's Darwin
+code also recognises `M`. Task 6.5 must decide how each cluster type maps to
+procps-ng's performance and efficiency cores.
+
+#### 6.3 Fields and sorting (done)
 
 Every procps-ng field with its Darwin source, `-` for concepts that macOS lacks,
-and the Darwin extensions from 5.4. This task also decides whether `CODE` and
-`ps`'s `trs` count only the main executable's `__TEXT` segment (task 5.4).
+and the Darwin extensions from 5.4.
 
-#### 6.4 Batch mode
+`top` translates `task_show` and the formatting functions that it calls, and
+sorts as `procps_pids_sort` does, with a stable sort by the item of the sort
+field. The forest view sorts by start time and puts each child after its parent,
+as `forest_begin` does. `docs/mappings.md` lists each field's Darwin source. The
+Darwin fields are `ARCH`, `CSW`, `CYCLES`, `ENERGY`, `FOOT`, `INSTRS` and
+`MAXFOOT`. `top`'s field names are its column headers, so they are short, and
+none is a procps-ng field name. `RSlk` shows the wired size, so `top` has no
+`WIRED` field. `RSan`, `RSfd`, `SWAP` and `USED` come from `task_info` with
+`TASK_VM_INFO`, which gives a task's anonymous, file-backed and compressed
+memory. Darwin keeps no total of a task's shared memory, so `RSsh` and `SHR`
+show `-`.
+
+`CODE` and `ps`'s `trs` keep the meaning that task 2.3 gave `trs`: the
+executable regions outside the submaps. Linux's code size in `statm` is the main
+executable's code, so the executable's `__TEXT` segment would be closer for a
+program that loads libraries outside the shared cache. The helper already sends
+the totals of the executable and private writable regions to every user, and
+`CODE`, `DATA`, `trs` and `size` all use them, so the two tools agree. A
+separate size for `__TEXT` would need another value in the helper's protocol.
+
+#### 6.4 Batch mode (done)
 
 `-b` with all command-line options (`-n`, `-d`, `-p`, `-u`, `-U`, `-o`, `-O`,
 `-w`, `-H`, `-i`, `-c`, `-S`, `-E`, `-e`, `-1`, `-s`, `-A`), verified through
-the reference harness. Batch mode comes before interactive mode because scripts
-depend on its exact output.
+the reference harness where the output allows it. Batch mode comes before
+interactive mode because scripts depend on its exact output.
+
+`top` reads its command line with a translation of glibc 2.44's `getopt_long`
+and of procps-ng's `parse_args`. When `getopt_long` gives an option no argument,
+`parse_args` takes the next argument as the option's value if that argument does
+not start with `-`. The errors exit with status 1 and procps-ng's messages.
+`top` does not read `toprc` yet (task 6.6) or `/etc/toprc` (task 6.7), so it
+starts from procps-ng's defaults, as procps-ng does without those files. `-A`
+restores those defaults, and keeps the effect of `-b`, `-H` and `-s` earlier in
+its cluster, because procps-ng keeps those settings outside `Rc`.
+
+`-h`, `-V` and `-O` work without `-b`. A command that would show the tasks
+without `-b` exits with status 1, as procps-ng's interactive mode does when it
+cannot start.
+
+- procps-ng's `setupterm` exits silently when `TERM` is unset, when ncurses
+  finds no usable terminfo entry for it, and when the entry is generic (`gn`) or
+  a hard copy (`hc`). Its message is lost, because procps-ng has redirected
+  standard error to `/dev/null` by then. `top` exits silently in the same cases.
+  It searches `TERMINFO`, `~/.terminfo`, `TERMINFO_DIRS` and
+  `/usr/share/terminfo`, in ncurses' order, and reads at most the 32769 bytes of
+  each candidate file that ncurses reads. It reads the header and the standard
+  capabilities of an entry in terminfo's compiled format with the reads of
+  ncurses 6.6's `_nc_read_termtype`, which accept a short name field and a
+  missing padding byte. It does not check the extended capabilities, read hashed
+  databases or accept a description encoded in `TERMINFO`, and it tries both the
+  letter and the hexadecimal subdirectory of each directory.
+- When standard input is not a terminal, procps-ng prints `failed tty get`, and
+  so does `top`.
+- Otherwise `top` prints a message that interactive mode is not implemented yet.
+
+In batch mode, `top` ignores `SIGHUP`, as procps-ng does. procps-ng's handler
+for `SIGINT`, `SIGTERM` and the other signals that end `top` writes the output
+that `top` has buffered before it exits. `top` exits from its handler without
+writing it, for the reasons that `docs/mappings.md` gives for `ps`. procps-ng
+duplicates standard error at start-up, and the duplicate takes the lowest closed
+descriptor. When only standard output is closed, `top` therefore writes its
+output to standard error and exits with status 0. When standard input is closed
+too, the duplicate takes descriptor 0, standard output stays closed, and `top`
+reports a write error with status 1. `top` duplicates standard error in the same
+way, and its write errors start with `argv[0]`, as procps-ng's `close_stdout`
+messages do.
+
+When `TIOCGWINSZ` on standard output reports positive numbers of rows and
+columns, batch mode uses that number of columns. Otherwise it takes the width
+that curses gives the `dumb` terminal: a positive `COLUMNS`, then a positive
+number of columns from `TIOCGWINSZ`, then 80 columns. The width is then limited
+to 3 to 512 columns. `-w` sets the width, or without a number reads `COLUMNS`
+and `LINES`.
+
+The reference scenarios in `scenarios/top/` check the usage text, the field
+names, the errors, interactive mode's failures, and frames of the scenario's
+processes with masks. The frames check the task counts, the column header and
+the unmasked columns for the default fields, two frames, the forest view,
+command names, sorting by pid and by command, narrow and wide lines, `COLUMNS`
+with and without `-w`, `LINES`, the idle filter and threads. With
+`top-summary = "labels"`, they check the summary lines that `-1` and `-E`
+choose. The other columns and the rest of the summary differ between Linux and
+macOS, so the harness cannot check the values of `-e` and `-S`. Unit tests check
+those, the summary area, the fields, the user filters of `-u` and `-U`, which
+cannot select only the scenario's processes, and whole frames against
+`FixtureSource`. An integration test checks that batch mode ignores `SIGHUP`.
 
 #### 6.5 Interactive mode
 
@@ -1667,9 +1787,9 @@ summary of `docs/mappings.md`.
 - The interactive part of `top` is the largest single item. If it needs cutting,
   inspect mode (`Y`) and alternate windows (`A`) are the least used parts.
 - Walking memory regions for every process takes several seconds, which is
-  longer than `top`'s default refresh interval of 3 seconds (task 1.5). `top`
-  should walk regions only when a displayed field needs them, and those fields
-  may need a slower refresh or a cache.
+  longer than `top`'s default refresh interval of 1.5 seconds (task 1.5). `top`
+  walks regions only when it shows or sorts by `CODE`, `DATA` or `USS`, and
+  those fields may need a slower refresh or a cache.
 - A pid can be reused between enumeration and a later read. Records compare
   start times to detect this; the tools then treat the process as exited.
 
