@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-w leaves out the fields that do not fit"
+command = ["top", "-b", "-n", "1", "-w", "40", "-p", "{a1}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

@@ -4,4 +4,6 @@
 
 //! procps-ng's `top` for macOS.
 
-fn main() {}
+fn main() -> std::process::ExitCode {
+    procps::top::entry()
+}

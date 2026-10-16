@@ -151,6 +151,133 @@ each processor:
 Darwin's tick counters are 32 bits wide and wrap, so each difference is taken
 modulo 2³².
 
+## Other values in `top`'s summary
+
+The first line of `top`'s summary shows the time since boot. procps-ng reads it
+from `/proc/uptime`, and the tools read it from `mach_continuous_time`. Both
+include the time that the system has slept. The number of users is the number of
+login sessions in the login records. procps-ng counts the same records, unless
+it is built with systemd or elogind. Such a build first asks for the sessions,
+and counts those whose class starts with `user`. If it finds no sessions, it
+counts the login records. The load averages come from `getloadavg`.
+
+The line of task counts includes a task among the sleeping tasks when the tools
+cannot read its state, and the state column then shows `-`. procps-ng counts
+Linux's other states, such as the idle state `I`, in the same place.
+
+Each processor line shows one entry of `host_processor_info`, and the line for
+every processor together shows their sum, where procps-ng shows the first line
+of `/proc/stat`. procps-ng can show the performance and efficiency cores of a
+hybrid processor apart, with its interactive `5` command or a setting in
+`toprc`, and it finds a core's type from the hyper-threads that `/proc/cpuinfo`
+lists for it. Batch mode does not offer that choice, so the tools do not yet
+read the core types of Apple silicon.
+
+## Fields of `top`
+
+`top`'s fields come from the same Darwin values as `ps`'s columns. The tools
+compute them as procps-ng's library computes its items:
+
+| Field                | Linux source                                | Darwin source                                                              |
+| -------------------- | ------------------------------------------- | -------------------------------------------------------------------------- |
+| `TIME`, `TIME+`      | `utime` and `stime`                         | the user and system time of `PROC_PIDTASKINFO`, or of the thread with `-H` |
+| `%CPU`               | the change in `utime` and `stime`           | the change in the same times since the last frame                          |
+| `VIRT`, `RES`, `RSS` | `statm` and `smaps_rollup`                  | `pti_virtual_size` and `pti_resident_size`                                 |
+| `%MEM`               | `RES` divided by `MemTotal`                 | `pti_resident_size` divided by `hw.memsize`                                |
+| `CODE`               | the text size in `statm`                    | the executable regions that are not submaps, as for `ps`'s `trs`           |
+| `DATA`               | the data size in `statm`                    | the private writable regions that are not submaps, as for `ps`'s `size`    |
+| `USS`                | private pages in `smaps_rollup`             | the private resident pages of the regions, as for `ps`'s `uss`             |
+| `RSlk`               | `VmLck`                                     | `ri_wired_size` from `proc_pid_rusage`                                     |
+| `RSan`               | `RssAnon` in `status`                       | `internal` and `reusable` from `task_info` with `TASK_VM_INFO`             |
+| `RSfd`               | `RssFile` in `status`                       | `external` from `task_info` with `TASK_VM_INFO`                            |
+| `SWAP`               | `VmSwap` in `status`                        | `compressed` from `task_info` with `TASK_VM_INFO`                          |
+| `USED`               | `VmRSS` and `VmSwap` in `status`            | `pti_resident_size` and `compressed`                                       |
+| `nMaj`, `nMin`       | `majflt` and `minflt`                       | the page faults and page-ins of [Page faults][page-faults]                 |
+| `vMj`, `vMn`         | the change in `majflt` and `minflt`         | the change in the same counts since the last frame                         |
+| `ioR`, `ioW`         | `read_bytes` and `write_bytes`              | the disk I/O counts of [Disk I/O][disk-io]                                 |
+| `nFD`                | the size of `/proc/<pid>/fd`                | the count of [Open files][open-files]                                      |
+| `PR`, `NI`, `CLS`    | the priority, the nice value and the policy | the values of [Priority, nice and scheduling policy][priority]             |
+| `nDRT`               | none, so Linux shows 0                      | none, so 0                                                                 |
+
+The times are in ticks of 10 milliseconds, as Linux counts them. With `-S`,
+`TIME` and `TIME+` add the times of the children that the process has reaped,
+from `proc_pid_rusage`, as for `ps`'s `cuc`. Linux keeps the children's times
+for the whole process, so with `-H` each thread adds its process's children's
+times to its own.
+
+`CODE` and `DATA` need a walk of the memory regions, so `top` reads the regions
+only when it shows or sorts by one of them, or by `USS`. The helper sends the
+totals of `CODE` and `DATA` to every user, as Linux shows every user `statm`,
+and the regions for `USS` only to the owner and to root.
+
+`task_info` with `TASK_VM_INFO` gives a task's resident anonymous memory
+(`internal`), its resident file-backed memory (`external`), its reusable pages
+(`reusable`) and its memory in the compressor (`compressed`). The reusable pages
+are resident anonymous pages that `malloc` has marked with `MADV_FREE_REUSABLE`,
+which `internal` leaves out. Linux counts the pages after `MADV_FREE` in
+`RssAnon` until it reclaims them, so `RSan` shows `internal` plus `reusable`,
+and `RSfd` shows `external`. For each of the 878 processes that a probe could
+read on macOS 27, `RSan` and `RSfd` added up to `RES`. Under memory pressure,
+Darwin compresses anonymous pages, and writes compressed pages to swap later.
+`SWAP` approximates Linux's `VmSwap` with `compressed`, which counts the task's
+anonymous pages in the compressor, both those in memory and those written to
+swap. `VmSwap` counts only the swapped private anonymous pages, and leaves out
+swapped shared memory. `USED` adds `compressed` to `RES`. Linux counts shared
+anonymous memory and the pages of `tmpfs` in `RSsh`. Darwin counts shared
+anonymous memory in `internal` and keeps no total of shared memory, so `RSan`
+includes the shared anonymous memory, and `RSsh` and `SHR`, which adds `RSsh` to
+`RSfd`, show `-`. `top` reads the memory kinds only when it shows or sorts by
+`SWAP`, `USED`, `RSan` or `RSfd`. The helper sends them to every user, as Linux
+shows every user `/proc/<pid>/status`. Without the helper, `task_name_for_pid`
+gives an unprivileged caller a task name port only for its own processes, and
+the fields show `-` for other processes. Without the helper, root can also read
+other users' processes that are still running, subject to the kernel's access
+checks.
+
+Darwin does not report how many processes share each page, so `PSS`, `PSan`,
+`PSfd` and `PSsh` show `-`, as `ps`'s `pss` does. `ioRop` and `ioWop` show `-`,
+because Darwin does not count a process's read and write calls. The fields for
+Linux concepts that macOS lacks show `-` too: `P`, `NU`, `WCHAN`, `CGROUPS`,
+`CGNAME`, `LXC`, `Docker`, `AGID`, `AGNI`, `OOMa`, `OOMs`, `LOGID` and the
+namespace fields.
+
+With `-H`, each thread that the source can read is a row, as for `pgrep -w`
+under [Threads][threads]. A process is one row when the source cannot read its
+threads or when it has none. `PID` shows the 64-bit Darwin thread ID, which is
+usually wider than the column, so procps-ng's rule for a number that does not
+fit cuts it with `+`. A thread's `%CPU`, `TIME`, `TIME+`, state, `PR` and `CLS`
+are its own, as for a thread's row in `ps`. Without `-c`, which shows command
+names, `COMMAND` shows the process's command line, or, when the source could not
+read the arguments, the task's name in brackets. With `-c`, the main thread's
+row shows the process's name, and the row of any other thread shows the thread's
+name, which is the process's name if the thread has not set one. Darwin keeps
+one nice value for each process, so `NI` shows the process's value. Darwin
+reports no page faults for a thread, so `nMaj`, `nMin`, `vMj` and `vMn` show `-`
+in a thread's row. Most other fields show the process's values.
+
+`top` adds fields for the Darwin values that `ps` shows as extensions. `top`'s
+field names are column headers, so these names are short. None is the name of
+one of procps-ng's fields, and `top -O` lists them after procps-ng's fields:
+
+| Field     | Value                                         | Darwin source                              |
+| --------- | --------------------------------------------- | ------------------------------------------ |
+| `ARCH`    | `x86_64` under Rosetta, and `arm64` otherwise | `P_TRANSLATED` in `kinfo_proc`'s `p_flag`  |
+| `CSW`     | context switches                              | `pti_csw` from `PROC_PIDTASKINFO`          |
+| `CYCLES`  | CPU cycles                                    | `ri_cycles` from `proc_pid_rusage`         |
+| `ENERGY`  | energy used, in millijoules                   | `ri_energy_nj` from `proc_pid_rusage`      |
+| `FOOT`    | physical footprint                            | `ri_phys_footprint` from `proc_pid_rusage` |
+| `INSTRS`  | instructions retired                          | `ri_instructions` from `proc_pid_rusage`   |
+| `MAXFOOT` | largest physical footprint since start        | `ri_lifetime_max_phys_footprint`           |
+
+`FOOT` and `MAXFOOT` are memory sizes, which `-e` scales as it scales `RES`.
+`RSlk` shows the wired size, so `top` has no separate Darwin field for it.
+
+[page-faults]: #page-faults
+[disk-io]: #disk-io
+[open-files]: #open-files
+[priority]: #priority-nice-and-scheduling-policy
+[threads]: #threads
+
 ## Process sizes
 
 procps-ng computes `ps`'s size columns from `/proc/<pid>/stat`,
@@ -515,15 +642,14 @@ versions that it was compiled with, which `ps` leaves out.
 ## `kernel_task`
 
 `kernel_task` has process ID 0, and even root cannot read its executable path,
-its command line or its memory regions. Where `top` shows it, its `exe` column
-therefore shows `-`, its command line shows `[kernel_task]` as for a Linux
-kernel thread, and the region columns show `-`.
+its command line or its memory regions.
 
 Linux does not show its idle tasks, which have process ID 0, in `/proc`, so
-procps-ng never selects a process with ID 0. `ps`, `pgrep` and `pkill` leave out
-`kernel_task`. `kill(2)` reads the process ID 0 as the caller's process group,
-so a script that passes `pgrep`'s output to `kill` would otherwise signal its
-own process group, and so would `pkill`. `Pid::send_signal` also refuses pid 0.
+procps-ng never selects a process with ID 0. `ps`, `pgrep`, `pkill` and `top`
+leave out `kernel_task`. `kill(2)` reads the process ID 0 as the caller's
+process group, so a script that passes `pgrep`'s output to `kill` would
+otherwise signal its own process group, and so would `pkill`. `Pid::send_signal`
+also refuses pid 0.
 
 ## Signals
 

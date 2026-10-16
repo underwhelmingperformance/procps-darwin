@@ -1,0 +1,775 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+// SPDX-FileCopyrightText: 2002-2026 Jim Warner <james.warner@comcast.net>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Translated from procps-ng v4.0.7 src/top/top.c (`calibrate_fields`,
+// `build_headers`, `window_show`, `window_hlp`, `wins_usrselect` and the
+// forest view).
+
+use crate::{
+    ps::print::Context,
+    top::{
+        fields::{Alignment, Field, PID_WIDTH, Width},
+        options::{UserFilter, UserMatch, Window, WindowFlags},
+        row::{Row, Settings, cell, sort_value},
+        text::justify_header,
+    },
+};
+
+/// The columns of a window on a screen of a given width.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Columns {
+    /// The fields that fit, with their widths (`procflgs` and `maxpflgs`).
+    pub(crate) fields: Vec<(Field, usize)>,
+    /// The column header (`columnhdr`).
+    pub(crate) header: Vec<u8>,
+}
+
+impl Columns {
+    /// The columns of `window` on a screen of `columns`, with `processors`
+    /// processors, as procps-ng's `calibrate_fields` and `build_headers`
+    /// choose them.
+    pub(crate) fn new(window: &Window, columns: usize, processors: usize) -> Self {
+        let processor_width = processors.to_string().len().max(2);
+        let fixed = |field: Field| match field.spec().width {
+            Width::Fixed(width) => Some(width),
+            Width::Pid => Some(PID_WIDTH),
+            Width::Processor => Some(processor_width),
+            Width::Variable => None,
+        };
+        let mut shown: Vec<Field> = window
+            .fields
+            .iter()
+            .filter(|(_, shown)| *shown)
+            .map(|&(field, _)| field)
+            .collect();
+
+        if shown.is_empty() {
+            shown.push(Field::Pid);
+        }
+
+        let mut used = 0;
+        let mut variable_cells = 0;
+        let mut variable_count = 0;
+        let mut fitting = Vec::new();
+
+        for field in shown {
+            let name = field.spec().name;
+            let length = fixed(field).unwrap_or(name.len()) + 1;
+
+            if columns < used + length {
+                break;
+            }
+
+            if fixed(field).is_none() {
+                variable_count += 1;
+                variable_cells += name.len();
+            }
+
+            used += length;
+            fitting.push(field);
+        }
+
+        let room = variable_cells + columns - used;
+        let variable_width = room.checked_div(variable_count).unwrap_or(room);
+
+        let fields: Vec<(Field, usize)> = fitting
+            .into_iter()
+            .map(|field| (field, fixed(field).unwrap_or(variable_width)))
+            .collect();
+        let header = fields
+            .iter()
+            .flat_map(|&(field, width)| {
+                let spec = field.spec();
+                let right = match spec.alignment {
+                    Alignment::Text => window.flags.contains(WindowFlags::SHOW_JRSTRS),
+                    Alignment::Number => window.flags.contains(WindowFlags::SHOW_JRNUMS),
+                };
+
+                justify_header(spec.name.as_bytes(), width, right)
+            })
+            .collect();
+
+        Self { fields, header }
+    }
+}
+
+/// Whether `row` passes the user filter (`wins_usrselect`). `-U` compares
+/// the real, saved, file system and effective users. Darwin has no file
+/// system user, which is the effective user on Linux unless a process
+/// changes it.
+fn selected_user(filter: Option<&UserFilter>, row: &Row<'_>) -> bool {
+    let Some(filter) = filter else {
+        return true;
+    };
+    let credentials = &row.task.process().info.credentials;
+    let matches = match filter.matching {
+        UserMatch::Any => [credentials.ruid, credentials.svuid, credentials.euid]
+            .iter()
+            .any(|uid| uid.as_raw() == filter.uid),
+        UserMatch::Effective => credentials.euid.as_raw() == filter.uid,
+    };
+
+    matches == filter.include
+}
+
+/// Whether `child` is a thread or a child process of `parent`, as
+/// procps-ng's `forest_adds` decides: `parent` is the leader of its process,
+/// and `child` is one of the process's other threads or the leader of a
+/// child process. procps-ng compares Linux's task IDs, and the leader's task
+/// ID is the pid, whereas a Darwin thread's ID is not.
+fn is_child(parent: &Row<'_>, child: &Row<'_>) -> bool {
+    let (parent, child) = (&parent.task, &child.task);
+
+    if !parent.is_leader() {
+        return false;
+    }
+
+    let pid = parent.process().info.pid;
+    let child_process = &child.process().info;
+
+    (child_process.pid == pid && !child.is_leader())
+        || (child_process.ppid == pid && child.is_leader())
+}
+
+/// Adds the row at `index`, at `level`, and then its descendants, to
+/// `order`, as procps-ng's `forest_adds` does.
+fn add_to_forest(
+    index: usize,
+    level: usize,
+    rows: &[Row<'_>],
+    levels: &mut [usize],
+    order: &mut Vec<usize>,
+) {
+    if order.len() >= rows.len() {
+        return;
+    }
+
+    let level = level.min(101);
+
+    levels[index] = level;
+    order.push(index);
+
+    for child in index + 1..rows.len() {
+        if is_child(&rows[index], &rows[child]) {
+            add_to_forest(child, level + 1, rows, levels, order);
+        }
+    }
+}
+
+/// The rows in the order of procps-ng's forest view (`forest_begin`): sorted
+/// by start time, then each task that is not a descendant of an earlier
+/// task, followed by its descendants, with their levels.
+fn forest(rows: &mut Vec<Row<'_>>, context: &mut Context<'_>) {
+    sort(rows, Field::Started, false, context, WindowFlags::empty());
+
+    let mut levels = vec![0; rows.len()];
+    let mut order = Vec::with_capacity(rows.len());
+
+    for index in 0..rows.len() {
+        if levels[index] == 0 {
+            add_to_forest(index, 0, rows, &mut levels, &mut order);
+        }
+    }
+
+    let arranged: Vec<Row<'_>> = order
+        .iter()
+        .map(|&index| Row {
+            level: levels[index],
+            ..rows[index]
+        })
+        .collect();
+
+    *rows = arranged;
+}
+
+/// Sorts `rows` by `field`, from high to low if `descending`, with a stable
+/// sort, as procps-ng's `procps_pids_sort` does.
+fn sort(
+    rows: &mut Vec<Row<'_>>,
+    field: Field,
+    descending: bool,
+    context: &mut Context<'_>,
+    flags: WindowFlags,
+) {
+    let mut valued: Vec<_> = rows
+        .drain(..)
+        .map(|row| (sort_value(field, &row, context, flags), row))
+        .collect();
+
+    valued.sort_by(|(left, _), (right, _)| {
+        let order = left.compare(right);
+
+        if descending { order.reverse() } else { order }
+    });
+    rows.extend(valued.into_iter().map(|(_, row)| row));
+}
+
+/// What the task area of a window keeps from one frame to the next.
+///
+/// At its first frame with tasks, procps-ng's `window_hlp` starts the window
+/// at the first task that passes the user filter. Batch mode does not scroll
+/// after that, so every later frame starts at the same position in its own
+/// order of tasks, even when an earlier task now passes the filter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Scroll {
+    /// The index of the first task that the window shows (`begtask`).
+    first: i64,
+    /// The scan to make for a visible first task, or 0 (`begnext`).
+    scan: i64,
+}
+
+impl Default for Scroll {
+    /// The state that procps-ng's `wins_stage_2` leaves (`mkVIZrow1`).
+    fn default() -> Self {
+        Self { first: -1, scan: 1 }
+    }
+}
+
+/// The task area of one frame: what a window shows, and what it needs to
+/// show it.
+pub(crate) struct TaskArea<'a> {
+    /// The window.
+    pub(crate) window: &'a Window,
+    /// The columns.
+    pub(crate) columns: &'a Columns,
+    /// The user filter of `-u` or `-U`.
+    pub(crate) user: Option<&'a UserFilter>,
+    /// What the values depend on.
+    pub(crate) settings: &'a Settings,
+}
+
+impl TaskArea<'_> {
+    /// The lines of the task area, each after a newline, as procps-ng's
+    /// `window_show` writes them in batch mode: the column header, then a
+    /// row for each task that fits in `lines` lines. procps-ng removes the
+    /// spaces at the end of each line in batch mode.
+    pub(crate) fn write(
+        &self,
+        mut rows: Vec<Row<'_>>,
+        lines: i64,
+        scroll: &mut Scroll,
+        context: &mut Context<'_>,
+    ) -> Vec<u8> {
+        let mut output = Vec::new();
+        let line = |output: &mut Vec<u8>, bytes: &[u8]| {
+            let end = bytes
+                .iter()
+                .rposition(|&byte| byte != b' ')
+                .map_or(0, |last| last + 1);
+
+            output.push(b'\n');
+            output.extend_from_slice(&bytes[..end]);
+        };
+
+        line(&mut output, &self.columns.header);
+
+        if rows.is_empty() {
+            return output;
+        }
+
+        let flags = self.window.flags;
+
+        if flags.contains(WindowFlags::SHOW_FOREST) {
+            forest(&mut rows, context);
+        } else {
+            sort(
+                &mut rows,
+                self.window.sort,
+                flags.contains(WindowFlags::QSRT_NORMAL),
+                context,
+                flags,
+            );
+        }
+
+        if scroll.scan != 0 {
+            scroll.first = rows
+                .iter()
+                .position(|row| selected_user(self.user, row))
+                .map_or(0, |index| i64::try_from(index).unwrap_or(0));
+            scroll.scan = 0;
+        }
+
+        let window_lines = if self.window.max_tasks > 0 {
+            i64::try_from(self.window.max_tasks).unwrap_or(i64::MAX)
+        } else {
+            lines
+        };
+        let most = lines.min(window_lines.saturating_add(1));
+        let idle = flags.contains(WindowFlags::SHOW_IDLEPS);
+        let mut shown = 1;
+
+        for row in rows.iter().skip(usize::try_from(scroll.first).unwrap_or(0)) {
+            if shown >= most {
+                break;
+            }
+
+            let busy = row.delta.ticks.is_some_and(|ticks| ticks > 0);
+
+            if (!idle && !busy) || !selected_user(self.user, row) {
+                continue;
+            }
+
+            let cells: Vec<u8> = self
+                .columns
+                .fields
+                .iter()
+                .flat_map(|&(field, width)| cell(field, row, width, context, self.settings))
+                .collect();
+
+            line(&mut output, &cells);
+            shown += 1;
+        }
+
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use darwin_proc::{Pid, RunState, Uid};
+    use pretty_assertions::assert_eq;
+    use procps_core::{Field as Value, Process, Snapshot, testing::thread};
+    use rstest::rstest;
+
+    use super::{Columns, Scroll, TaskArea};
+    use crate::{
+        ps::{
+            names::Names,
+            options::Modifiers,
+            print::{
+                Context,
+                tests::{settings, system},
+            },
+        },
+        top::{
+            fields::Field,
+            options::{Scale, UserFilter, UserMatch, Window, WindowFlags},
+            row::{Row, Settings},
+            sample::{
+                Delta,
+                tests::{BOOT, busy, snapshot, system as host},
+            },
+        },
+    };
+
+    #[test]
+    fn the_default_columns_fill_the_screen() {
+        let columns = Columns::new(&Window::default(), 80, 10);
+
+        assert_eq!(
+            (
+                columns.fields,
+                String::from_utf8_lossy(&columns.header).into_owned()
+            ),
+            (
+                vec![
+                    (Field::Pid, 5),
+                    (Field::Euser, 8),
+                    (Field::Priority, 3),
+                    (Field::Nice, 3),
+                    (Field::Virtual, 7),
+                    (Field::Resident, 6),
+                    (Field::Cpu, 5),
+                    (Field::Memory, 5),
+                    (Field::TimeHundredths, 9),
+                    (Field::State, 1),
+                    (Field::Command, 17),
+                ],
+                "  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           "
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_narrow_screen_leaves_out_the_fields_that_do_not_fit() {
+        let mut window = Window::default();
+        window
+            .flags
+            .toggle(WindowFlags::SHOW_JRNUMS | WindowFlags::SHOW_JRSTRS);
+
+        let columns = Columns::new(&window, 40, 10);
+
+        assert_eq!(
+            String::from_utf8_lossy(&columns.header).into_owned(),
+            "PID       USER PR  NI  VIRT    RES    "
+        );
+    }
+
+    /// A process with `pid`, `parent` and `comm` that started `started`
+    /// seconds after boot, owned by `uid`.
+    fn process(pid: i32, parent: i32, comm: &str, started: u64, uid: u32) -> Process {
+        let mut process = busy(pid, 0, 0, 0);
+
+        process.info.ppid = Pid::from(parent);
+        process.info.comm = comm.into();
+        process.info.start_time = SystemTime::UNIX_EPOCH + Duration::from_secs(BOOT + started);
+        process.info.credentials.euid = Uid::from(uid);
+        process.info.credentials.ruid = Uid::from(uid);
+        process.info.credentials.svuid = Uid::from(uid);
+
+        process
+    }
+
+    /// A window that shows only the pid and the command name.
+    fn narrow(flags: WindowFlags) -> Window {
+        Window {
+            fields: vec![(Field::Pid, true), (Field::Command, true)],
+            flags,
+            ..Window::default()
+        }
+    }
+
+    /// The task area of `snapshot` for `window`, with `ticks` for each
+    /// process, `user`, and `lines` lines.
+    fn written(
+        snapshot: &Snapshot,
+        window: &Window,
+        ticks: &[u32],
+        user: Option<&UserFilter>,
+        lines: i64,
+        scroll: &mut Scroll,
+    ) -> String {
+        let system = system();
+        let mut context = Context::new(
+            snapshot,
+            snapshot,
+            settings(Modifiers::empty()),
+            Names::new(&system),
+        );
+        let columns = Columns::new(window, 20, 1);
+        let settings = Settings {
+            flags: window.flags,
+            scale: Scale::Mebibytes,
+            cpu_scale: 1.0,
+            cpu_maximum: 99.9,
+            memory_total: Some(16 << 20),
+        };
+        let area = TaskArea {
+            window,
+            columns: &columns,
+            user,
+            settings: &settings,
+        };
+        let rows = snapshot
+            .processes
+            .iter()
+            .zip(ticks)
+            .map(|(process, &ticks)| Row {
+                task: process.linux_task(),
+                delta: Delta {
+                    ticks: Some(ticks),
+                    ..Delta::default()
+                },
+                level: 0,
+            })
+            .collect();
+
+        String::from_utf8_lossy(&area.write(rows, lines, scroll, &mut context)).into_owned()
+    }
+
+    #[test]
+    fn rows_are_sorted_from_high_to_low() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "ten", 1, 501),
+                process(30, 1, "thirty", 2, 501),
+                process(20, 1, "twenty", 3, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.sort = Field::Pid;
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 0, 0],
+                None,
+                100,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n   30 thirty\n   20 twenty\n   10 ten"
+        );
+    }
+
+    /// The flags to remove from the default ones for command names without
+    /// the forest view.
+    const NAMES_WITHOUT_FOREST: WindowFlags =
+        WindowFlags::SHOW_CMDLIN.union(WindowFlags::SHOW_FOREST);
+
+    #[test]
+    fn idle_tasks_other_users_and_rows_beyond_the_screen_are_left_out() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "idle", 1, 501),
+                process(20, 1, "busy", 2, 501),
+                process(30, 1, "other", 3, 502),
+                process(40, 1, "also", 4, 501),
+                process(50, 1, "hidden", 5, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window
+            .flags
+            .remove(WindowFlags::SHOW_IDLEPS | WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        let user = UserFilter {
+            uid: 501,
+            matching: UserMatch::Effective,
+            include: true,
+        };
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 3, 4, 5, 6],
+                Some(&user),
+                3,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n   20 busy\n   40 also"
+        );
+    }
+
+    #[rstest]
+    #[case::effective(UserMatch::Effective, true, "\n  PID COMMAND\n   20 effective")]
+    #[case::any(
+        UserMatch::Any,
+        true,
+        "\n  PID COMMAND\n   20 effective\n   30 saved\n   40 real"
+    )]
+    #[case::not_effective(
+        UserMatch::Effective,
+        false,
+        "\n  PID COMMAND\n   10 other\n   30 saved\n   40 real"
+    )]
+    #[case::none(UserMatch::Any, false, "\n  PID COMMAND\n   10 other")]
+    fn the_user_filter_compares_the_users_that_its_option_names(
+        #[case] matching: UserMatch,
+        #[case] include: bool,
+        #[case] expected: &str,
+    ) {
+        let user = |pid, comm, [ruid, euid, svuid]: [u32; 3]| {
+            let mut process = process(pid, 1, comm, 1, 0);
+            let credentials = &mut process.info.credentials;
+            credentials.ruid = Uid::from(ruid);
+            credentials.euid = Uid::from(euid);
+            credentials.svuid = Uid::from(svuid);
+
+            process
+        };
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                user(10, "other", [502, 502, 502]),
+                user(20, "effective", [502, 501, 502]),
+                user(30, "saved", [502, 502, 501]),
+                user(40, "real", [501, 502, 502]),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.flags.remove(WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        let filter = UserFilter {
+            uid: 501,
+            matching,
+            include,
+        };
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 0, 0, 0],
+                Some(&filter),
+                100,
+                &mut Scroll::default()
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_window_shows_at_most_its_maximum_of_tasks() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "first", 1, 501),
+                process(20, 1, "second", 2, 501),
+                process(30, 1, "third", 3, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.flags.remove(WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        window.max_tasks = 2;
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 0, 0],
+                None,
+                100,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n   10 first\n   20 second"
+        );
+    }
+
+    #[test]
+    fn the_first_frame_starts_at_the_first_task_of_the_user_filter() {
+        let first = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "other", 1, 502),
+                process(20, 1, "mine", 2, 501),
+            ],
+            host(&[]),
+        );
+        let second = snapshot(
+            2.0,
+            vec![
+                process(5, 1, "early", 0, 501),
+                process(10, 1, "other", 1, 502),
+                process(20, 1, "mine", 2, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.flags.remove(WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        let user = UserFilter {
+            uid: 501,
+            matching: UserMatch::Any,
+            include: true,
+        };
+        let mut scroll = Scroll::default();
+
+        assert_eq!(
+            (
+                written(&first, &window, &[0, 0], Some(&user), 100, &mut scroll),
+                written(&second, &window, &[0, 0, 0], Some(&user), 100, &mut scroll),
+            ),
+            (
+                "\n  PID COMMAND\n   20 mine".to_owned(),
+                "\n  PID COMMAND\n   20 mine".to_owned(),
+            )
+        );
+    }
+
+    #[test]
+    fn the_forest_view_puts_children_under_their_parents() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(1, 0, "launchd", 1, 0),
+                process(10, 1, "shell", 2, 501),
+                process(20, 10, "child", 3, 501),
+                process(30, 1, "daemon", 4, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN);
+        window.sort = Field::Pid;
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 0, 0, 0],
+                None,
+                100,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n    1 launchd\n   10  `- shell\n   20      `- child\n   30  `- daemon"
+        );
+    }
+
+    #[test]
+    fn the_forest_view_orders_the_trees_by_start_time() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(5, 0, "late", 9, 501),
+                process(10, 0, "early", 2, 501),
+                process(20, 10, "second", 7, 501),
+                process(30, 10, "first", 3, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN);
+        window.sort = Field::Pid;
+
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0, 0, 0, 0],
+                None,
+                100,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n   10 early\n   30  `- first\n   20  `- second\n    5 late"
+        );
+    }
+
+    #[test]
+    fn a_process_s_threads_are_its_children_in_the_forest_view() {
+        let mut threaded = process(10, 1, "worker", 1, 501);
+        threaded.threads = Some(Value::Available(vec![
+            thread(8, b"", RunState::Waiting),
+            thread(9, b"io", RunState::Running),
+        ]));
+        let snapshot = snapshot(1.0, vec![threaded], host(&[]));
+        let system = system();
+        let mut context = Context::new(
+            &snapshot,
+            &snapshot,
+            settings(Modifiers::empty()),
+            Names::new(&system),
+        );
+        let window = narrow(WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN);
+        let columns = Columns::new(&window, 20, 1);
+        let settings = Settings {
+            flags: window.flags,
+            scale: Scale::Mebibytes,
+            cpu_scale: 1.0,
+            cpu_maximum: 99.9,
+            memory_total: None,
+        };
+        let area = TaskArea {
+            window: &window,
+            columns: &columns,
+            user: None,
+            settings: &settings,
+        };
+        let rows = snapshot.processes[0]
+            .linux_tasks()
+            .into_iter()
+            .map(|task| Row {
+                task,
+                delta: Delta::default(),
+                level: 0,
+            })
+            .collect();
+
+        assert_eq!(
+            String::from_utf8_lossy(&area.write(rows, 100, &mut Scroll::default(), &mut context))
+                .into_owned(),
+            "\n  PID COMMAND\n    8 worker\n    9  `- io"
+        );
+    }
+}

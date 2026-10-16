@@ -1,0 +1,16 @@
+status = 0
+stdout = """
+[top summary]
+Threads: 3 total, 0 running, 3 sleep, 0 d-sleep, 0 stopped, 0 zombie
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+***** ********* 20   0 ***************  0.0 *************** S harness-alpha --+
+***** ********* 20   0 ***************  0.0 *************** S  `- harness-alph+
+***** ********* 20   0 ***************  0.0 *************** S  `- harness-alph+
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"

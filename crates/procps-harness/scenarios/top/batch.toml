@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "batch mode shows the summary, the header and a row for each selected process"
+command = ["top", "-b", "-n", "1", "-p", "{a1}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

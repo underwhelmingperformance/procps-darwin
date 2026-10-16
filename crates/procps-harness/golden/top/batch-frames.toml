@@ -1,0 +1,24 @@
+status = 0
+stdout = """
+[top summary]
+Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+{a1} ********* 20   0 ***************  0.0 *************** S harness-alpha --+
+{a2} ********* 20   0 ***************  0.0 *************** S harness-beta --p+
+
+[top summary]
+Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+{a1} ********* 20   0 ***************  0.0 *************** S harness-alpha --+
+{a2} ********* 20   0 ***************  0.0 *************** S harness-beta --p+
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"
+a2 = "running"

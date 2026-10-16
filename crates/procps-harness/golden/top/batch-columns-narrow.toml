@@ -1,0 +1,16 @@
+status = 0
+stdout = """
+top
+Tas
+%Cp
+GiB
+GiB
+
+
+
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"

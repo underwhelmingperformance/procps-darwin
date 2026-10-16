@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+// SPDX-FileCopyrightText: 2002-2026 Jim Warner <james.warner@comcast.net>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Translated from procps-ng v4.0.7 src/top/top.h and src/top/top.c.
+
+use crate::top::fields::{Field, default_fields};
+
+bitflags::bitflags! {
+    /// A window's mode flags, with procps-ng's values, which `toprc` stores.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) struct WindowFlags: u32 {
+        /// `1`: show the processors together, on one line (`View_CPUSUM`).
+        const VIEW_CPUSUM = 0x0000_8000;
+        /// `2`: show NUMA nodes (`View_CPUNOD`).
+        const VIEW_CPUNOD = 0x0040_0000;
+        /// `l`: show the uptime and load averages (`View_LOADAV`).
+        const VIEW_LOADAV = 0x0000_4000;
+        /// `t`: show the task and processor states (`View_STATES`).
+        const VIEW_STATES = 0x0000_2000;
+        /// `m`: show the memory (`View_MEMORY`).
+        const VIEW_MEMORY = 0x0000_1000;
+        /// `C`: show the scroll coordinates (`View_SCROLL`).
+        const VIEW_SCROLL = 0x0008_0000;
+        /// `z`: colours (`Show_COLORS`).
+        const SHOW_COLORS = 0x0000_0800;
+        /// `b`: bold highlighting (`Show_HIBOLD`).
+        const SHOW_HIBOLD = 0x0000_0400;
+        /// `y`: highlight running tasks (`Show_HIROWS`).
+        const SHOW_HIROWS = 0x0000_0100;
+        /// `c`: show command lines, not names (`Show_CMDLIN`).
+        const SHOW_CMDLIN = 0x0000_0080;
+        /// `S`: cumulative times (`Show_CTIMES`).
+        const SHOW_CTIMES = 0x0000_0040;
+        /// `i`: show idle tasks (`Show_IDLEPS`).
+        const SHOW_IDLEPS = 0x0000_0020;
+        /// The window shows tasks (`Show_TASKON`).
+        const SHOW_TASKON = 0x0000_0010;
+        /// `V`: forest view (`Show_FOREST`).
+        const SHOW_FOREST = 0x0000_0002;
+        /// `R`: sort from high to low (`Qsrt_NORMAL`).
+        const QSRT_NORMAL = 0x0000_0004;
+        /// `j`: justify text to the right (`Show_JRSTRS`).
+        const SHOW_JRSTRS = 0x0004_0000;
+        /// `J`: justify numbers to the right (`Show_JRNUMS`).
+        const SHOW_JRNUMS = 0x0002_0000;
+    }
+}
+
+impl WindowFlags {
+    /// The flags of procps-ng's first window without a `toprc`
+    /// (`DEF_WINFLGS`).
+    pub(crate) const DEFAULT: Self = Self::VIEW_LOADAV
+        .union(Self::VIEW_STATES)
+        .union(Self::VIEW_MEMORY)
+        .union(Self::SHOW_CMDLIN)
+        .union(Self::SHOW_COLORS)
+        .union(Self::SHOW_FOREST)
+        .union(Self::SHOW_HIROWS)
+        .union(Self::SHOW_IDLEPS)
+        .union(Self::SHOW_JRNUMS)
+        .union(Self::SHOW_TASKON)
+        .union(Self::SHOW_HIBOLD)
+        .union(Self::QSRT_NORMAL);
+}
+
+/// How a graph of the summary area draws its parts (`graph_cpus` and
+/// `graph_mems`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Graph {
+    /// Numbers, without a graph.
+    Numbers,
+    /// Bars of `|`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "toprc and the interactive t and m commands select bars, in tasks 6.5 and 6.6"
+        )
+    )]
+    Bars,
+    /// Blocks, which are spaces in reverse video on a terminal.
+    Blocks,
+}
+
+/// The unit of a memory size (`enum scale_enum`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Scale {
+    Kibibytes,
+    Mebibytes,
+    Gibibytes,
+    Tebibytes,
+    Pebibytes,
+    Exbibytes,
+}
+
+/// Which of a task's users `-u` or `-U` compares with the selected user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UserMatch {
+    /// `-u`: the effective user.
+    Effective,
+    /// `-U`: the real, effective, saved or file system user.
+    Any,
+}
+
+/// The user that `-u` or `-U` selects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UserFilter {
+    /// The user ID.
+    pub(crate) uid: u32,
+    /// Which of a task's users must be the user.
+    pub(crate) matching: UserMatch,
+    /// Whether the filter selects the tasks that match, or with `!` the tasks
+    /// that do not.
+    pub(crate) include: bool,
+}
+
+/// What a window shows, and how (`RCW_t`, in part).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Window {
+    /// The fields in their order, and for each field whether the window shows
+    /// it (`fieldscur`).
+    pub(crate) fields: Vec<(Field, bool)>,
+    /// The mode flags (`winflags`).
+    pub(crate) flags: WindowFlags,
+    /// The field to sort by (`sortindx`).
+    pub(crate) sort: Field,
+    /// The most tasks to show, or 0 for no limit (`maxtasks`).
+    pub(crate) max_tasks: usize,
+    /// How the processor lines draw their graphs (`graph_cpus`).
+    pub(crate) graph_cpus: Graph,
+    /// How the memory lines draw their graphs (`graph_mems`).
+    pub(crate) graph_memory: Graph,
+    /// How many more summary lines share a line with each one (`double_up`).
+    pub(crate) double_up: usize,
+    /// The number of processors whose statistics each summary entry adds
+    /// together, or 0 for an entry for each processor (`combine_cpus`).
+    pub(crate) combine_cpus: usize,
+}
+
+impl Default for Window {
+    /// procps-ng's first window without a `toprc`.
+    fn default() -> Self {
+        Self {
+            fields: default_fields(),
+            flags: WindowFlags::DEFAULT,
+            sort: Field::Cpu,
+            max_tasks: 0,
+            graph_cpus: Graph::Blocks,
+            graph_memory: Graph::Blocks,
+            double_up: 1,
+            combine_cpus: 0,
+        }
+    }
+}
+
+/// How wide `-w` makes the output (`Width_mode`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Width {
+    /// Without `-w`: the terminal's width, or otherwise a positive `COLUMNS`,
+    /// or otherwise 80 columns.
+    Terminal,
+    /// `-w` without a number: `COLUMNS` and `LINES`, or 512 columns.
+    Environment,
+    /// `-w` with a number of columns.
+    Columns(usize),
+}
+
+/// What `top` does after it has read its command line.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Command {
+    /// `-h`: print the usage text.
+    Help,
+    /// `-V`: print the version.
+    Version,
+    /// `-O`: list the field names.
+    ListFields,
+    /// Show tasks.
+    Run(Options),
+}
+
+/// Whether `top` shows its frames on a terminal or writes them in batch mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    /// On a terminal, with commands from the keyboard.
+    Interactive,
+    /// `-b`: frames written one after another (`Batch`).
+    Batch,
+}
+
+/// What each row of the task area shows (`Thread_mode`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Tasks {
+    /// A process.
+    Processes,
+    /// `-H`: a thread.
+    Threads,
+}
+
+/// What `%CPU` is relative to (`mode_irixps`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CpuMode {
+    /// Irix mode: one processor, so a task that keeps two processors busy
+    /// uses 200%.
+    Irix,
+    /// Solaris mode: all the processors together.
+    Solaris,
+}
+
+/// The options of a run, after `toprc` and the command line (the parts of
+/// `Rc`, `Curwin` and procps-ng's globals that they set).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Options {
+    /// `-b`: batch mode.
+    pub(crate) mode: Mode,
+    /// `-n`: the number of frames, or `None` for no limit (`Loops`).
+    pub(crate) iterations: Option<u32>,
+    /// `-d`: the seconds between frames (`delay_time`).
+    pub(crate) delay: f32,
+    /// `-s`: secure mode.
+    pub(crate) secure: bool,
+    /// `-H`: show threads.
+    pub(crate) tasks: Tasks,
+    /// `-w`.
+    pub(crate) width: Width,
+    /// `-p`: the processes to show, in the order of the command line
+    /// (`Monpids`).
+    pub(crate) pids: Vec<i32>,
+    /// `-u` or `-U`.
+    pub(crate) user: Option<UserFilter>,
+    /// The window.
+    pub(crate) window: Window,
+    /// `-E`: the unit of the summary's memory sizes (`summ_mscale`).
+    pub(crate) summary_scale: Scale,
+    /// `-e`: the unit of the tasks' memory sizes (`task_mscale`).
+    pub(crate) task_scale: Scale,
+    /// `I`: what `%CPU` is relative to.
+    pub(crate) cpu_mode: CpuMode,
+}
+
+impl Default for Options {
+    /// procps-ng's options without a `toprc` or command-line options
+    /// (`DEF_RCFILE`).
+    fn default() -> Self {
+        Self {
+            mode: Mode::Interactive,
+            iterations: None,
+            delay: 1.5,
+            secure: false,
+            tasks: Tasks::Processes,
+            width: Width::Terminal,
+            pids: Vec::new(),
+            user: None,
+            window: Window::default(),
+            summary_scale: Scale::Gibibytes,
+            task_scale: Scale::Mebibytes,
+            cpu_mode: CpuMode::Irix,
+        }
+    }
+}

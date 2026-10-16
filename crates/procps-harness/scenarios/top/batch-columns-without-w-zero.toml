@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "without -w, a COLUMNS of 0 leaves the 80 columns of the dumb terminal"
+command = ["top", "-b", "-n", "1", "-p", "{a1}"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[environment]
+COLUMNS = "0"
+
+[mask]
+top-summary = "collapsed"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]

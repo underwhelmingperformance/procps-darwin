@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-p rejects a list with a sign anywhere in it"
+command = ["top", "-p", "{a1},-5"]
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"

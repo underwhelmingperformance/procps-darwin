@@ -1,0 +1,14 @@
+status = 0
+stdout = """
+[top summary]
+Tasks: 1 total, 0 running, 1 sleep, 0 d-
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES
+{a1} ********* 20   0 **************
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"

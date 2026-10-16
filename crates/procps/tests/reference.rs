@@ -73,21 +73,30 @@ fn trials() -> Result<Vec<Trial>, ReferenceError> {
 }
 
 /// The lines that this port adds to procps-ng's standard output, by tool and
-/// scenario. `ps L` lists the Darwin columns after procps-ng's specifiers.
-const ADDITIONS: [(&str, &str, &str); 1] = [(
-    "ps",
-    "list-specifiers",
-    concat!(
-        "arch         ARCH    \n",
-        "csw          CSW     \n",
-        "cycles       CYCLES  \n",
-        "energy       ENERGY  \n",
-        "footprint    FOOTPRIN\n",
-        "instrs       INSTRS  \n",
-        "maxfootprint MAXFOOTP\n",
-        "wired        WIRED   \n",
+/// scenario. In the output of `ps L`, the Darwin columns follow procps-ng's
+/// specifiers. In the output of `top -O`, the Darwin fields follow
+/// procps-ng's fields.
+const ADDITIONS: [(&str, &str, &str); 2] = [
+    (
+        "ps",
+        "list-specifiers",
+        concat!(
+            "arch         ARCH    \n",
+            "csw          CSW     \n",
+            "cycles       CYCLES  \n",
+            "energy       ENERGY  \n",
+            "footprint    FOOTPRIN\n",
+            "instrs       INSTRS  \n",
+            "maxfootprint MAXFOOTP\n",
+            "wired        WIRED   \n",
+        ),
     ),
-)];
+    (
+        "top",
+        "list-fields",
+        "ARCH\nCSW\nCYCLES\nENERGY\nFOOT\nINSTRS\nMAXFOOT\n",
+    ),
+];
 
 fn compare(runner: &Runner, file: &ScenarioFile, golden: &Path) -> Result<(), Failed> {
     let mut expected = Outcome::read(golden)?;

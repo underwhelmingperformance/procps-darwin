@@ -1,0 +1,17 @@
+status = 0
+stdout = """
+[top summary]
+Tasks: 3 total, 0 running, 3 sleep, 0 d-sleep, 0 stopped, 0 zombie
+[top summary]
+
+  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
+{session} ********* 20   0 ***************  0.0 *************** S session-leader -+
+{a2} ********* 20   0 ***************  0.0 *************** S harness-beta --p+
+{a1} ********* 20   0 ***************  0.0 *************** S harness-alpha --+
+
+"""
+stderr = ""
+
+[fixtures]
+a1 = "running"
+a2 = "running"
