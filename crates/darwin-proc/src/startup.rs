@@ -295,6 +295,41 @@ pub fn restore_inherited_state() {
     }
 }
 
+/// Duplicates standard error onto the lowest standard descriptor that was
+/// closed at start-up, as `dup(2)` on standard error would have done before
+/// Rust's runtime opened `/dev/null` in its place. Nothing changes when no
+/// standard descriptor was closed or when standard error was closed.
+///
+/// procps-ng's `top` duplicates standard error before it redirects standard
+/// error to `/dev/null`. When only standard output was closed, the duplicate
+/// takes descriptor 1, so `top` writes its output to the original standard
+/// error. When standard input was closed too, the duplicate takes descriptor 0
+/// and standard output stays closed. Call [`restore_inherited_state`] first,
+/// because it replaces a closed standard output.
+///
+/// ```
+/// darwin_proc::restore_inherited_state();
+/// darwin_proc::duplicate_standard_error();
+/// ```
+pub fn duplicate_standard_error() {
+    let closed = ClosedStreams::at_start();
+    let Some(target) = closed.first() else {
+        return;
+    };
+
+    if closed.contains(StandardStream::Error) {
+        return;
+    }
+
+    // SAFETY: descriptor 2 is open, because it was open at start-up and this
+    // crate never closes it. `dup2` replaces `target`, which Rust's runtime
+    // or `restore_inherited_state` opened on `/dev/null`, and a failure
+    // leaves `target` as it was.
+    unsafe {
+        libc::dup2(StandardStream::Error.descriptor(), target.descriptor());
+    }
+}
+
 /// Replaces `descriptor` with `/dev/null` opened for reading only.
 fn make_unwritable(descriptor: libc::c_int) {
     // SAFETY: the path is a NUL-terminated string that outlives the call.
