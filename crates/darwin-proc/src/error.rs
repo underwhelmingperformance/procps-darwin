@@ -26,6 +26,12 @@ pub enum Call {
     /// `proc_pidinfo` with `PROC_PIDTASKINFO`.
     #[display("proc_pidinfo PROC_PIDTASKINFO")]
     TaskInfo,
+    /// `task_name_for_pid`, which returns a task's name port.
+    #[display("task_name_for_pid")]
+    TaskName,
+    /// `task_info` with `TASK_VM_INFO`.
+    #[display("task_info TASK_VM_INFO")]
+    TaskMemory,
     /// `proc_pid_rusage` with `RUSAGE_INFO_V6`.
     #[display("proc_pid_rusage RUSAGE_INFO_V6")]
     ResourceUsage,

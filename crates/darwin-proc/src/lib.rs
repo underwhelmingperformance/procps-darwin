@@ -55,6 +55,6 @@ pub use startup::{
 };
 pub use strerror::strerror;
 pub use system::{Host, LoadAverage, Memory, ProcessorTicks, Swap, TaskTotals};
-pub use task::{SchedulingPolicy, TaskInfo};
+pub use task::{SchedulingPolicy, TaskInfo, TaskMemory};
 pub use thread::{RunState, ThreadInfo};
 pub use user::{Gid, Uid};

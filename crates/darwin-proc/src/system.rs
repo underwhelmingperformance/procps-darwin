@@ -108,7 +108,7 @@ pub struct TaskTotals {
 
 /// One user reference to a send right. Dropping the value releases the
 /// reference.
-struct SendRight(libc::mach_port_t);
+pub(crate) struct SendRight(pub(crate) libc::mach_port_t);
 
 impl SendRight {
     /// A send right to the host port.
@@ -128,7 +128,7 @@ impl Drop for SendRight {
 }
 
 /// The port of the calling task.
-fn task_self() -> libc::mach_port_t {
+pub(crate) fn task_self() -> libc::mach_port_t {
     // SAFETY: the C library sets `mach_task_self_` before `main` runs and
     // again in a forked child, and reading it is what the
     // `mach_task_self()` macro does.
@@ -136,7 +136,7 @@ fn task_self() -> libc::mach_port_t {
 }
 
 /// Converts a `kern_return_t` from `call` into a result.
-fn mach_result(call: Call, code: libc::kern_return_t) -> Result<(), Error> {
+pub(crate) fn mach_result(call: Call, code: libc::kern_return_t) -> Result<(), Error> {
     if code == libc::KERN_SUCCESS {
         return Ok(());
     }

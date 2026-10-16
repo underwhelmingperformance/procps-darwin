@@ -180,6 +180,44 @@ pub struct RusageInfoV6 {
     pub ri_reserved: [u64; 12],
 }
 
+/// The fields of `struct task_vm_info` from `<mach/task_info.h>` that
+/// revision 0 of the structure has. The header packs the structure to 4
+/// bytes.
+#[repr(C, packed(4))]
+pub struct TaskVmInfo {
+    pub virtual_size: u64,
+    pub region_count: i32,
+    pub page_size: i32,
+    pub resident_size: u64,
+    pub resident_size_peak: u64,
+    pub device: u64,
+    pub device_peak: u64,
+    pub internal: u64,
+    pub internal_peak: u64,
+    pub external: u64,
+    pub external_peak: u64,
+    pub reusable: u64,
+    pub reusable_peak: u64,
+    pub purgeable_volatile_pmap: u64,
+    pub purgeable_volatile_resident: u64,
+    pub purgeable_volatile_virtual: u64,
+    pub compressed: u64,
+    pub compressed_peak: u64,
+    pub compressed_lifetime: u64,
+}
+
+/// `TASK_VM_INFO` from `<mach/task_info.h>`.
+pub const TASK_VM_INFO: libc::task_flavor_t = 22;
+
+/// `TASK_VM_INFO_REV0_COUNT` from `<mach/task_info.h>`: the size of
+/// [`TaskVmInfo`] in integers.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the struct has 36 integers, and the count 36 fits in a mach_msg_type_number_t"
+)]
+pub const TASK_VM_INFO_REV0_COUNT: libc::mach_msg_type_number_t =
+    (size_of::<TaskVmInfo>() / size_of::<libc::integer_t>()) as _;
+
 /// `struct mach_timebase_info` from `<mach/mach_time.h>`. The `libc` crate's
 /// declaration is deprecated in favour of the `mach2` crate.
 #[repr(C)]
@@ -236,6 +274,13 @@ unsafe extern "C" {
         flavor: libc::c_int,
         info: *mut libc::integer_t,
         count: *mut libc::mach_msg_type_number_t,
+    ) -> libc::kern_return_t;
+
+    /// `task_name_for_pid` from `<mach/mach_traps.h>`.
+    pub fn task_name_for_pid(
+        target: libc::mach_port_t,
+        pid: libc::pid_t,
+        name: *mut libc::mach_port_t,
     ) -> libc::kern_return_t;
 
     /// `mach_port_deallocate` from `<mach/mach_port.h>`.
@@ -367,7 +412,10 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::{Eproc, ExternProc, KinfoProc, Pcred, ProcRegionInfo, RusageInfoV6, Ucred};
+    use super::{
+        Eproc, ExternProc, KinfoProc, Pcred, ProcRegionInfo, RusageInfoV6, TASK_VM_INFO_REV0_COUNT,
+        TaskVmInfo, Ucred,
+    };
 
     // The expected values come from a C program built against the macOS 27 SDK
     // that prints `sizeof` and `offsetof` for each struct.
@@ -443,6 +491,20 @@ mod tests {
                 offset_of!(ProcRegionInfo, pri_size),
             ],
             [96, 32, 36, 44, 60, 64, 80, 88]
+        );
+    }
+
+    #[test]
+    fn task_vm_info_matches_the_sdk() {
+        assert_eq!(
+            [
+                size_of::<TaskVmInfo>(),
+                offset_of!(TaskVmInfo, internal),
+                offset_of!(TaskVmInfo, external),
+                offset_of!(TaskVmInfo, compressed),
+                usize::try_from(TASK_VM_INFO_REV0_COUNT).unwrap_or(0),
+            ],
+            [144, 48, 64, 120, 36]
         );
     }
 
