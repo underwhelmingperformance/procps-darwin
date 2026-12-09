@@ -61,7 +61,6 @@ use crate::{
 /// );
 /// # Ok::<(), std::string::FromUtf8Error>(())
 /// ```
-#[must_use]
 pub fn main(
     mode: Mode,
     program: &OsStr,
