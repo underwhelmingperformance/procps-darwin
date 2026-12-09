@@ -219,8 +219,8 @@ fn signal(
                 delivered += 1;
 
                 if options.output.echo {
-                    let text = output
-                        .map_or_default(|output| text(options, &output, invocation.charset));
+                    let text =
+                        output.map_or_default(|output| text(options, &output, invocation.charset));
                     let echo =
                         [text, format!(" killed (pid {})\n", task.id()).into_bytes()].concat();
                     let _ = stdout.write_all(&echo);

@@ -843,9 +843,7 @@ fn a_runner_runs_each_program_once_and_keeps_it_until_it_is_dropped()
         .map(|outcome| outcome.map_err(|error| error.to_string()));
     drop(runner);
     let starts = starts(&tools)?;
-    let program = starts
-        .first()
-        .map_or_default(|(path, _)| path.clone());
+    let program = starts.first().map_or_default(|(path, _)| path.clone());
     let start = |argument: &str| (program.clone(), argument.to_owned());
 
     assert_eq!(
@@ -889,9 +887,7 @@ fn a_failed_preparation_fails_every_run_with_its_error() -> Result<(), Box<dyn s
     let outcomes = [runner.run(&scenario), runner.run(&scenario)]
         .map(|outcome| outcome.map_err(|error| error.to_string()));
     let starts = starts(&tools)?;
-    let program = starts
-        .first()
-        .map_or_default(|(path, _)| path.clone());
+    let program = starts.first().map_or_default(|(path, _)| path.clone());
     let failure = format!(
         "cannot prepare {program}: fixture \"session-leader\" wrote \"nope\\n\" and exited with \
          exit status: 1 before it was ready"
