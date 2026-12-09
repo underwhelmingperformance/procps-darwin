@@ -20,7 +20,6 @@ use crate::{
 ///     procps::ps::entry()
 /// }
 /// ```
-#[must_use]
 pub fn entry() -> ExitCode {
     darwin_proc::restore_inherited_state();
     crate::observability::init();

@@ -18,7 +18,6 @@ use crate::{
 ///     procps::pgrep::entry("pgrep")
 /// }
 /// ```
-#[must_use]
 pub fn entry(fallback: &str) -> ExitCode {
     darwin_proc::restore_inherited_state();
     crate::observability::init();
