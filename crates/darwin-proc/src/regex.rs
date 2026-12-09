@@ -353,8 +353,7 @@ fn error_message(code: c_int) -> String {
     }
 
     CStr::from_bytes_until_nul(&buffer)
-        .map(|message| message.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|message| message.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

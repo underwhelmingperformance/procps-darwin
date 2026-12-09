@@ -326,8 +326,7 @@ impl<'a> Context<'a> {
     /// column with `cells` of room, or no text without a process tree.
     fn forest_text(&self, cells: usize) -> Vec<u8> {
         self.forest
-            .map(|forest| forest::text(forest, &self.forest_prefix, cells))
-            .unwrap_or_default()
+            .map_or_default(|forest| forest::text(forest, &self.forest_prefix, cells))
     }
 
     /// The identity of every process.
