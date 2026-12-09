@@ -845,8 +845,7 @@ fn a_runner_runs_each_program_once_and_keeps_it_until_it_is_dropped()
     let starts = starts(&tools)?;
     let program = starts
         .first()
-        .map(|(path, _)| path.clone())
-        .unwrap_or_default();
+        .map_or_default(|(path, _)| path.clone());
     let start = |argument: &str| (program.clone(), argument.to_owned());
 
     assert_eq!(
@@ -892,8 +891,7 @@ fn a_failed_preparation_fails_every_run_with_its_error() -> Result<(), Box<dyn s
     let starts = starts(&tools)?;
     let program = starts
         .first()
-        .map(|(path, _)| path.clone())
-        .unwrap_or_default();
+        .map_or_default(|(path, _)| path.clone());
     let failure = format!(
         "cannot prepare {program}: fixture \"session-leader\" wrote \"nope\\n\" and exited with \
          exit status: 1 before it was ready"
@@ -994,8 +992,7 @@ fn programs_are_prepared_in_parallel_and_once_for_each_name()
     let slow_program = starts
         .iter()
         .find(|(path, _)| path.ends_with("/harness-slow"))
-        .map(|(path, _)| path.clone())
-        .unwrap_or_default();
+        .map_or_default(|(path, _)| path.clone());
     let mut names: Vec<_> = starts
         .iter()
         .map(|(path, argument)| {
