@@ -695,10 +695,10 @@ impl<'a, I: Inputs> Replay<'a, I> {
             ValueId::Euid => {
                 options.filters.effective_users = Some(list(value, |text| user_id(inputs, text))?);
             }
-            // When `atoi` reads the pid as 0, `--ns` also sets `-r`'s run states,
-            // because the `if` in procps-ng's `--ns` case contains `-r`'s case
-            // label. procps-ng then reads no namespaces, so only the run states
-            // take effect.
+            // When `atoi` reads the pid as 0, `--ns` also sets `-r`'s run
+            // states, because the `if` in procps-ng's `--ns` case contains
+            // `-r`'s case label. procps-ng then reads no namespaces, so only
+            // the run states take effect.
             ValueId::Ns if atoi(value.as_bytes()) == 0 => {
                 options.filters.states = Some(value.to_owned());
                 self.withdraw(|option| *option == LinuxOption::Ns);
