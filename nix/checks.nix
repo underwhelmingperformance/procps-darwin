@@ -48,6 +48,8 @@
 
       # The pkill test's scenarios cannot apply their sandboxes in the build's
       # sandbox. They skip only when this variable is set, and fail otherwise.
+      # When the pkill test's own sandbox is refused, the variable also lets the
+      # test skip its check of the process table if its real group is nixbld.
       tests = craneLib.cargoTest (args
         // {
           env.PROCPS_DARWIN_TEST_NIX_BUILD = "1";

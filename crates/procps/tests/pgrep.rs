@@ -18,6 +18,7 @@
 //! children and leaves out the others.
 
 use std::{
+    ffi::OsStr,
     fmt::Write as _,
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -799,7 +800,8 @@ fn only_the_refusal_to_nest_a_sandbox_is_a_refusal() {
 
 /// The variable that the Nix build of the tests sets. macOS refuses the
 /// scenarios' sandboxes in the build's sandbox, and the scenarios skip only
-/// when this variable is set.
+/// when this variable is set. The pkill test also needs it to skip its check of
+/// the process table, as [`may_skip_the_check`] describes.
 const NIX_BUILD: &str = "PROCPS_DARWIN_TEST_NIX_BUILD";
 
 /// A `sandbox-exec` profile that lets a process signal only the processes in
@@ -821,15 +823,19 @@ enum Confinement {
     /// No sandbox. Just before the test started, [`signalable_outside`] found
     /// no process outside the test that accepted signal 0.
     CheckedProcessTable,
+    /// No sandbox of the test's own. The test runs as one of Nix's build users
+    /// in the Nix build of the tests, as [`may_skip_the_check`] describes.
+    BuildUser,
 }
 
 impl Confinement {
-    const ALL: [Self; 2] = [Self::Sandbox, Self::CheckedProcessTable];
+    const ALL: [Self; 3] = [Self::Sandbox, Self::CheckedProcessTable, Self::BuildUser];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Sandbox => "sandbox",
             Self::CheckedProcessTable => "checked-process-table",
+            Self::BuildUser => "build-user",
         }
     }
 }
@@ -853,6 +859,7 @@ impl std::str::FromStr for Confinement {
 #[rstest]
 #[case::sandbox("sandbox", Ok(Confinement::Sandbox))]
 #[case::checked_process_table("checked-process-table", Ok(Confinement::CheckedProcessTable))]
+#[case::build_user("build-user", Ok(Confinement::BuildUser))]
 #[case::other_case("Sandbox", Err(UnknownConfinement("Sandbox".to_owned())))]
 #[case::empty("", Err(UnknownConfinement(String::new())))]
 fn only_the_name_of_a_confinement_is_a_confinement(
@@ -862,6 +869,43 @@ fn only_the_name_of_a_confinement_is_a_confinement(
     assert_eq!(name.parse::<Confinement>(), expected);
 }
 
+/// The default value of Nix's `build-users-group` setting when Nix runs as
+/// root.
+const NIX_BUILD_GROUP: &str = "nixbld";
+
+/// Whether the test may skip [`signalable_outside`] after macOS has refused its
+/// `sandbox-exec` profile. `nix_build` is whether [`NIX_BUILD`] is set, and
+/// `group` is the name of the test's real group.
+///
+/// The test skips the check only when [`NIX_BUILD`] is set and its real group
+/// is [`NIX_BUILD_GROUP`]. It takes those conditions to mean that it runs as
+/// one of Nix's build users. In a multi-user installation, Nix sets the real
+/// group of each build to the build users' group, and sends `SIGKILL` to the
+/// processes of the build user before the build starts. macOS can also start
+/// processes for a build user during a build, such as a `distnoted` agent, and
+/// a selection bug in pkill could kill them. The test accepts that, because no
+/// person uses a build user's account. With a build users' group of another
+/// name, the test makes the check.
+fn may_skip_the_check(nix_build: bool, group: Option<&OsStr>) -> bool {
+    nix_build && group == Some(OsStr::new(NIX_BUILD_GROUP))
+}
+
+#[rstest]
+#[case::nix_build_user(true, Some("nixbld"), true)]
+#[case::outside_the_nix_build(false, Some("nixbld"), false)]
+#[case::other_group(true, Some("staff"), false)]
+#[case::unnamed_group(true, None, false)]
+fn only_a_nix_build_user_skips_the_check(
+    #[case] nix_build: bool,
+    #[case] group: Option<&str>,
+    #[case] expected: bool,
+) {
+    assert_eq!(
+        may_skip_the_check(nix_build, group.map(OsStr::new)),
+        expected
+    );
+}
+
 /// Why the pkill test could not run, or failed.
 #[derive(Debug, thiserror::Error)]
 enum PkillTestError {
@@ -869,6 +913,10 @@ enum PkillTestError {
     Io(#[from] io::Error),
     #[error("cannot read the process table or signal a process")]
     Process(#[from] darwin_proc::Error),
+    #[error("cannot look up the name of the test's group")]
+    Group(#[source] io::Error),
+    #[error("cannot write the test's confinement to standard error")]
+    Report(#[source] io::Error),
     #[error("the pkill test under {confinement:?} did not pass: {run:?}")]
     NotPassed {
         confinement: Confinement,
@@ -1159,42 +1207,38 @@ fn passed(
     }
 }
 
-/// Runs [`pkill_signals_a_child`] with its signals confined, and returns what
-/// confined them. `profile` is the profile for `sandbox-exec`.
+/// Runs [`pkill_signals_a_child`], and returns how the test protected the
+/// user's other processes from pkill's signals. `profile` is the profile for
+/// `sandbox-exec`.
 ///
-/// A selection bug could make pkill send SIGKILL to every process of the user,
-/// so the test confines pkill's signals in one of two ways. It first runs
-/// `pkill_signals_a_child` under `sandbox-exec`, which starts the child and
-/// pkill in the same sandbox. The kernel then refuses every signal to a process
-/// outside it, whatever pkill selects.
+/// A selection bug could make pkill send SIGKILL to every process of the user.
+/// The test first runs `pkill_signals_a_child` under `sandbox-exec`, which
+/// starts the child and pkill in the same sandbox. The kernel then refuses
+/// every signal to a process outside it, whatever pkill selects.
 ///
 /// macOS refuses to apply that profile under some sandbox profiles, including
 /// the profile that Nix applies to each build on macOS, even with
-/// `sandbox = false`. When `sandbox-exec` is refused for that reason, the test
-/// reads the process table and sends signal 0 to every process except the test
-/// binary, its ancestors and its descendants. It ignores a process that refuses
-/// the signal or has exited, and a process that runs the test binary with a
-/// marker of this run, such as the member of a session after a test has killed
-/// the session's leader. It runs pkill without a sandbox only if no other
-/// process accepts the signal. Otherwise it fails and lists the processes that
-/// pkill could signal.
+/// `sandbox = false`. When `sandbox-exec` is refused for that reason and
+/// [`may_skip_the_check`] allows it, the test runs pkill without a sandbox of
+/// its own. Otherwise the test reads the process table and sends signal 0 to
+/// every process except the test binary, its ancestors and its descendants. It
+/// ignores a process that refuses the signal or has exited, and a process that
+/// runs the test binary with a marker of this run, such as the member of a
+/// session after a test has killed the session's leader. It runs pkill without
+/// a sandbox of its own only if no other process accepts the signal. Otherwise
+/// it fails and lists the processes that pkill could signal.
 ///
 /// The check does not probe the test's ancestors, so a selection bug could end
 /// them. That is safe only when each ancestor belongs to the test run or
-/// refuses the user's signals. In a Nix build, cargo and the builder's shell
-/// run as the build user, and the processes above them, such as the Nix daemon
-/// and launchd, run as root. Under an outer sandbox of another kind, the
-/// ancestors could include a CI service's runner.
+/// refuses the user's signals. Under an outer sandbox, the ancestors could
+/// include a CI service's runner.
 ///
 /// The check cannot see a process that starts after it, or one that gains the
 /// user's credentials after it, for example with `setuid`. It also does not
 /// probe a new process that reuses the pid of one of the test's processes after
-/// the test has read the process table. In a multi-user Nix installation, each
-/// build runs as a build user of its own, and that user owns only the build's
-/// processes. A process that the check misses can therefore accept pkill's
-/// signals only if it belongs to the build. In a single-user installation, the
-/// build runs as the user, whose other processes accept signal 0, so the check
-/// fails.
+/// the test has read the process table. In a single-user Nix installation,
+/// the build runs as the user who started it, and the check fails if it finds
+/// another process of that user that accepts signal 0.
 fn confined_pkill_test(profile: &str) -> Result<Confinement, PkillTestError> {
     let output = run_pkill_test(
         Some(Confinement::Sandbox.name()),
@@ -1203,6 +1247,17 @@ fn confined_pkill_test(profile: &str) -> Result<Confinement, PkillTestError> {
 
     if !refused(&output) {
         return passed(Confinement::Sandbox, &output);
+    }
+
+    let group = darwin_proc::Gid::from(rustix::process::getgid().as_raw())
+        .name()
+        .map_err(PkillTestError::Group)?;
+
+    if may_skip_the_check(std::env::var_os(NIX_BUILD).is_some(), group.as_deref()) {
+        return passed(
+            Confinement::BuildUser,
+            &run_pkill_test(Some(Confinement::BuildUser.name()), None)?,
+        );
     }
 
     let processes: Vec<(Pid, Pid)> = darwin_proc::ProcessInfo::all()?
@@ -1227,7 +1282,15 @@ fn confined_pkill_test(profile: &str) -> Result<Confinement, PkillTestError> {
 
 #[test]
 fn pkill_signals_the_selected_child() -> Result<(), PkillTestError> {
-    confined_pkill_test(SIGNALS_STAY_IN_THE_SANDBOX).map(drop)
+    let confinement = confined_pkill_test(SIGNALS_STAY_IN_THE_SANDBOX)?;
+
+    // libtest captures `eprintln!` but not writes to `io::stderr()`, so the log
+    // of the Nix build shows which confinement the test used.
+    io::stderr()
+        .write_all(format!("pkill ran under {confinement:?}\n").as_bytes())
+        .map_err(PkillTestError::Report)?;
+
+    Ok(())
 }
 
 // `sandbox-exec` fails for a profile that it cannot compile, before it runs
@@ -1521,7 +1584,7 @@ fn pkill_signals_a_child() -> Result<(), Box<dyn std::error::Error>> {
                 Err(darwin_proc::Error::Denied { pid, call: Call::Signal }) if pid == outside
             );
         }
-        Confinement::CheckedProcessTable => {}
+        Confinement::CheckedProcessTable | Confinement::BuildUser => {}
     }
 
     let mut child = Child::new()?;

@@ -1132,28 +1132,32 @@ process table. The only system tool that they start is `sandbox-exec`. The
 only the processes in the sandbox, so a selection bug cannot signal the user's
 other processes. macOS refuses to apply that sandbox under some sandbox
 profiles, including the profile that Nix applies to each build on macOS, even
-with `sandbox = false`. When `sandbox-exec` is refused for that reason, the test
-sends signal 0 to every process except the test binary, its ancestors and its
-descendants. It ignores the processes that run the test binary with a marker of
-the test run. It also ignores a process that is exiting, which includes a
-zombie. A zombie accepts signal 0 from every process, even from a sandbox, and
-the kernel discards every signal to a process that is exiting. It runs `pkill`
-without a sandbox only if no other process accepts the signal. The check does
-not probe the ancestors. In a Nix build, cargo and the builder's shell run as
-the build user, and the processes above them, such as the Nix daemon and
-launchd, run as root. In a multi-user Nix installation, the build user owns only
-the build's processes, so the check passes, and a process that starts after the
-check can accept the signal only if it belongs to the build. Elsewhere, when
-other processes of the user accept the signal, the test fails and lists them.
-Further tests run the fallback in an outer sandbox that confines signals, and
-under which macOS refuses the test's sandbox. They run it alone, with an
-orphaned process of the test run, and with an orphaned process of no run. They
-also check, in a sandbox, that the process that runs `pkill` fails before it
-runs `pkill` when its parent is in its sandbox or when
+with `sandbox = false`. When `sandbox-exec` is refused for that reason in the
+Nix build of the tests, and the test's real group is `nixbld`, the default value
+of Nix's `build-users-group` when Nix runs as root, the test runs `pkill`
+without a sandbox of its own. Nix sends `SIGKILL` to the processes of a build
+user before it starts a build as that user. macOS can also start processes for a
+build user during a build, such as a `distnoted` agent, and a selection bug
+could kill them. The test accepts that, because no person uses a build user's
+account. Otherwise the test sends signal 0 to every process except the test
+binary, its ancestors and its descendants. It ignores the processes that run the
+test binary with a marker of the test run. It also ignores a process that is
+exiting, which includes a zombie. A zombie accepts signal 0 from every process,
+even from a sandbox, and the kernel discards every signal to a process that is
+exiting. In this fallback, the test runs `pkill` without a sandbox of its own
+only if the check finds no other process that accepts the signal. The check does
+not probe the ancestors. When other processes of the user accept the signal, the
+test fails and lists them. Further tests run the fallback in an outer sandbox
+that confines signals, and under which macOS refuses the test's sandbox. They
+run it alone, with an orphaned process of the test run, and with an orphaned
+process of no run. They also check, in a sandbox, that the process that runs
+`pkill` fails before it runs `pkill` when its parent is in its sandbox or when
 `PROCPS_DARWIN_TEST_CONFINEMENT` is missing or has an unknown value. macOS
 refuses their sandboxes in a Nix build, so they run only outside Nix.
 `nix/checks.nix` sets `PROCPS_DARWIN_TEST_NIX_BUILD` for the tests. A refusal
 skips a scenario only when that variable is set, and otherwise fails the test.
+The variable also lets the `pkill` test skip its check of the process table, as
+described above.
 
 For the session and terminal test, the child calls `setsid`, opens a
 pseudo-terminal with rustix, and makes it its controlling terminal. It then
