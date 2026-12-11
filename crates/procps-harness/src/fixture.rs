@@ -622,6 +622,7 @@ mod tests {
     use std::{
         ffi::OsString,
         io::{self, BufReader, Write},
+        os::unix::process::CommandExt,
         process::{Command, Stdio},
         sync::{Arc, Mutex, PoisonError, mpsc},
         thread,
@@ -640,7 +641,11 @@ mod tests {
         Fixture, FixtureOptions, FixtureState, Reading, Starts, read_line_by, run_fixture,
         start_threads,
     };
-    use crate::{Error, thread_states::ThreadStates};
+    use crate::{
+        Error,
+        spawn::{self, SpawnAlone},
+        thread_states::ThreadStates,
+    };
 
     #[rstest]
     #[case::default(FixtureOptions::default(), &[])]
@@ -717,8 +722,9 @@ mod tests {
         Ok(())
     }
 
-    /// The variable that makes [`waits_for_its_input`], [`runs_as_a_fixture`]
-    /// and [`runs_as_a_busy_fixture`] run as children.
+    /// The variable that makes [`waits_for_its_input`], [`runs_as_a_fixture`],
+    /// [`runs_as_a_busy_fixture`] and [`stops_a_waiting_fixture`] run as
+    /// children.
     const CHILD: &str = "PROCPS_HARNESS_TEST_CHILD";
 
     /// How long a test waits for output from a child test, counted from the
@@ -730,21 +736,45 @@ mod tests {
     /// its test would hang instead of failing.
     const CHILD_LIMIT: Duration = Duration::from_secs(30);
 
-    /// The line that [`waits_for_its_input`] writes once it waits.
+    /// The line that [`waits_for_its_input`] writes to standard error and then
+    /// to standard output once it waits.
     const WAITING: &str = "waiting\n";
+
+    /// The line that [`stops_a_waiting_fixture`] writes before the pid of the
+    /// fixture that it has stopped.
+    const STOPPED: &str = "stopped\n";
 
     /// The line that [`runs_as_a_fixture`] and [`runs_as_a_busy_fixture`] write
     /// before they start the fixture.
     const STARTING: &str = "starting\n";
 
-    /// Runs as a child of the tests below. It reports that it waits, then waits
+    /// Whether this test runs as a child of another test. On Linux, a child
+    /// also asks for `SIGKILL` when the thread that started it exits, for the
+    /// reason that [`child_fixture`] gives.
+    fn runs_as_child() -> bool {
+        let child = std::env::var_os(CHILD).is_some();
+
+        #[cfg(target_os = "linux")]
+        if child {
+            rustix::process::set_parent_process_death_signal(Some(Signal::KILL))
+                .expect("Linux accepts SIGKILL as the parent-death signal");
+        }
+
+        child
+    }
+
+    /// Runs as a child of the tests below. It writes [`WAITING`], then waits
     /// until its standard input closes.
     #[test]
     #[ignore = "the tests below run it as a child"]
     fn waits_for_its_input() -> io::Result<()> {
-        if std::env::var_os(CHILD).is_none() {
+        if !runs_as_child() {
             return Ok(());
         }
+
+        // A test can stop this process as soon as it reads the line from
+        // standard output, so the line goes to standard error first.
+        io::stderr().write_all(WAITING.as_bytes())?;
 
         let mut stdout = io::stdout().lock();
         stdout.write_all(WAITING.as_bytes())?;
@@ -758,7 +788,7 @@ mod tests {
     #[test]
     #[ignore = "the tests below run it as a child"]
     fn runs_as_a_fixture() -> io::Result<()> {
-        if std::env::var_os(CHILD).is_none() {
+        if !runs_as_child() {
             return Ok(());
         }
 
@@ -778,7 +808,7 @@ mod tests {
     #[test]
     #[ignore = "the tests below run it as a child"]
     fn runs_as_a_busy_fixture() -> io::Result<()> {
-        if std::env::var_os(CHILD).is_none() {
+        if !runs_as_child() {
             return Ok(());
         }
 
@@ -814,10 +844,32 @@ mod tests {
 
     /// A fixture that runs the ignored test `test` as a child, once the child
     /// has written the line `marker`, which it must do by `deadline`. libtest
-    /// writes its own lines first.
+    /// writes its own lines first. The child's standard error is `/dev/null`.
+    ///
+    /// The child has a process group of its own. A stopped child never sees its
+    /// standard input close, so it needs another way to end if the test process
+    /// dies while a test has it stopped. On macOS, launchd adopts the child.
+    /// launchd is outside the test's session, so the child's group becomes
+    /// orphaned, and because the group has a stopped member, the kernel sends
+    /// it `SIGHUP` and `SIGCONT`, which end the child. On Linux, the process
+    /// that adopts the child can be in the test's session, such as a
+    /// container's init or a subreaper, and the group then does not become
+    /// orphaned. Each child test therefore asks Linux for `SIGKILL` when the
+    /// thread that started it exits, which happens at the latest when the test
+    /// process dies.
     fn child_fixture(
         test: &str,
         marker: &'static str,
+        deadline: Instant,
+    ) -> Result<Fixture, ChildError> {
+        child_fixture_with(test, marker, Stdio::null(), deadline)
+    }
+
+    /// Like [`child_fixture`], but the child's standard error is `stderr`.
+    fn child_fixture_with(
+        test: &str,
+        marker: &'static str,
+        stderr: Stdio,
         deadline: Instant,
     ) -> Result<Fixture, ChildError> {
         let mut child = Command::new(std::env::current_exe()?)
@@ -825,8 +877,9 @@ mod tests {
             .env(CHILD, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(stderr)
+            .process_group(0)
+            .spawn_alone()?;
         let mut fixture = Fixture {
             name: "a1".to_owned(),
             stdin: child.stdin.take(),
@@ -851,6 +904,36 @@ mod tests {
         }
 
         Err(ChildError::Exited(marker, output))
+    }
+
+    /// Runs as a child of the tests below. It starts [`waits_for_its_input`] as
+    /// a fixture with this process's standard error, stops it, writes
+    /// [`STOPPED`] and the fixture's pid, then waits until its standard input
+    /// closes.
+    #[test]
+    #[ignore = "the tests below run it as a child"]
+    fn stops_a_waiting_fixture() -> Result<(), Box<dyn std::error::Error>> {
+        if !runs_as_child() {
+            return Ok(());
+        }
+
+        let fixture = child_fixture_with(
+            "fixture::tests::waits_for_its_input",
+            WAITING,
+            Stdio::inherit(),
+            Instant::now() + CHILD_LIMIT,
+        )?;
+        let pid = Pid::from_child(&fixture.child);
+        rustix::process::kill_process(pid, Signal::STOP)?;
+        wait_for_change(&fixture, WaitIdOptions::STOPPED | WaitIdOptions::EXITED)?;
+
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{STOPPED}{}", pid.as_raw_nonzero())?;
+        stdout.flush()?;
+        drop(stdout);
+
+        io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+        Ok(())
     }
 
     /// A fixture that runs [`waits_for_its_input`], once the child has reported
@@ -906,6 +989,56 @@ mod tests {
                 (FixtureState::Killed("SIGTERM".to_owned()), true),
                 (FixtureState::Exited(0), true),
             ]
+        );
+
+        Ok(())
+    }
+
+    // The test kills the child that stopped a fixture, so the child cannot kill
+    // the fixture. The fixture's standard error is the write end of `reader`,
+    // so the fixture's line arrives there, and the next read ends at end of
+    // file once the fixture has ended.
+    #[test]
+    fn a_stopped_fixture_ends_with_the_test_that_started_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (reader, writer) = {
+            let _spawning = spawn::lock();
+            io::pipe()?
+        };
+        let deadline = Instant::now() + CHILD_LIMIT;
+        let mut parent = child_fixture_with(
+            "fixture::tests::stops_a_waiting_fixture",
+            STOPPED,
+            Stdio::from(writer),
+            deadline,
+        )?;
+        let pid = match parent.stdout.as_mut() {
+            Some(stdout) => read_line_by(stdout, deadline)?,
+            None => Reading::Line(String::new()),
+        };
+        // `kill` closes the child's standard input first, which would let the
+        // child kill the fixture itself.
+        rustix::process::kill_process(Pid::from_child(&parent.child), Signal::KILL)?;
+        parent.kill();
+
+        let mut errors = BufReader::new(reader);
+        let deadline = Instant::now() + CHILD_LIMIT;
+        let written = read_line_by(&mut errors, deadline)?;
+        let end = read_line_by(&mut errors, deadline)?;
+
+        if end != Reading::Line(String::new())
+            && let Reading::Line(pid) = &pid
+            && let Some(stopped) = pid.trim().parse().ok().and_then(Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(stopped, Signal::KILL);
+        }
+
+        assert_eq!(
+            (written, end),
+            (
+                Reading::Line(WAITING.to_owned()),
+                Reading::Line(String::new())
+            )
         );
 
         Ok(())
