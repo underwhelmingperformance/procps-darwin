@@ -8,7 +8,10 @@
 // `cpus_refresh` and `memory_refresh`), and from the parts of library/pids.c
 // and library/stat.c that keep the history for their deltas.
 
-use std::{collections::HashMap, time::UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use darwin_proc::{Pid, ProcessorTicks};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, LinuxTask, Process, Snapshot};
@@ -25,29 +28,97 @@ const HERTZ: f32 = 100.0;
 /// show. procps-ng reads `/proc/meminfo` only this often.
 const MEMORY_INTERVAL: i64 = 3;
 
-/// A task's key in the history: whether it is a thread, and its ID. procps-ng
-/// keys the history by Linux's task ID, which is a pid for a process and for
-/// each of its threads. Darwin's thread IDs and pids are separate numbers.
-type Key = (bool, u64);
+/// The unrounded Darwin start time distinguishes generations even within
+/// one Linux clock tick.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ProcessIdentity {
+    pid: Pid,
+    start_time: SystemTime,
+}
 
-/// What a task had used at the previous refresh (`HST_t`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct History {
-    /// The CPU time, in clock ticks.
-    ticks: u64,
-    /// The major and minor page faults.
-    faults: (Option<u64>, Option<u64>),
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ThreadId(u64);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TaskKey {
+    Process(ProcessIdentity),
+    Thread {
+        owner: ProcessIdentity,
+        tid: ThreadId,
+    },
+}
+
+impl TaskKey {
+    fn of(task: &LinuxTask<'_>) -> Self {
+        let info = &task.process().info;
+        let owner = ProcessIdentity {
+            pid: info.pid,
+            start_time: info.start_time,
+        };
+        match task.thread() {
+            Some(thread) => Self::Thread {
+                owner,
+                tid: ThreadId(thread.id),
+            },
+            None => Self::Process(owner),
+        }
+    }
+}
+
+/// The independent counters at one refresh (`HST_t`). A default observation
+/// records that the task is known but has no usable baseline.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Observation {
+    ticks: Option<u64>,
+    major_faults: Option<u64>,
+    minor_faults: Option<u64>,
+}
+
+impl Observation {
+    fn read(task: &LinuxTask<'_>) -> Self {
+        Self {
+            ticks: cpu_ticks(task),
+            major_faults: major_faults(task),
+            minor_faults: minor_faults(task),
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "procps-ng stores deltas in unsigned int and int"
+    )]
+    fn delta(self, before: Option<Self>) -> Delta {
+        let Some(before) = before else {
+            // A genuinely new task contributes all its ticks but no faults.
+            return Delta {
+                ticks: self.ticks.map(|ticks| ticks as u32),
+                major_faults: self.major_faults.map(|_| 0),
+                minor_faults: self.minor_faults.map(|_| 0),
+            };
+        };
+        let faults = |now: Option<u64>, previous| {
+            now.zip(previous)
+                .map(|(now, previous)| now.wrapping_sub(previous) as i32)
+        };
+        Delta {
+            ticks: self
+                .ticks
+                .zip(before.ticks)
+                .map(|(now, previous)| now.wrapping_sub(previous) as u32),
+            major_faults: faults(self.major_faults, before.major_faults),
+            minor_faults: faults(self.minor_faults, before.minor_faults),
+        }
+    }
 }
 
 /// What a task used between the previous refresh and this one.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Delta {
     /// The CPU time, in clock ticks (`TICS_ALL_DELTA`), or `None` if the
-    /// source could not read it. For a task that the previous refresh did not
-    /// see, procps-ng counts all its ticks, and so does this.
+    /// source could not read it or its baseline.
     pub(crate) ticks: Option<u32>,
     /// The major page faults (`FLT_MAJ_DELTA`), which are 0 for a task that
-    /// the previous refresh did not see.
+    /// is new to the history.
     pub(crate) major_faults: Option<i32>,
     /// The minor page faults (`FLT_MIN_DELTA`).
     pub(crate) minor_faults: Option<i32>,
@@ -64,12 +135,12 @@ pub(crate) struct Processors {
 }
 
 /// What `top` read at one refresh.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Sample {
+#[derive(Debug)]
+pub(crate) struct Sample<'a> {
     /// The snapshot of the processes and the system.
-    pub(crate) snapshot: Snapshot,
-    /// The deltas of the tasks, in the order of [`Sample::tasks`].
-    pub(crate) deltas: Vec<Delta>,
+    pub(crate) snapshot: &'a Snapshot,
+    /// Each selected task together with its delta, in selection order.
+    pub(crate) tasks: Vec<(LinuxTask<'a>, Delta)>,
     /// The factor that turns a task's ticks into `%CPU` (`Frame_etscale`).
     pub(crate) scale: f32,
     /// The processor time since the previous refresh, or `None` without the
@@ -78,25 +149,22 @@ pub(crate) struct Sample {
     /// The memory figures that the frame shows, which change only every
     /// three seconds.
     pub(crate) memory: Option<(LinuxMemory, LinuxSwap)>,
-    selection: Selection,
 }
 
 /// Which tasks a sample has, and in which order.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Selection {
+pub(crate) struct Selection<'a> {
     /// Whether each process or each thread is a task.
     pub(crate) tasks: Tasks,
     /// The processes that `-p` selects, in its order, or `None` for every
     /// process.
-    pub(crate) pids: Option<Vec<Pid>>,
+    pub(crate) pids: Option<&'a [Pid]>,
 }
 
-impl Selection {
+impl Selection<'_> {
     /// The processes of `snapshot` that the selection has, in the order in
     /// which procps-ng reads them: the order of `-p`, or ascending order of
-    /// pid. Linux does not show its idle tasks, which have pid 0, in
-    /// `/proc`, so procps-ng never shows a process with pid 0, such as
-    /// Darwin's `kernel_task`.
+    /// pid.
     fn processes<'a>(&self, snapshot: &'a Snapshot) -> Vec<&'a Process> {
         let processes = &snapshot.processes;
         let find = |pid: &Pid| {
@@ -106,52 +174,25 @@ impl Selection {
                 .map(|index| &processes[index])
         };
 
-        let selected: Vec<&Process> = match &self.pids {
+        match self.pids {
             Some(pids) => pids.iter().filter_map(find).collect(),
             None => processes.iter().collect(),
-        };
-
-        selected
-            .into_iter()
-            .filter(|process| process.info.pid.as_raw() != 0)
-            .collect()
+        }
     }
 
     /// The tasks of `snapshot`, in the order in which procps-ng reads them:
-    /// each process, or each of its threads.
-    pub(crate) fn tasks<'a>(&self, snapshot: &'a Snapshot) -> Vec<LinuxTask<'a>> {
-        self.processes(snapshot)
+    /// each process, or each of its threads. Linux omits pid 0 from `/proc`,
+    /// so procps-ng never shows it, and we omit Darwin's `kernel_task`.
+    fn tasks<'a>(&self, snapshot: &'a Snapshot) -> Vec<LinuxTask<'a>> {
+        let processes = self
+            .processes(snapshot)
             .into_iter()
-            .flat_map(|process| {
-                if self.tasks == Tasks::Threads {
-                    process.linux_tasks()
-                } else {
-                    vec![process.linux_task()]
-                }
-            })
-            .collect()
+            .filter(|process| process.info.pid.as_raw() != 0);
+        match self.tasks {
+            Tasks::Processes => processes.map(Process::linux_task).collect(),
+            Tasks::Threads => processes.flat_map(Process::linux_tasks).collect(),
+        }
     }
-}
-
-/// The history key of `task`.
-fn key(task: &LinuxTask<'_>) -> Key {
-    (task.thread().is_some(), task.id())
-}
-
-/// The major and minor page faults of `task`. Darwin counts faults only for
-/// the whole process, so a thread has none.
-fn task_faults(task: &LinuxTask<'_>) -> (Option<u64>, Option<u64>) {
-    (major_faults(task), minor_faults(task))
-}
-
-/// The difference between two counts of faults, as procps-ng stores the
-/// difference of two `unsigned long`s in an `int`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "procps-ng stores the unsigned difference in an int"
-)]
-const fn fault_delta(now: u64, before: u64) -> i32 {
-    now.wrapping_sub(before) as i32
 }
 
 /// Reads the processes, the processors and the memory at each refresh, and
@@ -159,9 +200,11 @@ const fn fault_delta(now: u64, before: u64) -> i32 {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Sampler {
     /// Each task at the previous refresh.
-    history: HashMap<Key, History>,
+    history: HashMap<TaskKey, Observation>,
+    /// Identities missing from the last refresh, kept for one further frame.
+    missing: HashSet<TaskKey>,
     /// The time since boot at the previous refresh (`uptime_sav`).
-    uptime: Option<f64>,
+    uptime: Duration,
     /// Each processor's ticks at the previous refresh.
     processors: Option<Vec<ProcessorTicks>>,
     /// The memory figures that the frames show.
@@ -177,19 +220,19 @@ impl Sampler {
     /// frame. The figures that the frames show for the memory stay unset
     /// until the first sample, as procps-ng's `memory_refresh` first fills
     /// them for its first frame.
-    pub(crate) fn prime(&mut self, snapshot: Snapshot, selection: &Selection, mode: CpuMode) {
+    pub(crate) fn prime(&mut self, snapshot: &Snapshot, selection: &Selection<'_>, mode: CpuMode) {
         let _ = self.read(snapshot, selection, mode, false);
     }
 
     /// Computes the deltas of the tasks in `snapshot` that `selection`
     /// selects, and the factor that turns their ticks into `%CPU` for
     /// `mode`.
-    pub(crate) fn sample(
+    pub(crate) fn sample<'a>(
         &mut self,
-        snapshot: Snapshot,
-        selection: &Selection,
+        snapshot: &'a Snapshot,
+        selection: &Selection<'_>,
         mode: CpuMode,
-    ) -> Sample {
+    ) -> Sample<'a> {
         self.read(snapshot, selection, mode, true)
     }
 
@@ -197,26 +240,20 @@ impl Sampler {
     /// `memory` is set. Every snapshot with system statistics contains the
     /// memory figures, and the sampler keeps those of the snapshot that
     /// updates them.
-    fn read(
+    fn read<'a>(
         &mut self,
-        snapshot: Snapshot,
-        selection: &Selection,
+        snapshot: &'a Snapshot,
+        selection: &Selection<'_>,
         mode: CpuMode,
         memory: bool,
-    ) -> Sample {
-        let uptime = snapshot.uptime.as_secs_f64();
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "procps-ng stores the elapsed seconds in a float"
-        )]
-        let mut elapsed = (uptime - self.uptime.unwrap_or(0.0)) as f32;
+    ) -> Sample<'a> {
+        let mut elapsed = snapshot.uptime.saturating_sub(self.uptime).as_secs_f32();
 
         if elapsed < 0.01 {
             elapsed = 0.005;
         }
 
-        self.uptime = Some(uptime);
+        self.uptime = snapshot.uptime;
 
         let previous_processors = self.processors.as_ref().map_or(0, Vec::len);
         let processors = snapshot.system.as_ref().map(|system| &system.processors);
@@ -236,41 +273,22 @@ impl Sampler {
         };
         let scale = 100.0 / (HERTZ * elapsed * divisor);
 
-        let mut history = HashMap::new();
-        let deltas = selection
-            .tasks(&snapshot)
-            .iter()
+        let selected = selection.tasks(snapshot);
+        let mut history = HashMap::with_capacity(selected.len());
+        let tasks = selected
+            .into_iter()
             .map(|task| {
-                let previous = self.history.get(&key(task));
-                let ticks = cpu_ticks(task);
-                let faults = task_faults(task);
-
-                if let Some(ticks) = ticks {
-                    history.insert(key(task), History { ticks, faults });
-                }
-
-                let delta = |now: Option<u64>, before: Option<Option<u64>>| match (now, before) {
-                    (Some(now), Some(Some(before))) => Some(fault_delta(now, before)),
-                    (Some(_), _) => Some(0),
-                    (None, _) => None,
-                };
-
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "procps-ng stores the ticks in an unsigned int"
-                )]
-                let tick_delta = ticks.map(|ticks| {
-                    previous.map_or(ticks, |previous| ticks.wrapping_sub(previous.ticks)) as u32
-                });
-
-                Delta {
-                    ticks: tick_delta,
-                    major_faults: delta(faults.0, previous.map(|previous| previous.faults.0)),
-                    minor_faults: delta(faults.1, previous.map(|previous| previous.faults.1)),
-                }
+                let key = TaskKey::of(&task);
+                let now = Observation::read(&task);
+                let previous = self
+                    .history
+                    .remove(&key)
+                    .or_else(|| self.missing.contains(&key).then(Observation::default));
+                history.insert(key, now);
+                (task, now.delta(previous))
             })
             .collect();
-
+        self.missing = self.history.keys().copied().collect();
         self.history = history;
 
         let processors = processors.map(|now| {
@@ -309,24 +327,11 @@ impl Sampler {
 
         Sample {
             snapshot,
-            deltas,
+            tasks,
             scale,
             processors,
             memory: self.memory,
-            selection: selection.clone(),
         }
-    }
-}
-
-impl Sample {
-    /// The tasks, in the order in which procps-ng reads them, with their
-    /// deltas.
-    pub(crate) fn tasks(&self) -> Vec<(LinuxTask<'_>, Delta)> {
-        self.selection
-            .tasks(&self.snapshot)
-            .into_iter()
-            .zip(self.deltas.iter().copied())
-            .collect()
     }
 }
 
@@ -343,6 +348,7 @@ pub(crate) mod tests {
         Field, LinuxCpu, Process, Snapshot, System, Usage,
         testing::{process, thread},
     };
+    use rstest::rstest;
 
     use super::{Delta, Processors, Sampler, Selection};
     use crate::top::options::{CpuMode, Tasks};
@@ -468,7 +474,7 @@ pub(crate) mod tests {
         }
     }
 
-    const ALL: Selection = Selection {
+    const ALL: Selection<'_> = Selection {
         tasks: Tasks::Processes,
         pids: None,
     };
@@ -487,11 +493,19 @@ pub(crate) mod tests {
             system(&[ticks(40, 25, 185)]),
         );
 
-        sampler.prime(first, &ALL, CpuMode::Irix);
-        let sample = sampler.sample(second, &ALL, CpuMode::Irix);
+        sampler.prime(&first, &ALL, CpuMode::Irix);
+        let sample = sampler.sample(&second, &ALL, CpuMode::Irix);
 
         assert_eq!(
-            (sample.deltas, sample.scale, sample.processors),
+            (
+                sample
+                    .tasks
+                    .into_iter()
+                    .map(|(_, delta)| delta)
+                    .collect::<Vec<_>>(),
+                sample.scale,
+                sample.processors
+            ),
             (
                 vec![
                     Delta {
@@ -526,21 +540,181 @@ pub(crate) mod tests {
         );
     }
 
+    fn deltas(
+        sampler: &mut Sampler,
+        processes: Vec<Process>,
+        selection: &Selection<'_>,
+    ) -> Vec<Delta> {
+        sampler
+            .sample(
+                &snapshot(100.0, processes, system(&[])),
+                selection,
+                CpuMode::Irix,
+            )
+            .tasks
+            .into_iter()
+            .map(|(_, delta)| delta)
+            .collect()
+    }
+
+    fn observed(ticks: u32, major_faults: i32, minor_faults: i32) -> Delta {
+        Delta {
+            ticks: Some(ticks),
+            major_faults: Some(major_faults),
+            minor_faults: Some(minor_faults),
+        }
+    }
+
+    #[rstest]
+    #[case::smaller(5, 3, 1)]
+    #[case::larger(75, 150, 15)]
+    fn pid_reuse_within_one_linux_tick_starts_new_history(
+        #[case] ticks: u32,
+        #[case] faults: u32,
+        #[case] pageins: u32,
+    ) {
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![busy(10, 50, 100, 10)], &ALL);
+        let mut replacement = busy(10, u64::from(ticks), faults, pageins);
+        replacement.info.start_time += Duration::from_micros(1);
+        assert_eq!(
+            deltas(&mut sampler, vec![replacement], &ALL),
+            vec![observed(ticks, 0, 0)]
+        );
+    }
+
+    fn denied_usage() -> Process {
+        let mut process = busy(10, 0, 0, 0);
+        let usage = process.usage.as_mut().expect("busy has usage");
+        usage.task = Field::Denied;
+        usage.resources = Field::Denied;
+        process
+    }
+
+    #[rstest]
+    #[case::unavailable(vec![denied_usage()], vec![Delta::default()])]
+    #[case::absent(Vec::new(), Vec::new())]
+    fn a_gap_requires_two_new_readings(#[case] gap: Vec<Process>, #[case] expected: Vec<Delta>) {
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![busy(10, 50, 100, 10)], &ALL);
+        assert_eq!(deltas(&mut sampler, gap, &ALL), expected);
+        assert_eq!(
+            deltas(&mut sampler, vec![busy(10, 50_000, 140, 12)], &ALL),
+            vec![Delta::default()]
+        );
+        assert_eq!(
+            deltas(&mut sampler, vec![busy(10, 50_030, 145, 13)], &ALL),
+            vec![observed(30, 1, 4)]
+        );
+    }
+
+    #[test]
+    fn resource_usage_keeps_cpu_and_major_faults_continuous_but_not_minor_faults() {
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![busy(10, 50, 100, 10)], &ALL);
+        let mut fallback = busy(10, 60, 120, 11);
+        fallback.usage.as_mut().expect("busy has usage").task = Field::Denied;
+        let expected = Delta {
+            ticks: Some(10),
+            major_faults: Some(1),
+            minor_faults: None,
+        };
+        assert_eq!(deltas(&mut sampler, vec![fallback], &ALL), vec![expected]);
+        assert_eq!(
+            deltas(&mut sampler, vec![busy(10, 70, 140, 12)], &ALL),
+            vec![expected]
+        );
+        assert_eq!(
+            deltas(&mut sampler, vec![busy(10, 80, 145, 13)], &ALL),
+            vec![observed(10, 1, 4)]
+        );
+    }
+
+    #[test]
+    fn thread_history_uses_the_owner_and_is_separate_from_a_fallback_process_row() {
+        let threads = Selection {
+            tasks: Tasks::Threads,
+            pids: None,
+        };
+        let threaded = |pid, ticks: u64| {
+            let mut process = busy(pid, 0, 0, 0);
+            let mut worker = thread(10, b"worker", RunState::Waiting);
+            worker.user_time = Duration::from_millis(ticks * 10);
+            process.threads = Some(Field::Available(vec![worker]));
+            process
+        };
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![threaded(10, 3)], &threads);
+        let mut fallback = busy(10, 90, 0, 0);
+        fallback.threads = Some(Field::Denied);
+        let thread_delta = |ticks| Delta {
+            ticks: Some(ticks),
+            ..Delta::default()
+        };
+        assert_eq!(
+            deltas(&mut sampler, vec![fallback, threaded(20, 9)], &threads),
+            vec![observed(90, 0, 0), thread_delta(9)]
+        );
+        assert_eq!(
+            deltas(&mut sampler, vec![threaded(10, 15)], &threads),
+            vec![Delta::default()]
+        );
+        let mut replacement = threaded(10, 22);
+        replacement.info.start_time += Duration::from_micros(1);
+        assert_eq!(
+            deltas(&mut sampler, vec![replacement], &threads),
+            vec![thread_delta(22)]
+        );
+    }
+
+    #[test]
+    fn a_second_absent_frame_expires_the_identity() {
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![busy(10, 50, 100, 10)], &ALL);
+        deltas(&mut sampler, Vec::new(), &ALL);
+        deltas(&mut sampler, Vec::new(), &ALL);
+        assert_eq!(
+            deltas(&mut sampler, vec![busy(10, 5, 3, 1)], &ALL),
+            vec![observed(5, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn task_and_processor_counters_wrap_independently() {
+        let mut sampler = Sampler::default();
+        let first = snapshot(
+            10.0,
+            vec![busy(10, u64::from(u32::MAX), u32::MAX, 0)],
+            system(&[ticks(u32::MAX, 0, 0)]),
+        );
+        let second = snapshot(
+            11.0,
+            vec![busy(10, u64::from(u32::MAX) + 5, 2, 0)],
+            system(&[ticks(3, 0, 0)]),
+        );
+        sampler.prime(&first, &ALL, CpuMode::Irix);
+        let sample = sampler.sample(&second, &ALL, CpuMode::Irix);
+        assert_eq!(
+            (
+                sample.tasks[0].1,
+                sample.processors.map(|processors| processors.summary.user)
+            ),
+            (observed(5, 0, 3), Some(4))
+        );
+    }
+
     #[test]
     fn solaris_mode_divides_by_the_processors() {
         let mut sampler = Sampler::default();
         let processors = [ticks(0, 0, 0), ticks(0, 0, 0)];
 
         sampler.prime(
-            snapshot(10.0, Vec::new(), system(&processors)),
+            &snapshot(10.0, Vec::new(), system(&processors)),
             &ALL,
             CpuMode::Solaris,
         );
-        let sample = sampler.sample(
-            snapshot(12.0, Vec::new(), system(&processors)),
-            &ALL,
-            CpuMode::Solaris,
-        );
+        let next = snapshot(12.0, Vec::new(), system(&processors));
+        let sample = sampler.sample(&next, &ALL, CpuMode::Solaris);
 
         assert_eq!(
             sample.scale.to_bits(),
@@ -553,15 +727,12 @@ pub(crate) mod tests {
         let mut sampler = Sampler::default();
 
         sampler.prime(
-            snapshot(10.0, Vec::new(), system(&[ticks(0, 0, 0); 2])),
+            &snapshot(10.0, Vec::new(), system(&[ticks(0, 0, 0); 2])),
             &ALL,
             CpuMode::Solaris,
         );
-        let sample = sampler.sample(
-            snapshot(12.0, Vec::new(), system(&[ticks(0, 0, 0); 4])),
-            &ALL,
-            CpuMode::Solaris,
-        );
+        let next = snapshot(12.0, Vec::new(), system(&[ticks(0, 0, 0); 4]));
+        let sample = sampler.sample(&next, &ALL, CpuMode::Solaris);
 
         assert_eq!(
             sample.scale.to_bits(),
@@ -575,15 +746,12 @@ pub(crate) mod tests {
         let processors = [ticks(0, 0, 0)];
 
         sampler.prime(
-            snapshot(10.0, Vec::new(), system(&processors)),
+            &snapshot(10.0, Vec::new(), system(&processors)),
             &ALL,
             CpuMode::Irix,
         );
-        let sample = sampler.sample(
-            snapshot(10.001, Vec::new(), system(&processors)),
-            &ALL,
-            CpuMode::Irix,
-        );
+        let next = snapshot(10.001, Vec::new(), system(&processors));
+        let sample = sampler.sample(&next, &ALL, CpuMode::Irix);
 
         assert_eq!(
             sample.scale.to_bits(),
@@ -598,13 +766,13 @@ pub(crate) mod tests {
         later.memory.free = 4 << 30;
         let free = |sampler: &mut Sampler, seconds, system| {
             sampler
-                .sample(snapshot(seconds, Vec::new(), system), &ALL, CpuMode::Irix)
+                .sample(&snapshot(seconds, Vec::new(), system), &ALL, CpuMode::Irix)
                 .memory
                 .map(|(memory, _)| memory.free)
         };
 
         sampler.prime(
-            snapshot(9.0, Vec::new(), later.clone()),
+            &snapshot(9.0, Vec::new(), later.clone()),
             &ALL,
             CpuMode::Irix,
         );
@@ -649,11 +817,11 @@ pub(crate) mod tests {
             (
                 ids(&Selection {
                     tasks: Tasks::Processes,
-                    pids: Some(vec![Pid::from(20), Pid::from(0), Pid::from(10)]),
+                    pids: Some(&[Pid::from(20), Pid::from(0), Pid::from(10)]),
                 }),
                 ids(&Selection {
                     tasks: Tasks::Threads,
-                    pids: Some(vec![Pid::from(30)]),
+                    pids: Some(&[Pid::from(30)]),
                 }),
             ),
             (vec![(20, false), (10, false)], vec![(9, true), (11, true)])

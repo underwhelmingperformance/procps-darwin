@@ -7,10 +7,15 @@
 // Translated from procps-ng v4.0.7 src/top/top.c (`task_show`), and from the
 // parts of library/pids.c that give the values and their sort types.
 
-use std::os::unix::ffi::OsStrExt;
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    rc::Rc,
+};
 
-use darwin_proc::{Status, TaskMemory};
-use procps_core::{LinuxTask, Process};
+use darwin_proc::{Pid, Status, TaskMemory};
+use procps_core::{Charset, LinuxTask, Process};
 
 use crate::{
     linux,
@@ -135,30 +140,64 @@ fn used_kib(process: &Process) -> Option<u64> {
     Some(resident + task_memory_kib(process, |memory| memory.compressed)?)
 }
 
+/// Escaped arguments, shared by the sort keys and cells of one frame.
+#[derive(Default)]
+pub(crate) struct CommandLines(HashMap<Pid, Rc<OsString>>);
+
+impl CommandLines {
+    pub(crate) fn get(&mut self, task: &LinuxTask<'_>, charset: Charset) -> Rc<OsString> {
+        let process = task.process();
+        if let Some(procps_core::Field::Available(arguments)) = &process.arguments
+            && !arguments.is_empty()
+        {
+            return Rc::clone(
+                self.0
+                    .entry(process.info.pid)
+                    .or_insert_with(|| Rc::new(process.linux_command_line(charset))),
+            );
+        }
+        // The fallback includes the thread's own name, so threads of the
+        // same process cannot share a cached fallback.
+        Rc::new(task.command_line(charset))
+    }
+
+    fn for_cell(&mut self, task: &LinuxTask<'_>, charset: Charset) -> Rc<OsString> {
+        if task.thread().is_some() {
+            return self.get(task, charset);
+        }
+        // No other row needs a process cell's arguments. Consume its sort
+        // key, or escape on demand without retaining every process's line.
+        self.0
+            .remove(&task.process().info.pid)
+            .unwrap_or_else(|| Rc::new(task.command_line(charset)))
+    }
+}
+
 /// The command name or command line of `row`, with the forest view's
-/// indentation (`forest_display`).
-fn command(context: &Context<'_>, row: &Row<'_>, flags: WindowFlags) -> Vec<u8> {
+/// indentation (`forest_display`). Only the unindented line is shared.
+fn command(
+    context: &Context<'_>,
+    row: &Row<'_>,
+    flags: WindowFlags,
+    lines: &mut CommandLines,
+) -> Rc<OsString> {
     let charset = context.charset();
     let which = if flags.contains(WindowFlags::SHOW_CMDLIN) {
-        row.task.command_line(charset)
+        lines.for_cell(&row.task, charset)
     } else {
-        row.task.command(charset)
+        Rc::new(row.task.command(charset))
     };
-    let which = which.as_bytes();
-
     if !flags.contains(WindowFlags::SHOW_FOREST) || row.level == 0 {
-        return which.to_vec();
+        return which;
     }
-
-    if row.level > 100 {
-        return [format!("{:>400}", " +  ").as_bytes(), which].concat();
-    }
-
-    [
-        format!("{:>width$}", " `- ", width = 4 * row.level).as_bytes(),
-        which,
-    ]
-    .concat()
+    let prefix = if row.level > 100 {
+        format!("{:>400}", " +  ")
+    } else {
+        format!("{:>width$}", " `- ", width = 4 * row.level)
+    };
+    let mut indented = OsString::from(prefix);
+    indented.push(which.as_os_str());
+    Rc::new(indented)
 }
 
 /// The `%CPU` of `row`, which procps-ng limits to 100% for each thread and to
@@ -170,7 +209,7 @@ fn cpu(row: &Row<'_>, settings: &Settings) -> Option<f32> {
     )]
     let mut cpu = row.delta.ticks? as f32 * settings.cpu_scale;
 
-    if let Some(threads) = row.task.process().thread_count() {
+    if let Some(threads) = row.task.process().thread_count().filter(|&count| count > 0) {
         #[expect(
             clippy::cast_precision_loss,
             reason = "procps-ng compares with a double"
@@ -213,6 +252,7 @@ pub(crate) fn cell(
     width: usize,
     context: &mut Context<'_>,
     settings: &Settings,
+    lines: &mut CommandLines,
 ) -> Vec<u8> {
     let task = &row.task;
     let process = task.process();
@@ -284,7 +324,7 @@ pub(crate) fn cell(
             width,
             strings,
         ),
-        Field::Pid => text::number(i64::try_from(task.id()).unwrap_or(i64::MAX), width, numbers),
+        Field::Pid => text::number(task.id(), width, numbers),
         Field::Ppid => text::number(i64::from(info.ppid.as_raw()), width, numbers),
         Field::Pgrp => text::number(i64::from(info.pgid.as_raw()), width, numbers),
         Field::Tgid => text::number(i64::from(info.pid.as_raw()), width, numbers),
@@ -460,7 +500,11 @@ pub(crate) fn cell(
             text::wide_text(&groups, width, strings)
         }
         Field::SupplementaryGids => text::text(&supplementary_gids(process), width, strings),
-        Field::Command => text::wide_text(&command(context, row, settings.flags), width, strings),
+        Field::Command => text::wide_text(
+            command(context, row, settings.flags, lines).as_bytes(),
+            width,
+            strings,
+        ),
         Field::Wchan | Field::Lxc | Field::Docker => dash(width, strings),
         Field::Cgroups | Field::CgroupName => text::wide_text(b"-", width, strings),
         // These show Linux concepts that macOS lacks: the processor and NUMA
@@ -516,7 +560,7 @@ pub(crate) fn sort_value(
     let name = |name: &[u8]| Value::Text(name.to_vec());
 
     match field {
-        Field::Pid => signed(i64::try_from(task.id()).ok()),
+        Field::Pid => Value::Unsigned(task.id()),
         Field::Ppid => Value::Signed(i64::from(info.ppid.as_raw())),
         Field::Pgrp => Value::Signed(i64::from(info.pgid.as_raw())),
         Field::Tgid => Value::Signed(i64::from(info.pid.as_raw())),
@@ -583,16 +627,8 @@ pub(crate) fn sort_value(
         Field::Instructions => unsigned(counters(process).map(|counters| counters.instructions)),
         Field::Energy => unsigned(energy_millijoules(process)),
         Field::Flags => Value::Unsigned(process.linux_flags()),
-        Field::Command => {
-            let charset = context.charset();
-            let text = if flags.contains(WindowFlags::SHOW_CMDLIN) {
-                task.command_line(charset)
-            } else {
-                task.command(charset)
-            };
-
-            Value::Text(text.as_bytes().to_vec())
-        }
+        // `window` sorts full command lines by their shared strings.
+        Field::Command => Value::Text(task.command(context.charset()).into_vec()),
         Field::Environment => Value::Text(
             process
                 .linux_environment_line(context.charset())
@@ -650,7 +686,7 @@ mod tests {
     use procps_core::Process;
     use rstest::rstest;
 
-    use super::{Row, Settings, cell, command, sort_value};
+    use super::{CommandLines, Row, Settings, command, sort_value};
     use crate::{
         ps::{
             names::Names,
@@ -670,6 +706,24 @@ mod tests {
             },
         },
     };
+
+    /// One isolated cell, with no other rows sharing its command line.
+    fn cell(
+        field: Field,
+        row: &Row<'_>,
+        width: usize,
+        context: &mut Context<'_>,
+        settings: &Settings,
+    ) -> Vec<u8> {
+        super::cell(
+            field,
+            row,
+            width,
+            context,
+            settings,
+            &mut CommandLines::default(),
+        )
+    }
 
     #[rstest]
     #[case::pid(Field::Pid, "   10 ")]
@@ -813,6 +867,49 @@ mod tests {
         assert_eq!(cumulative(Field::TimeHundredths, thread, flags), expected);
     }
 
+    #[test]
+    fn a_process_cell_releases_its_command_line_after_sorting() {
+        let mut process = busy(10, 0, 0, 0);
+        process.arguments = Some(procps_core::Field::Available(vec!["example".into()]));
+        let snapshot = snapshot(1.0, vec![process], host(&[]));
+        let system = system();
+        let context = Context::new(
+            &snapshot,
+            &snapshot,
+            settings(Modifiers::empty()),
+            Names::new(&system),
+        );
+        let row = Row {
+            task: snapshot.processes[0].linux_task(),
+            delta: Delta::default(),
+            level: 0,
+        };
+        let mut lines = CommandLines::default();
+        let sorted = lines.get(&row.task, context.charset());
+        let shown = command(&context, &row, WindowFlags::DEFAULT, &mut lines);
+        assert!(std::rc::Rc::ptr_eq(&sorted, &shown));
+        assert!(lines.0.is_empty());
+    }
+
+    #[test]
+    fn the_sort_and_thread_cells_share_one_escaped_command_line() {
+        let mut process = busy(10, 0, 0, 0);
+        process.arguments = Some(procps_core::Field::Available(vec![
+            "example".into(),
+            "one".into(),
+        ]));
+        process.threads = Some(procps_core::Field::Available(vec![
+            procps_core::testing::thread(7, b"", darwin_proc::RunState::Waiting),
+            procps_core::testing::thread(8, b"second", darwin_proc::RunState::Waiting),
+        ]));
+        let tasks = process.linux_tasks();
+        let mut lines = CommandLines::default();
+        let first = lines.get(&tasks[0], procps_core::Charset::Utf8);
+        let second = lines.get(&tasks[1], procps_core::Charset::Utf8);
+        assert!(std::rc::Rc::ptr_eq(&first, &second));
+        assert_eq!(first.as_os_str(), "example one");
+    }
+
     #[rstest]
     #[case::top(0, "busy")]
     #[case::child(1, " `- busy")]
@@ -838,7 +935,7 @@ mod tests {
         };
 
         assert_eq!(
-            String::from_utf8_lossy(&command(&context, &row, flags)),
+            command(&context, &row, flags, &mut CommandLines::default()).to_string_lossy(),
             expected
         );
     }
@@ -1007,6 +1104,69 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&cell(Field::Priority, &row, 3, &mut context, &settings)),
             expected
+        );
+    }
+
+    #[test]
+    fn an_empty_thread_list_does_not_cap_cpu_at_zero() {
+        let mut process = busy(10, 0, 0, 0);
+        process.threads = Some(procps_core::Field::Available(Vec::new()));
+        let row = Row {
+            task: process.linux_task(),
+            delta: Delta {
+                ticks: Some(30),
+                ..Delta::default()
+            },
+            level: 0,
+        };
+        let settings = Settings {
+            flags: WindowFlags::DEFAULT,
+            scale: Scale::Mebibytes,
+            cpu_scale: 1.0,
+            cpu_maximum: 999.9,
+            memory_total: None,
+        };
+
+        assert_eq!(super::cpu(&row, &settings), Some(30.0));
+    }
+
+    #[test]
+    fn a_large_thread_id_is_unsigned_for_both_sorting_and_display() {
+        let mut process = busy(10, 0, 0, 0);
+        process.threads = Some(procps_core::Field::Available(vec![
+            procps_core::testing::thread(u64::MAX, b"", darwin_proc::RunState::Waiting),
+        ]));
+        let snapshot = snapshot(1.0, vec![process], host(&[]));
+        let system = system();
+        let mut context = Context::new(
+            &snapshot,
+            &snapshot,
+            settings(Modifiers::empty()),
+            Names::new(&system),
+        );
+        let settings = Settings {
+            flags: WindowFlags::DEFAULT,
+            scale: Scale::Mebibytes,
+            cpu_scale: 1.0,
+            cpu_maximum: 99.9,
+            memory_total: None,
+        };
+        let row = Row {
+            task: snapshot.processes[0].linux_tasks()[0],
+            delta: Delta::default(),
+            level: 0,
+        };
+        assert_eq!(
+            (
+                sort_value(Field::Pid, &row, &mut context, settings.flags),
+                cell(Field::Pid, &row, PID_WIDTH, &mut context, &settings),
+                cell(Field::Pid, &row, 20, &mut context, &settings),
+            ),
+            (
+                Value::Unsigned(u64::MAX),
+                b"1844+ ".to_vec(),
+                b"18446744073709551615 ".to_vec()
+            )
         );
     }
 

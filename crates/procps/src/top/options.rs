@@ -5,6 +5,10 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.h and src/top/top.c.
 
+use std::{num::NonZeroU32, time::Duration};
+
+use darwin_proc::Pid;
+
 use crate::top::fields::{Field, default_fields};
 
 bitflags::bitflags! {
@@ -116,6 +120,30 @@ pub(crate) struct UserFilter {
     pub(crate) include: bool,
 }
 
+/// `-p` restricts the snapshot; `-u` and `-U` filter the window only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Filter {
+    All,
+    Pids(Vec<Pid>),
+    User(UserFilter),
+}
+
+impl Filter {
+    pub(crate) fn pids(&self) -> Option<&[Pid]> {
+        match self {
+            Self::Pids(pids) => Some(pids),
+            Self::All | Self::User(_) => None,
+        }
+    }
+
+    pub(crate) const fn user(&self) -> Option<&UserFilter> {
+        match self {
+            Self::User(user) => Some(user),
+            Self::All | Self::Pids(_) => None,
+        }
+    }
+}
+
 /// What a window shows, and how (`RCW_t`, in part).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Window {
@@ -215,20 +243,17 @@ pub(crate) struct Options {
     /// `-b`: batch mode.
     pub(crate) mode: Mode,
     /// `-n`: the number of frames, or `None` for no limit (`Loops`).
-    pub(crate) iterations: Option<u32>,
+    pub(crate) iterations: Option<NonZeroU32>,
     /// `-d`: the seconds between frames (`delay_time`).
-    pub(crate) delay: f32,
+    pub(crate) delay: Duration,
     /// `-s`: secure mode.
     pub(crate) secure: bool,
     /// `-H`: show threads.
     pub(crate) tasks: Tasks,
     /// `-w`.
     pub(crate) width: Width,
-    /// `-p`: the processes to show, in the order of the command line
-    /// (`Monpids`).
-    pub(crate) pids: Vec<i32>,
-    /// `-u` or `-U`.
-    pub(crate) user: Option<UserFilter>,
+    /// `-p`, `-u` or `-U`.
+    pub(crate) filter: Filter,
     /// The window.
     pub(crate) window: Window,
     /// `-E`: the unit of the summary's memory sizes (`summ_mscale`).
@@ -246,12 +271,11 @@ impl Default for Options {
         Self {
             mode: Mode::Interactive,
             iterations: None,
-            delay: 1.5,
+            delay: Duration::from_millis(1_500),
             secure: false,
             tasks: Tasks::Processes,
             width: Width::Terminal,
-            pids: Vec::new(),
-            user: None,
+            filter: Filter::All,
             window: Window::default(),
             summary_scale: Scale::Gibibytes,
             task_scale: Scale::Mebibytes,

@@ -7,20 +7,20 @@
 // `build_headers`, `adj_geometry` and `zap_fieldstab`).
 
 use std::{
-    collections::BTreeSet,
     ffi::OsStr,
     io::Write,
     os::unix::ffi::OsStrExt,
     time::{Duration, UNIX_EPOCH},
 };
 
-use darwin_proc::{CalendarTime, Gid, Pid, Uid};
+use darwin_proc::{CalendarTime, Gid, Uid};
 use procps_core::{
-    Charset, FieldGroup, ProcessSource, SnapshotRequest, SourceError, helper::Caller,
+    Charset, FieldGroup, ProcessSource, Snapshot, SnapshotRequest, SourceError, helper::Caller,
 };
 
 use crate::{
     c_number::{Base, whole_strtol},
+    linux,
     ps::{
         names::Names,
         print::{self, Context},
@@ -126,76 +126,119 @@ pub(crate) fn screen(width: Width, system: &dyn System) -> Screen {
     }
 }
 
+/// Inputs of a field, whether shown or used only for sorting.
+fn groups(field: Field, flags: WindowFlags) -> &'static [FieldGroup] {
+    use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, TaskMemory, Usage};
+
+    match field {
+        Field::Command if flags.contains(WindowFlags::SHOW_CMDLIN) => &[Arguments],
+        Field::Environment => &[Environment],
+        Field::OpenFiles => &[FileDescriptors],
+        Field::Code | Field::Data | Field::Unique => &[Usage, Regions],
+        Field::Swap | Field::ResidentAnonymous | Field::ResidentFile => &[TaskMemory],
+        Field::Used => &[Usage, TaskMemory],
+        Field::Priority
+        | Field::Threads
+        | Field::Cpu
+        | Field::Time
+        | Field::TimeHundredths
+        | Field::Memory
+        | Field::Virtual
+        | Field::Resident
+        | Field::SmapsResident
+        | Field::MajorFaults
+        | Field::MinorFaults
+        | Field::MajorFaultsDelta
+        | Field::MinorFaultsDelta
+        | Field::ReadBytes
+        | Field::WriteBytes
+        | Field::ResidentLocked
+        | Field::Footprint
+        | Field::MaxFootprint
+        | Field::ContextSwitches
+        | Field::Cycles
+        | Field::Instructions
+        | Field::Energy
+        | Field::Utilization
+        | Field::UtilizationWithChildren
+        | Field::Class => &[Usage],
+        Field::State => FieldGroup::STATE,
+        Field::Pid
+        | Field::Ppid
+        | Field::Euid
+        | Field::Euser
+        | Field::Ruid
+        | Field::Ruser
+        | Field::Suid
+        | Field::Suser
+        | Field::Egid
+        | Field::Egroup
+        | Field::Pgrp
+        | Field::Tty
+        | Field::Tpgid
+        | Field::Sid
+        | Field::Nice
+        | Field::LastCpu
+        | Field::Shared
+        | Field::DirtyPages
+        | Field::Command
+        | Field::Wchan
+        | Field::Flags
+        | Field::Cgroups
+        | Field::SupplementaryGids
+        | Field::SupplementaryGroups
+        | Field::Tgid
+        | Field::OomAdjustment
+        | Field::OomScore
+        | Field::NamespaceIpc
+        | Field::NamespaceMount
+        | Field::NamespaceNet
+        | Field::NamespacePid
+        | Field::NamespaceUser
+        | Field::NamespaceUts
+        | Field::Lxc
+        | Field::ResidentShared
+        | Field::CgroupName
+        | Field::NumaNode
+        | Field::LoginId
+        | Field::Executable
+        | Field::Proportional
+        | Field::ProportionalAnonymous
+        | Field::ProportionalFile
+        | Field::ProportionalShared
+        | Field::ReadOperations
+        | Field::WriteOperations
+        | Field::AutogroupId
+        | Field::AutogroupNice
+        | Field::Started
+        | Field::Elapsed
+        | Field::NamespaceCgroup
+        | Field::NamespaceTime
+        | Field::Docker
+        | Field::Architecture => &[],
+    }
+}
+
 /// The field groups that the frames need, as procps-ng's `build_headers`
 /// chooses its items: the shown fields, the sort field, and the state, which
 /// the task counts need.
 fn request(options: &Options, columns: &Columns) -> SnapshotRequest {
-    use FieldGroup::{
-        Arguments, Environment, FileDescriptors, Regions, TaskMemory, Threads, Usage,
-    };
-
     let flags = options.window.flags;
-    let groups = |field: Field| -> &'static [FieldGroup] {
-        match field {
-            Field::Command if flags.contains(WindowFlags::SHOW_CMDLIN) => &[Arguments],
-            Field::Environment => &[Environment],
-            Field::OpenFiles => &[FileDescriptors],
-            Field::Code | Field::Data | Field::Unique => &[Usage, Regions],
-            Field::Swap | Field::ResidentAnonymous | Field::ResidentFile => &[TaskMemory],
-            Field::Used => &[Usage, TaskMemory],
-            Field::Priority
-            | Field::Threads
-            | Field::Cpu
-            | Field::Time
-            | Field::TimeHundredths
-            | Field::Memory
-            | Field::Virtual
-            | Field::Resident
-            | Field::SmapsResident
-            | Field::MajorFaults
-            | Field::MinorFaults
-            | Field::MajorFaultsDelta
-            | Field::MinorFaultsDelta
-            | Field::ReadBytes
-            | Field::WriteBytes
-            | Field::ResidentLocked
-            | Field::Footprint
-            | Field::MaxFootprint
-            | Field::ContextSwitches
-            | Field::Cycles
-            | Field::Instructions
-            | Field::Energy
-            | Field::Utilization
-            | Field::UtilizationWithChildren
-            | Field::Class => &[Usage],
-            _ => &[],
-        }
-    };
-    let mut wanted: BTreeSet<FieldGroup> = BTreeSet::from([Threads]);
-
-    for field in columns
+    let fields = columns
         .fields
         .iter()
         .map(|&(field, _)| field)
-        .chain([options.window.sort])
-    {
-        wanted.extend(groups(field));
-    }
-
-    if !flags.contains(WindowFlags::SHOW_IDLEPS) {
-        wanted.extend(groups(Field::Cpu));
-    }
-
-    let request = wanted
-        .into_iter()
+        .chain([options.window.sort, Field::State]);
+    let request = fields
+        .flat_map(|field| groups(field, flags))
+        .copied()
         .fold(SnapshotRequest::default(), SnapshotRequest::with)
         .with_system();
 
-    if options.pids.is_empty() {
-        return request;
+    match options.filter.pids() {
+        Some(pids) => request.for_processes(pids.iter().copied()),
+        None => request,
     }
-
-    request.for_processes(options.pids.iter().map(|&pid| Pid::from(pid)))
 }
 
 /// The request of the first read, which gives the next read its deltas:
@@ -210,11 +253,10 @@ fn priming_request(options: &Options) -> SnapshotRequest {
         request = request.with(FieldGroup::Threads);
     }
 
-    if options.pids.is_empty() {
-        return request;
+    match options.filter.pids() {
+        Some(pids) => request.for_processes(pids.iter().copied()),
+        None => request,
     }
-
-    request.for_processes(options.pids.iter().map(|&pid| Pid::from(pid)))
 }
 
 /// `window` after procps-ng's start-up in batch mode (`wins_stage_2`), on a
@@ -279,7 +321,7 @@ struct Frames<'a> {
 impl Frames<'_> {
     /// The frame of `sample`, as procps-ng's `frame_make` writes it in batch
     /// mode: the summary area, the task area, and an empty line.
-    fn frame(&mut self, sample: &Sample) -> Vec<u8> {
+    fn frame(&mut self, sample: Sample<'_>, identities: &Snapshot) -> Vec<u8> {
         let invocation = self.invocation;
         let settings = print::Settings {
             caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
@@ -291,8 +333,8 @@ impl Frames<'_> {
             forest: None,
         };
         let names = Names::new(invocation.system);
-        let mut context = Context::new(&sample.snapshot, &sample.snapshot, settings, names);
-        let tasks = sample.tasks();
+        let mut context = Context::new(sample.snapshot, identities, settings, names);
+        let tasks = sample.tasks;
         let mut counts = Counts::default();
 
         for (task, _) in &tasks {
@@ -338,7 +380,7 @@ impl Frames<'_> {
         let area = TaskArea {
             window: &self.window,
             columns: &self.columns,
-            user: self.options.user.as_ref(),
+            user: self.options.filter.user(),
             settings: &settings,
         };
         let rows = tasks
@@ -372,8 +414,7 @@ pub(crate) fn run(
 ) -> Result<(), SourceError> {
     let selection = Selection {
         tasks: options.tasks,
-        pids: (!options.pids.is_empty())
-            .then(|| options.pids.iter().map(|&pid| Pid::from(pid)).collect()),
+        pids: options.filter.pids(),
     };
     let screen = screen(options.width, invocation.system);
 
@@ -385,6 +426,9 @@ pub(crate) fn run(
     let window = finished(&options.window, processors);
     let columns = Columns::new(&window, screen.columns, processors);
     let request = request(options, &columns);
+    let needs_peers = selection.pids.is_some()
+        && (window.sort == Field::Sid
+            || columns.fields.iter().any(|&(field, _)| field == Field::Sid));
     let mut frames = Frames {
         options,
         invocation,
@@ -395,60 +439,53 @@ pub(crate) fn run(
         scroll: Scroll::default(),
     };
     let mut sampler = Sampler::default();
-    let mut count = 0;
+    let mut count = 0_u64;
 
-    sampler.prime(first, &selection, options.cpu_mode);
+    sampler.prime(&first, &selection, options.cpu_mode);
+    drop(first);
     pause.pause(PRIMING);
 
     loop {
         count += 1;
 
         let _refresh = tracing::debug_span!("refresh", frame = count).entered();
-        let sample = sampler.sample(source.snapshot(&request)?, &selection, options.cpu_mode);
+        let snapshot = source.snapshot(&request)?;
+        let sample = sampler.sample(&snapshot, &selection, options.cpu_mode);
+
+        // A zombie's only surviving group peer can be outside `-p`. Never
+        // include those peers in the sample or request their expensive fields.
+        let peers = if needs_peers
+            && snapshot
+                .processes
+                .iter()
+                .any(|process| linux::session(&snapshot, process).is_none())
+        {
+            Some(source.snapshot(&SnapshotRequest::default())?)
+        } else {
+            None
+        };
 
         // A failed write is reported when `top` closes its output, as
         // procps-ng's `close_stdout` reports it.
-        let _ = stdout.write_all(&frames.frame(&sample));
+        let _ = stdout.write_all(&frames.frame(sample, peers.as_ref().unwrap_or(&snapshot)));
         let _ = stdout.flush();
 
         if options
             .iterations
-            .is_some_and(|iterations| count >= iterations)
+            .is_some_and(|iterations| count >= u64::from(iterations.get()))
         {
             return Ok(());
         }
 
-        pause.pause(delay(options.delay));
+        pause.pause(options.delay);
     }
-}
-
-/// The wait between frames for `seconds`, as procps-ng converts its `float`
-/// into a `struct timespec`.
-fn delay(seconds: f32) -> Duration {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "procps-ng converts the non-negative float to whole seconds and nanoseconds"
-    )]
-    let (whole, nanoseconds) = {
-        let whole = seconds as u64;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "procps-ng subtracts the int from the float"
-        )]
-        let fraction = seconds - whole as f32;
-
-        (whole, (fraction * 1_000_000_000.0) as u32)
-    };
-
-    Duration::new(whole, nanoseconds)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, collections::HashMap, time::Duration};
+    use std::{cell::RefCell, collections::HashMap, num::NonZeroU32, time::Duration};
 
-    use darwin_proc::CalendarTime;
+    use darwin_proc::{CalendarTime, Pid, Status};
     use pretty_assertions::assert_eq;
     use procps_core::{
         Charset, FieldGroup, FixtureSource, Process, ProcessSource, Snapshot, SnapshotRequest,
@@ -456,7 +493,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Invocation, Pause, cpu_maximum, delay, finished, request, run, screen};
+    use super::{Invocation, Pause, cpu_maximum, finished, request, run, screen};
     use crate::{
         ps::{
             print::tests::system,
@@ -464,7 +501,7 @@ mod tests {
         },
         top::{
             fields::Field,
-            options::{CpuMode, Mode, Options, Scale, Tasks, Width, Window, WindowFlags},
+            options::{CpuMode, Filter, Mode, Options, Scale, Tasks, Width, Window, WindowFlags},
             sample::tests::{busy, snapshot, system as host, ticks},
             summary::Screen,
             window::Columns,
@@ -534,7 +571,7 @@ mod tests {
         };
         let options = Options {
             mode: Mode::Batch,
-            iterations: Some(2),
+            iterations: NonZeroU32::new(2),
             ..Options::default()
         };
         let mut pauses = Recorded::default();
@@ -583,6 +620,10 @@ mod tests {
                 host(&[ticks(40, 20, 140), ticks(10, 0, 190)]),
             ),
         ]);
+        render(options, &source)
+    }
+
+    fn render(options: &Options, source: &Sequence) -> Result<String, SourceError> {
         let system = system();
         let invocation = Invocation {
             program: "top".as_ref(),
@@ -598,7 +639,7 @@ mod tests {
         run(
             options,
             &invocation,
-            &source,
+            source,
             &mut Recorded::default(),
             &mut output,
         )?;
@@ -610,7 +651,7 @@ mod tests {
     fn once() -> Options {
         Options {
             mode: Mode::Batch,
-            iterations: Some(1),
+            iterations: NonZeroU32::new(1),
             ..Options::default()
         }
     }
@@ -652,7 +693,7 @@ mod tests {
             system: &system,
         };
         let options = Options {
-            iterations: Some(2),
+            iterations: NonZeroU32::new(2),
             ..once()
         };
         let mut output = Flushes::default();
@@ -730,9 +771,194 @@ mod tests {
     }
 
     #[rstest]
-    #[case::swap(Field::Swap, vec![FieldGroup::Threads, FieldGroup::TaskMemory])]
-    #[case::anonymous(Field::ResidentAnonymous, vec![FieldGroup::Threads, FieldGroup::TaskMemory])]
-    #[case::file_backed(Field::ResidentFile, vec![FieldGroup::Threads, FieldGroup::TaskMemory])]
+    #[case::idle(true, "\n   10     -   -   -")]
+    #[case::busy_only(false, "")]
+    fn a_gap_is_unavailable_for_display_sort_and_idle_filtering(
+        #[case] idle: bool,
+        #[case] missing: &str,
+    ) -> Result<(), SourceError> {
+        let frame = |second: u32, process| {
+            snapshot(
+                f64::from(second),
+                vec![process, busy(20, u64::from(second), 0, 0)],
+                host(&[ticks(0, 0, 0)]),
+            )
+        };
+        let mut unavailable = busy(10, 0, 0, 0);
+        unavailable.usage = None;
+        let source = Sequence::new(vec![
+            frame(100, busy(10, 5, 5, 0)),
+            frame(101, unavailable),
+            frame(102, busy(10, 50_000, 50, 1)),
+            frame(103, busy(10, 50_030, 60, 2)),
+        ]);
+        let mut options = once();
+        options.iterations = NonZeroU32::new(3);
+        options.window.flags = WindowFlags::SHOW_JRNUMS | WindowFlags::QSRT_NORMAL;
+        options.window.flags.set(WindowFlags::SHOW_IDLEPS, idle);
+        options.window.fields = vec![
+            (Field::Pid, true),
+            (Field::Cpu, true),
+            (Field::MajorFaultsDelta, true),
+            (Field::MinorFaultsDelta, true),
+        ];
+        let header = "\n  PID  %CPU vMj vMn";
+        let other = "\n   20   1.0   0   0";
+        let gap = format!("{header}{other}{missing}\n\n");
+        assert_eq!(
+            render(&options, &source)?,
+            format!("{gap}{gap}{header}\n   10  30.0   1   9{other}\n\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn command_sort_uses_shared_arguments_but_fallbacks_keep_the_thread_name()
+    -> Result<(), SourceError> {
+        use darwin_proc::RunState;
+        use procps_core::{Field as Value, testing::thread};
+
+        let mut options = once();
+        options.tasks = Tasks::Threads;
+        options.width = Width::Columns(20);
+        options.window.flags =
+            WindowFlags::SHOW_CMDLIN | WindowFlags::SHOW_JRNUMS | WindowFlags::SHOW_IDLEPS;
+        options.window.fields = vec![(Field::Pid, true), (Field::Command, true)];
+        options.window.sort = Field::Command;
+        let output = frames(&options, |_| {
+            let mut shared = busy(10, 0, 0, 0);
+            shared.arguments = Some(Value::Available(vec![
+                "a command".into(),
+                "x".repeat(8192).into(),
+            ]));
+            shared.threads = Some(Value::Available(
+                (100..132)
+                    .map(|id| thread(id, b"io", RunState::Waiting))
+                    .collect(),
+            ));
+            let mut fallback = busy(20, 0, 0, 0);
+            fallback.threads = Some(Value::Available(vec![
+                thread(40, b"", RunState::Waiting),
+                thread(41, b"aux", RunState::Waiting),
+            ]));
+            vec![shared, fallback]
+        })?;
+        let mut expected = String::from("\n  PID COMMAND\n   41 [aux]\n   40 [busy]");
+        for id in 100..132 {
+            use std::fmt::Write as _;
+            write!(expected, "\n  {id} a command xx+").expect("writing to a string succeeds");
+        }
+        expected.push_str("\n\n");
+        assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::narrow(15)]
+    #[case::wide(80)]
+    fn state_summary_and_sort_do_not_depend_on_visible_columns(
+        #[case] width: usize,
+    ) -> Result<(), SourceError> {
+        let mut running = busy(10, 0, 0, 0);
+        running.threads = Some(procps_core::Field::Failed);
+        if let Some(procps_core::Field::Available(task)) =
+            running.usage.as_mut().map(|usage| &mut usage.task)
+        {
+            task.running_threads = 1;
+        }
+        let source = Sequence::new(vec![snapshot(
+            100.0,
+            vec![running, busy(20, 0, 0, 0)],
+            host(&[ticks(0, 0, 0)]),
+        )]);
+        let mut options = once();
+        options.window.flags.remove(WindowFlags::SHOW_FOREST);
+        options.window.sort = Field::State;
+        let columns = Columns::new(&options.window, width, 1);
+        let request = request(&options, &columns);
+        let snapshot = source.snapshot(&request)?;
+        let mut counts = super::Counts::default();
+        for process in &snapshot.processes {
+            counts.add(process.linux_task().state());
+        }
+        options.width = Width::Columns(width);
+        let output = render(&options, &source)?;
+        let pids: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.split_whitespace().next()?.parse::<i32>().ok())
+            .collect();
+        assert_eq!(
+            (
+                request.wants(FieldGroup::Threads),
+                request.wants(FieldGroup::Usage),
+                counts.running,
+                counts.sleeping,
+                pids
+            ),
+            (true, true, 1, 1, vec![20, 10])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::outside_group_member(Some(30), true, "   10    30\n   20    20")]
+    #[case::no_group_member(None, true, "   20    20\n   10     -")]
+    #[case::sort_only(Some(30), false, "   10\n   20")]
+    #[case::already_selected(Some(20), true, "   10    20\n   20    20")]
+    fn a_selected_zombie_uses_only_its_peers_session(
+        #[case] peer: Option<i32>,
+        #[case] shown: bool,
+        #[case] expected: &str,
+    ) -> Result<(), SourceError> {
+        let mut zombie = busy(10, 0, 0, 0);
+        zombie.info.status = Status::Zombie;
+        let mut live = busy(20, 0, 0, 0);
+        live.session = procps_core::Field::Available(Pid::from(20));
+        if peer == Some(20) {
+            live.info.pgid = Pid::from(10);
+        }
+        let mut processes = vec![zombie, live];
+        if peer == Some(30) {
+            let mut member = busy(30, 0, 0, 0);
+            member.info.pgid = Pid::from(10);
+            member.session = procps_core::Field::Available(Pid::from(30));
+            processes.push(member);
+        }
+        let source = Sequence::new(vec![snapshot(100.0, processes, host(&[ticks(0, 0, 0)]))]);
+        let mut options = once();
+        options.filter = Filter::Pids(vec![Pid::from(10), Pid::from(20)]);
+        options.window.flags.remove(WindowFlags::SHOW_FOREST);
+        options.window.fields = vec![(Field::Pid, true), (Field::Sid, shown)];
+        options.window.sort = Field::Sid;
+        let output = render(&options, &source)?;
+        let restricted = SnapshotRequest::default()
+            .with(FieldGroup::Usage)
+            .with_system()
+            .for_processes([Pid::from(10), Pid::from(20)]);
+        let mut requests = vec![restricted.clone(), restricted.with(FieldGroup::Threads)];
+        if peer != Some(20) {
+            requests.push(SnapshotRequest::default());
+        }
+        let header = if shown { "  PID   SID\n" } else { "  PID\n" };
+        assert_eq!(
+            (
+                output.lines().nth(1),
+                output.split_once(header).map(|(_, rows)| rows),
+                source.1.take()
+            ),
+            (
+                Some("Tasks: 2 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 1 zombie"),
+                Some(format!("{expected}\n\n").as_str()),
+                requests
+            )
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::swap(Field::Swap, vec![FieldGroup::Usage, FieldGroup::Threads, FieldGroup::TaskMemory])]
+    #[case::anonymous(Field::ResidentAnonymous, vec![FieldGroup::Usage, FieldGroup::Threads, FieldGroup::TaskMemory])]
+    #[case::file_backed(Field::ResidentFile, vec![FieldGroup::Usage, FieldGroup::Threads, FieldGroup::TaskMemory])]
     #[case::used(
         Field::Used,
         vec![FieldGroup::Usage, FieldGroup::Threads, FieldGroup::TaskMemory]
@@ -780,9 +1006,9 @@ mod tests {
         };
         let mut options = Options {
             mode: Mode::Batch,
-            iterations: Some(1),
+            iterations: NonZeroU32::new(1),
             tasks,
-            pids: vec![10],
+            filter: Filter::Pids(vec![Pid::from(10)]),
             ..Options::default()
         };
         options.window.sort = Field::Code;
@@ -901,7 +1127,7 @@ mod tests {
     #[test]
     fn the_request_has_only_the_groups_that_the_fields_need() {
         let mut options = Options {
-            pids: vec![10, 20],
+            filter: Filter::Pids(vec![Pid::from(10), Pid::from(20)]),
             ..Options::default()
         };
         let default = request(&options, &Columns::new(&options.window, 80, 1));
@@ -998,18 +1224,6 @@ mod tests {
         assert_eq!(
             cpu_maximum(&options, processors).to_bits(),
             expected.to_bits()
-        );
-    }
-
-    #[test]
-    fn the_delay_is_split_into_seconds_and_nanoseconds() {
-        assert_eq!(
-            (delay(1.5), delay(0.0), delay(2.25)),
-            (
-                Duration::new(1, 500_000_000),
-                Duration::ZERO,
-                Duration::new(2, 250_000_000)
-            )
         );
     }
 }

@@ -7,12 +7,14 @@
 // `build_headers`, `window_show`, `window_hlp`, `wins_usrselect` and the
 // forest view).
 
+use std::{cmp::Reverse, collections::HashMap};
+
 use crate::{
     ps::print::Context,
     top::{
         fields::{Alignment, Field, PID_WIDTH, Width},
         options::{UserFilter, UserMatch, Window, WindowFlags},
-        row::{Row, Settings, cell, sort_value},
+        row::{CommandLines, Row, Settings, cell, sort_value},
         text::justify_header,
     },
 };
@@ -114,73 +116,49 @@ fn selected_user(filter: Option<&UserFilter>, row: &Row<'_>) -> bool {
     matches == filter.include
 }
 
-/// Whether `child` is a thread or a child process of `parent`, as
-/// procps-ng's `forest_adds` decides: `parent` is the leader of its process,
-/// and `child` is one of the process's other threads or the leader of a
-/// child process. procps-ng compares Linux's task IDs, and the leader's task
-/// ID is the pid, whereas a Darwin thread's ID is not.
-fn is_child(parent: &Row<'_>, child: &Row<'_>) -> bool {
-    let (parent, child) = (&parent.task, &child.task);
-
-    if !parent.is_leader() {
-        return false;
-    }
-
-    let pid = parent.process().info.pid;
-    let child_process = &child.process().info;
-
-    (child_process.pid == pid && !child.is_leader())
-        || (child_process.ppid == pid && child.is_leader())
-}
-
-/// Adds the row at `index`, at `level`, and then its descendants, to
-/// `order`, as procps-ng's `forest_adds` does.
-fn add_to_forest(
-    index: usize,
-    level: usize,
-    rows: &[Row<'_>],
-    levels: &mut [usize],
-    order: &mut Vec<usize>,
-) {
-    if order.len() >= rows.len() {
-        return;
-    }
-
-    let level = level.min(101);
-
-    levels[index] = level;
-    order.push(index);
-
-    for child in index + 1..rows.len() {
-        if is_child(&rows[index], &rows[child]) {
-            add_to_forest(child, level + 1, rows, levels, order);
-        }
-    }
-}
-
-/// The rows in the order of procps-ng's forest view (`forest_begin`): sorted
-/// by start time, then each task that is not a descendant of an earlier
-/// task, followed by its descendants, with their levels.
+/// The rows in the order of procps-ng's forest view (`forest_begin`). Only
+/// an earlier leader in the stable start-time order can be a parent.
 fn forest(rows: &mut Vec<Row<'_>>, context: &mut Context<'_>) {
     sort(rows, Field::Started, false, context, WindowFlags::empty());
 
-    let mut levels = vec![0; rows.len()];
-    let mut order = Vec::with_capacity(rows.len());
-
-    for index in 0..rows.len() {
-        if levels[index] == 0 {
-            add_to_forest(index, 0, rows, &mut levels, &mut order);
+    let mut leaders = HashMap::<_, usize>::new();
+    let mut children = vec![Vec::new(); rows.len()];
+    let mut pending = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let info = &row.task.process().info;
+        // A Darwin thread's ID need not equal the process ID, even for
+        // the leader. Attach the other threads to their own leader.
+        let parent = if row.task.is_leader() {
+            info.ppid
+        } else {
+            info.pid
+        };
+        if let Some(&earlier) = leaders.get(&parent) {
+            children[earlier].push(index);
+        } else {
+            pending.push((index, 0));
+        }
+        if row.task.is_leader() {
+            leaders.insert(info.pid, index);
         }
     }
 
-    let arranged: Vec<Row<'_>> = order
-        .iter()
-        .map(|&index| Row {
-            level: levels[index],
+    // Visit each tree depth first without putting its depth on the call
+    // stack. Only the command column caps the displayed indentation.
+    pending.reverse();
+    let mut arranged = Vec::with_capacity(rows.len());
+    while let Some((index, level)) = pending.pop() {
+        arranged.push(Row {
+            level,
             ..rows[index]
-        })
-        .collect();
-
+        });
+        pending.extend(
+            children[index]
+                .iter()
+                .rev()
+                .map(|&child| (child, level + 1)),
+        );
+    }
     *rows = arranged;
 }
 
@@ -270,9 +248,16 @@ impl TaskArea<'_> {
         }
 
         let flags = self.window.flags;
-
+        let mut commands = CommandLines::default();
         if flags.contains(WindowFlags::SHOW_FOREST) {
             forest(&mut rows, context);
+        } else if self.window.sort == Field::Command && flags.contains(WindowFlags::SHOW_CMDLIN) {
+            let mut key = |row: &Row<'_>| commands.get(&row.task, context.charset());
+            if flags.contains(WindowFlags::QSRT_NORMAL) {
+                rows.sort_by_cached_key(|row| Reverse(key(row)));
+            } else {
+                rows.sort_by_cached_key(key);
+            }
         } else {
             sort(
                 &mut rows,
@@ -315,7 +300,9 @@ impl TaskArea<'_> {
                 .columns
                 .fields
                 .iter()
-                .flat_map(|&(field, width)| cell(field, row, width, context, self.settings))
+                .flat_map(|&(field, width)| {
+                    cell(field, row, width, context, self.settings, &mut commands)
+                })
                 .collect();
 
             line(&mut output, &cells);
@@ -723,6 +710,69 @@ mod tests {
                 &mut Scroll::default()
             ),
             "\n  PID COMMAND\n   10 early\n   30  `- first\n   20  `- second\n    5 late"
+        );
+    }
+
+    #[test]
+    fn only_an_earlier_leader_can_be_a_parent_even_for_start_time_ties() {
+        let snapshot = snapshot(
+            5.0,
+            vec![
+                process(10, 30, "early", 1, 501),
+                process(20, 99, "detached", 1, 501),
+                process(30, 0, "late", 1, 501),
+                process(40, 10, "first", 1, 501),
+                process(50, 10, "second", 1, 501),
+            ],
+            host(&[]),
+        );
+        let window = narrow(WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN);
+        assert_eq!(
+            written(
+                &snapshot,
+                &window,
+                &[0; 5],
+                None,
+                100,
+                &mut Scroll::default()
+            ),
+            "\n  PID COMMAND\n   10 early\n   40  `- first\n   50  `- second\n   20 detached\n   30 late"
+        );
+    }
+
+    #[test]
+    fn the_display_cap_does_not_limit_the_depth_of_the_tree() {
+        let snapshot = snapshot(
+            5.0,
+            (1..=150)
+                .map(|pid| process(pid, pid - 1, "child", 1, 501))
+                .collect(),
+            host(&[]),
+        );
+        let system = system();
+        let mut context = Context::new(
+            &snapshot,
+            &snapshot,
+            settings(Modifiers::empty()),
+            Names::new(&system),
+        );
+        let mut rows = snapshot
+            .processes
+            .iter()
+            .map(|process| Row {
+                task: process.linux_task(),
+                delta: Delta::default(),
+                level: 0,
+            })
+            .collect();
+        super::forest(&mut rows, &mut context);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.task.id(), row.level))
+                .collect::<Vec<_>>(),
+            (0..150)
+                .map(|level| (u64::try_from(level + 1).expect("small pid"), level))
+                .collect::<Vec<_>>()
         );
     }
 
