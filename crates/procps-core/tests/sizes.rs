@@ -290,7 +290,7 @@ fn aggregate_sizes_match_the_detailed_walk() -> Result<(), Box<dyn std::error::E
         std::time::SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![full],
-    );
+    )?;
     let request = SnapshotRequest::default()
         .with(FieldGroup::Usage)
         .with(FieldGroup::RegionTotals)

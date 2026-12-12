@@ -44,7 +44,7 @@ fn a_tool_reads_through_the_helper() -> Result<(), Box<dyn std::error::Error>> {
     ];
     let taken = SystemTime::UNIX_EPOCH;
     let uptime = Duration::from_secs(1);
-    let source = FixtureSource::new(taken, uptime, processes.clone());
+    let source = FixtureSource::new(taken, uptime, processes.clone())?;
     let listener = Listener::new(
         Server::new(source, TimeLimits::default()),
         Duration::from_secs(1),
@@ -76,7 +76,8 @@ fn a_tool_reads_through_the_helper() -> Result<(), Box<dyn std::error::Error>> {
                     ..theirs
                 },
                 mine,
-            ],
+            ]
+            .try_into()?,
             system: None,
         }
     );

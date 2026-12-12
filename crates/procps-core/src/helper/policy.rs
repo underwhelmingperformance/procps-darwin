@@ -5,8 +5,8 @@
 use darwin_proc::{Gid, ProcessInfo, Uid};
 
 use crate::{
-    Budget, Field, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError, Usage,
-    budget::Spending, source::same_process,
+    Budget, Field, Process, ProcessIdentity, ProcessSource, Processes, Snapshot, SnapshotRequest,
+    SourceError, Usage, budget::Spending,
 };
 
 /// The effective user and group IDs of the process that sent a request to the
@@ -195,23 +195,23 @@ impl Caller {
             remaining.remaining_after(&later)?;
             later.processes
         } else {
-            Vec::new()
+            Processes::default()
         };
 
-        for process in &mut snapshot.processes {
+        let mut records = Vec::from(snapshot.processes);
+        for process in &mut records {
             spending.check()?;
             let allowed = self.may_read_private(&process.info)
                 && (!has_private(process)
-                    || later
-                        .binary_search_by_key(&process.info.pid, |record| record.info.pid)
-                        .is_ok_and(|index| {
-                            let after = &later[index].info;
-                            same_process(&process.info, after) && self.may_read_private(after)
-                        }));
+                    || later.find(process.info.pid).is_some_and(|after| {
+                        ProcessIdentity::from(&process.info) == ProcessIdentity::from(&after.info)
+                            && self.may_read_private(&after.info)
+                    }));
             if !allowed {
                 withhold(process);
             }
         }
+        snapshot.processes = records.try_into()?;
         spending.check()?;
         Ok(snapshot)
     }

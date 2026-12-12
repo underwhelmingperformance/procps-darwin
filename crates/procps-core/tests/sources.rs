@@ -100,6 +100,44 @@ fn fixture_process(pid: i32) -> Result<Process, darwin_proc::Error> {
     .with_file_descriptors(Field::Available(vec![0, 1, 2])))
 }
 
+#[rstest]
+#[case::negative(-7, 7)]
+#[case::same_pid(7, 7)]
+fn a_fixture_rejects_ambiguous_process_ids(#[case] first: i32, #[case] second: i32) {
+    use procps_core::testing::process;
+
+    let mut later = process(second, "later");
+    later.info.start_time += Duration::from_micros(1);
+    assert_matches!(
+        FixtureSource::new(
+            SystemTime::UNIX_EPOCH,
+            Duration::ZERO,
+            vec![process(first, "first"), later]
+        ),
+        Err(SourceError::InvalidProcessIds)
+    );
+}
+
+#[test]
+fn a_fixture_indexes_zero_but_not_the_parent_sentinel() -> Result<(), SourceError> {
+    use procps_core::testing::process;
+
+    let mut kernel = process(0, "kernel_task");
+    kernel.info.ppid = Pid::from(-1);
+    let last = process(i32::MAX, "last");
+    let fixture = FixtureSource::new(
+        SystemTime::UNIX_EPOCH,
+        Duration::ZERO,
+        vec![last.clone(), kernel.clone()],
+    )?;
+    let snapshot = fixture.snapshot(&SnapshotRequest::default())?;
+    assert_eq!(
+        [-1, 0, 1, i32::MAX].map(|pid| snapshot.processes.find(Pid::from(pid))),
+        [None, Some(&kernel), None, Some(&last)]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_fixture_returns_the_selected_processes_in_order() -> Result<(), Box<dyn std::error::Error>> {
     let taken = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
@@ -109,7 +147,7 @@ fn a_fixture_returns_the_selected_processes_in_order() -> Result<(), Box<dyn std
         fixture_process(30)?,
     ];
     let uptime = Duration::from_hours(1);
-    let source = FixtureSource::new(taken, uptime, vec![thirty.clone(), ten.clone(), twenty]);
+    let source = FixtureSource::new(taken, uptime, vec![thirty.clone(), ten.clone(), twenty])?;
     let request = everything_for([Pid::from(30), Pid::from(10)]);
 
     assert_eq!(
@@ -117,7 +155,7 @@ fn a_fixture_returns_the_selected_processes_in_order() -> Result<(), Box<dyn std
         Snapshot {
             taken,
             uptime,
-            processes: vec![ten, thirty],
+            processes: vec![ten, thirty].try_into()?,
             system: None,
         }
     );
@@ -132,7 +170,7 @@ fn a_fixture_leaves_out_the_groups_that_the_request_did_not_ask_for()
         SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![fixture_process(10)?],
-    );
+    )?;
     let request = SnapshotRequest::default()
         .with(FieldGroup::Arguments)
         .with(FieldGroup::Regions);
@@ -176,7 +214,7 @@ fn a_fixture_projects_aggregates_without_the_lists(
     let unique = full.regions.unique();
     let count = Some(expected_count);
     assert_eq!(full.file_descriptors.count(), count);
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![full.clone()]);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![full.clone()])?;
     let aggregates = SnapshotRequest::default()
         .with(FieldGroup::RegionTotals)
         .with(FieldGroup::Unique)
@@ -218,7 +256,10 @@ fn a_fixture_projects_aggregates_without_the_lists(
         let request = request
             .with(FieldGroup::Regions)
             .with(FieldGroup::FileDescriptors);
-        assert_eq!(source.snapshot(&request)?.processes, vec![full.clone()]);
+        assert_eq!(
+            &*source.snapshot(&request)?.processes,
+            std::slice::from_ref(&full)
+        );
     }
     Ok(())
 }
@@ -236,7 +277,7 @@ fn a_fixture_with_only_aggregates_keeps_them_when_details_are_unsupported()
         SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![process.clone()],
-    );
+    )?;
     let request = SnapshotRequest::default()
         .with(FieldGroup::Regions)
         .with(FieldGroup::FileDescriptors);
@@ -305,7 +346,7 @@ fn an_exited_process_is_left_out() -> Result<(), Box<dyn std::error::Error>> {
 
     let snapshot = LocalSource.snapshot(&everything_for([pid]))?;
 
-    assert_eq!(snapshot.processes, Vec::new());
+    assert_eq!(snapshot.processes, procps_core::Processes::default());
 
     Ok(())
 }
@@ -314,11 +355,7 @@ fn an_exited_process_is_left_out() -> Result<(), Box<dyn std::error::Error>> {
 fn a_default_snapshot_lists_every_process_with_only_its_identity()
 -> Result<(), Box<dyn std::error::Error>> {
     let snapshot = LocalSource.snapshot(&SnapshotRequest::default())?;
-    let this_process = snapshot
-        .processes
-        .iter()
-        .find(|process| process.info.pid == Pid::current())
-        .map(outcomes);
+    let this_process = snapshot.processes.find(Pid::current()).map(outcomes);
     let ascending = snapshot
         .processes
         .windows(2)
@@ -489,7 +526,7 @@ fn a_fixture_reports_a_requested_group_that_it_lacks_as_unsupported()
 -> Result<(), Box<dyn std::error::Error>> {
     let info = Pid::current().info()?;
     let process = Process::from_identity(info, Field::Unsupported, Field::Unsupported);
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process])?;
     let request = SnapshotRequest::default()
         .with(FieldGroup::Arguments)
         .with(FieldGroup::Usage);
@@ -666,7 +703,7 @@ fn system_statistics_and_each_processors_ticks_count_towards_the_budget()
         .expect("system requested");
     let bytes = size_of_val(&system) + size_of_val(system.processors.as_slice());
     let source =
-        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![]).with_system(system);
+        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![])?.with_system(system);
     assert_matches!(
         source.snapshot_within(&request, Budget::UNLIMITED.bytes(bytes - 1)),
         Err(SourceError::TooLarge { limit }) if limit == bytes - 1
@@ -689,15 +726,15 @@ fn each_supplementary_group_counts_towards_the_budget() -> Result<(), SourceErro
     let source =
         |process| FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
     assert_eq!(
-        source(process.clone()).snapshot_within(&request, budget)?,
-        source(process.clone()).snapshot(&request)?
+        source(process.clone())?.snapshot_within(&request, budget)?,
+        source(process.clone())?.snapshot(&request)?
     );
     process
         .info
         .credentials
         .groups
         .push(darwin_proc::Gid::from(42));
-    assert_matches!(source(process).snapshot_within(&request, budget), Err(SourceError::TooLarge {limit}) if limit == bytes);
+    assert_matches!(source(process)?.snapshot_within(&request, budget), Err(SourceError::TooLarge {limit}) if limit == bytes);
     Ok(())
 }
 
@@ -708,7 +745,7 @@ fn only_retained_descriptors_count_towards_the_budget() -> Result<(), SourceErro
     let bytes = size_of::<Process>()
         + process.info.comm.len()
         + size_of_val(process.info.credentials.groups.as_slice());
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process])?;
     let count = SnapshotRequest::default().with(FieldGroup::FileDescriptorCount);
     let details = SnapshotRequest::default().with(FieldGroup::FileDescriptors);
     assert_eq!(
