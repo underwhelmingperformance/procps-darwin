@@ -94,7 +94,7 @@ jobs:
     name: flakehub
     if: github.event_name == 'push'
     needs: [build, checks]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read # check out the flake
@@ -115,7 +115,7 @@ jobs:
     name: check
     if: always()
     needs: [build, checks, flakehub]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 1
     permissions: {}
     steps:
