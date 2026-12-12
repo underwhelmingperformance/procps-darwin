@@ -12,8 +12,8 @@ use std::{collections::BTreeSet, io::Write};
 
 use darwin_proc::{CalendarTime, Gid, Pid, Status, Uid};
 use procps_core::{
-    Charset, FieldGroup, LinuxTask, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError,
-    helper::Caller,
+    Charset, FieldGroup, LinuxTask, Process, ProcessIdentity, ProcessSource, Snapshot,
+    SnapshotRequest, SourceError, helper::Caller,
 };
 
 use crate::{
@@ -198,15 +198,6 @@ impl Listing {
     }
 }
 
-/// The index of the process `pid` in `snapshot`, whose processes are in
-/// ascending order of pid.
-fn find(snapshot: &Snapshot, pid: Pid) -> Option<usize> {
-    snapshot
-        .processes
-        .binary_search_by_key(&pid, |process| process.info.pid)
-        .ok()
-}
-
 /// Reads the processes that `options` may select from `source`. The first
 /// snapshot has the identity of every process. If the columns, the sort
 /// keys, the selection or the rows need more than the identity, a second
@@ -245,14 +236,16 @@ fn read(
     let identities = source.snapshot(&first)?;
     let myself = Myself {
         euid: invocation.euid,
-        terminal: find(&identities, invocation.myself)
-            .and_then(|index| identities.processes[index].info.terminal)
+        terminal: identities
+            .processes
+            .find(invocation.myself)
+            .and_then(|process| process.info.terminal)
             .map(|terminal| terminal.device),
     };
     let candidates: Vec<usize> = match selection.direct_pids() {
         Some(pids) => pids
             .iter()
-            .filter_map(|&pid| find(&identities, Pid::from(pid)))
+            .filter_map(|&pid| identities.processes.position(Pid::from(pid)))
             .collect(),
         None => (0..identities.processes.len())
             .filter(|&index| identities.processes[index].info.pid.as_raw() != 0)
@@ -294,22 +287,26 @@ fn read(
                 .map(|&index| identities.processes[index].info.pid),
         ),
     )?;
+    // Reconcile each record once, even if the caller requested it repeatedly.
+    let mut records = Vec::from(data.processes);
+    records.retain_mut(|process| {
+        let Some(before) = identities.processes.find(process.info.pid) else {
+            return false;
+        };
+        if ProcessIdentity::from(&process.info) != ProcessIdentity::from(&before.info) {
+            return false;
+        }
+        if per_thread && process.info.status != Status::Zombie {
+            process.threads.clone_from(&before.threads);
+        }
+        true
+    });
+    data.processes = records.try_into()?;
     let candidates = candidates
         .into_iter()
         .filter_map(|index| {
-            let identity = &identities.processes[index];
-            let row = find(&data, identity.info.pid)?;
-            let process = &mut data.processes[row];
-
-            if process.info.start_time != identity.info.start_time {
-                return None;
-            }
-
-            if per_thread && process.info.status != Status::Zombie {
-                process.threads.clone_from(&identity.threads);
-            }
-
-            Some(row)
+            data.processes
+                .position(identities.processes[index].info.pid)
         })
         .collect();
 
@@ -592,6 +589,7 @@ mod tests {
                     Duration::from_secs(UPTIME),
                     processes,
                 )
+                .expect("distinct fixture PIDs")
                 .with_system(snapshot(Vec::new()).system.expect("a system")),
                 requests: RefCell::new(Vec::new()),
             }
@@ -1103,8 +1101,8 @@ mod tests {
             let mut snapshots = self.snapshots.borrow_mut();
 
             if *snapshots > 0 {
-                for process in snapshot
-                    .processes
+                let mut records = Vec::from(snapshot.processes);
+                for process in records
                     .iter_mut()
                     .filter(|process| process.info.pid == Pid::from(400))
                 {
@@ -1116,6 +1114,7 @@ mod tests {
                         .wants(FieldGroup::Threads)
                         .then_some(Field::Unsupported);
                 }
+                snapshot.processes = records.try_into()?;
             }
 
             *snapshots += 1;
@@ -1561,11 +1560,12 @@ mod tests {
             let mut snapshot = self.source.snapshot(request)?;
 
             if request != &SnapshotRequest::default() {
-                snapshot
-                    .processes
+                let mut records = Vec::from(snapshot.processes);
+                records
                     .iter_mut()
                     .filter(|process| process.info.pid == self.pid)
                     .for_each(self.change);
+                snapshot.processes = records.try_into()?;
             }
 
             Ok(snapshot)
@@ -1585,11 +1585,11 @@ mod tests {
         selected_rows(&options(line), &source)
     }
 
-    #[test]
-    fn a_process_that_another_process_replaced_is_left_out() {
-        let pids = selected_after_change(&["--ppid", "50", "-o", "vsz"], 60, |process| {
-            process.info.start_time += Duration::from_secs(1);
-        });
+    #[rstest]
+    #[case::later_tick(|process: &mut Process| process.info.start_time += Duration::from_secs(1))]
+    #[case::same_tick(|process: &mut Process| process.info.start_time += Duration::from_micros(1))]
+    fn a_process_that_another_process_replaced_is_left_out(#[case] change: fn(&mut Process)) {
+        let pids = selected_after_change(&["--ppid", "50", "-o", "vsz"], 60, change);
 
         assert_eq!(pids, [61, 100, 300]);
     }

@@ -44,7 +44,7 @@ fn process(
             .fold(SnapshotRequest::default(), SnapshotRequest::with)
             .for_processes([Pid::current()]),
     )?;
-    let [mut process] = <[Process; 1]>::try_from(snapshot.processes)
+    let [mut process] = <[Process; 1]>::try_from(Vec::from(snapshot.processes))
         .map_err(|processes| format!("expected one process, found {processes:?}"))?;
     let flags = process.info.flags.bits() & !P_SUGID;
 
@@ -143,7 +143,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::from_secs(1),
-        processes,
+        processes: processes.try_into().expect("ordered fixture records"),
         system: None,
     }
 }
@@ -152,6 +152,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
 /// identities.
 fn later(processes: Vec<Process>) -> FixtureSource {
     FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::from_secs(2), processes)
+        .expect("distinct fixture PIDs")
 }
 
 /// A caller with the user ID `uid` and the group ID [`GROUP`].

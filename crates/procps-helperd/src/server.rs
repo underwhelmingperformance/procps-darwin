@@ -126,7 +126,8 @@ impl BoundedSource for FixtureSource {
 /// use procps_core::FixtureSource;
 /// use procps_helperd::{Server, TimeLimits};
 ///
-/// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+/// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+///     .expect("empty fixture");
 ///
 /// assert_eq!(
 ///     Server::new(source, TimeLimits::default()).limits(),
@@ -224,7 +225,7 @@ impl<S: BoundedSource> Server<S> {
     /// };
     /// use procps_helperd::{Server, TimeLimits};
     ///
-    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())?;
     /// let server = Server::new(source, TimeLimits::default());
     /// let (mut client, theirs) = UnixStream::pair()?;
     ///

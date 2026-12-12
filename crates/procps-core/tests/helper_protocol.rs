@@ -107,7 +107,7 @@ fn paths_arguments_and_names_need_not_be_utf8() -> Result<(), Box<dyn std::error
     let response = Response::Snapshot(Box::new(Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::from_secs(1),
-        processes: vec![process],
+        processes: vec![process].try_into()?,
         system: None,
     }));
 
@@ -137,7 +137,7 @@ fn redaction_survives_the_framing(
         SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![fixed_process()],
-    );
+    )?;
     let mut request = SnapshotRequest::default()
         .with(FieldGroup::RegionTotals)
         .with(FieldGroup::Unique)
@@ -590,7 +590,11 @@ fn fixed_response() -> Response {
     Response::Snapshot(Box::new(Snapshot {
         taken: system.boot_time + uptime,
         uptime,
-        processes: std::iter::once(fixed_process()).chain(others).collect(),
+        processes: std::iter::once(fixed_process())
+            .chain(others)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("ordered wire fixture records"),
         system: Some(system),
     }))
 }

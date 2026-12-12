@@ -308,12 +308,17 @@ impl HelperSource {
             Err(error) => return Err(error.into()),
         }
 
-        match connection.read_message::<Response>()? {
-            Response::Snapshot(snapshot) => {
+        match connection.read_message::<Response>() {
+            Ok(Response::Snapshot(snapshot)) => {
                 validate(&snapshot, request)?;
                 Ok(*snapshot)
             }
-            Response::Refused(refusal) => Err(HelperError::Refused(refusal)),
+            Ok(Response::Refused(refusal)) => Err(HelperError::Refused(refusal)),
+            // A domain invariant failed while decoding the snapshot.
+            Err(ProtocolError::Encoding(postcard::Error::SerdeDeCustom)) => {
+                Err(HelperError::InvalidSnapshot)
+            }
+            Err(error) => Err(error.into()),
         }
     }
 }
@@ -325,18 +330,13 @@ fn validate(snapshot: &Snapshot, request: &SnapshotRequest) -> Result<(), Helper
         return Err(HelperError::InvalidSnapshot);
     }
 
-    let mut previous = None;
     for process in &snapshot.processes {
-        let pid = process.info.pid;
-        if pid.as_raw() < 0
-            || previous.is_some_and(|last| pid <= last)
-            || !request.selects(pid)
+        if !request.selects(process.info.pid)
             || !has_requested_groups(process, request)
             || !regions_fit_address_space(process)
         {
             return Err(HelperError::InvalidSnapshot);
         }
-        previous = Some(pid);
     }
     Ok(())
 }

@@ -112,7 +112,8 @@ impl Default for ConnectionLimits {
 /// use procps_core::FixtureSource;
 /// use procps_helperd::{ConnectionLimits, Listener, Server, TimeLimits};
 ///
-/// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+/// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+///     .expect("empty fixture");
 /// let server = Server::new(source, TimeLimits::default());
 /// let listener = Listener::new(server, Duration::from_secs(60), ConnectionLimits::default());
 /// # let _ = listener;
@@ -228,7 +229,7 @@ impl<S: BoundedSource> Listener<S> {
     ///
     /// let directory = tempfile::tempdir()?;
     /// let socket = UnixListener::bind(directory.path().join("socket"))?;
-    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())?;
     /// let server = Server::new(source, TimeLimits::default());
     ///
     /// Listener::new(
