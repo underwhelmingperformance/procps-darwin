@@ -961,11 +961,13 @@ mod tests {
         Column, Content, FormatError, Formats, Order, Settings, SortFormat, SortKey, Source,
         aix_format_parse, column, modify, verify_short_sort,
     };
-    use crate::ps::{
-        error::{InternalError, SyntaxError, Warning},
-        options::{FormatFlags, FormatModifiers, ThreadFlags},
-        personality::Personality,
-        specifier,
+    use crate::{
+        ps::{
+            error::{InternalError, SyntaxError, Warning},
+            options::{FormatFlags, FormatModifiers, ThreadFlags},
+            personality::Personality,
+            specifier,
+        },
         system::testing::FakeSystem,
     };
 

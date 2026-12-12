@@ -16,17 +16,19 @@ use procps_core::{
     helper::Caller,
 };
 
-use crate::ps::{
-    error::PsError,
-    forest::{self, Branch},
-    format::{Content, Order},
-    layout::{self, Layout},
+use crate::{
     names::Names,
-    options::{DisplayMode, Options},
-    print::{self, Cell, Context},
-    selection::Myself,
-    sort,
-    specifier::Print,
+    ps::{
+        error::PsError,
+        forest::{self, Branch},
+        format::{Content, Order},
+        layout::{self, Layout},
+        options::{DisplayMode, Options},
+        print::{self, Cell, Context},
+        selection::Myself,
+        sort,
+        specifier::Print,
+    },
     system::System,
 };
 
@@ -469,11 +471,14 @@ mod tests {
     use rstest::rstest;
 
     use super::{Invocation, data_request, list, read, select};
-    use crate::ps::{
-        error::PsError,
-        options::{Command, Modifiers, Options},
-        parser,
-        print::tests::{TAKEN, UPTIME, resources, snapshot, system, task},
+    use crate::{
+        ps::{
+            error::PsError,
+            options::{Command, Modifiers, Options},
+            parser,
+            print::tests::{TAKEN, UPTIME, resources, snapshot, task},
+        },
+        system::testing::system,
     };
 
     /// The pid of `ps` itself in the fixtures.

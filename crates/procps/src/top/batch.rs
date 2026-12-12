@@ -20,12 +20,9 @@ use procps_core::{
 
 use crate::{
     c_number::{Base, whole_strtol},
-    linux,
-    ps::{
-        names::Names,
-        print::{self, Context},
-        system::System,
-    },
+    linux::{self, Clock},
+    names::Names,
+    system::System,
     top::{
         fields::Field,
         options::{CpuMode, Options, Tasks, Width, Window, WindowFlags},
@@ -34,6 +31,7 @@ use crate::{
         summary::{Counts, Facts, Screen, Summary},
         window::{Columns, Scroll, TaskArea},
     },
+    values::Frame,
 };
 
 /// The columns of the `dumb` terminal, which procps-ng's batch mode asks
@@ -75,8 +73,6 @@ pub(crate) struct Invocation<'a> {
     pub(crate) egid: u32,
     /// The locale's character encoding.
     pub(crate) charset: Charset,
-    /// The size of a memory page.
-    pub(crate) page_size: u64,
     /// Breaks a time down in the local time zone.
     pub(crate) calendar: fn(i64) -> Option<CalendarTime>,
     /// The users, the environment and the terminal.
@@ -321,19 +317,16 @@ struct Frames<'a> {
 impl Frames<'_> {
     /// The frame of `sample`, as procps-ng's `frame_make` writes it in batch
     /// mode: the summary area, the task area, and an empty line.
-    fn frame(&mut self, sample: Sample<'_>, identities: &Snapshot) -> Vec<u8> {
+    fn frame(&mut self, sample: Sample<'_>, peers: Option<&Snapshot>) -> Vec<u8> {
         let invocation = self.invocation;
-        let settings = print::Settings {
+        let mut context = Frame {
+            identities: sample.snapshot,
+            peers,
             caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
+            clock: Clock::new(sample.snapshot),
             charset: invocation.charset,
-            modifiers: crate::ps::options::Modifiers::empty(),
-            date_format: None,
-            page_size: invocation.page_size,
-            calendar: invocation.calendar,
-            forest: None,
+            names: Names::new(invocation.system),
         };
-        let names = Names::new(invocation.system);
-        let mut context = Context::new(sample.snapshot, identities, settings, names);
         let tasks = sample.tasks;
         let mut counts = Counts::default();
 
@@ -473,7 +466,7 @@ pub(crate) fn run(
 
         // A failed write is reported when `top` closes its output, as
         // procps-ng's `close_stdout` reports it.
-        let _ = stdout.write_all(&frames.frame(sample, peers.as_ref().unwrap_or(&snapshot)));
+        let _ = stdout.write_all(&frames.frame(sample, peers.as_ref()));
         let _ = stdout.flush();
 
         if options
@@ -501,9 +494,9 @@ mod tests {
 
     use super::{Invocation, Pause, cpu_maximum, finished, request, run, screen};
     use crate::{
-        ps::{
-            print::tests::system,
-            system::{WindowSize, testing::FakeSystem},
+        system::{
+            WindowSize,
+            testing::{FakeSystem, system},
         },
         top::{
             fields::Field,
@@ -571,7 +564,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -636,7 +628,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -694,7 +685,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -1069,7 +1059,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };

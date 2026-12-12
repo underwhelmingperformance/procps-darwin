@@ -9,7 +9,7 @@
 
 use std::os::unix::ffi::OsStrExt;
 
-use crate::ps::system::System;
+use crate::system::System;
 
 bitflags::bitflags! {
     /// How a personality changes the parser and the predefined formats
@@ -233,7 +233,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{BsdFormats, FREEBSD, Flags, OLD_LINUX, Personality, UnixFormats};
-    use crate::ps::system::testing::FakeSystem;
+    use crate::system::testing::FakeSystem;
 
     fn personality(variables: &[(&'static str, &'static str)]) -> Personality {
         let system = FakeSystem {

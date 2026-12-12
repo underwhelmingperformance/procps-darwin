@@ -16,7 +16,8 @@ use procps_core::{Charset, FieldGroup, LinuxTask, Process, Snapshot};
 use crate::{
     c_number::{Base, whole_strtoul},
     linux,
-    ps::{error::SyntaxError, personality, system::System},
+    ps::{error::SyntaxError, personality},
+    system::System,
 };
 
 /// The longest command name that `-C` keeps. procps-ng copies each name into
@@ -546,9 +547,8 @@ mod tests {
         SimpleSelect, SimpleTests, Terminal, parse_list, parse_pid, parse_ppid, parse_tty,
         parse_uid, select_setup,
     };
-    use crate::ps::{
-        error::SyntaxError,
-        personality::Flags,
+    use crate::{
+        ps::{error::SyntaxError, personality::Flags},
         system::{FileStatus, testing::FakeSystem},
     };
 

@@ -440,7 +440,7 @@ mod tests {
         let processes = [(10, 1), (20, 0)].map(|(pid, running)| {
             let mut process = process(pid, "sleep");
             process.threads = Some(Field::Failed);
-            let mut task = crate::ps::print::tests::task();
+            let mut task = crate::values::tests::task();
             task.running_threads = running;
             process.usage = Some(Usage {
                 task: Field::Available(task),
