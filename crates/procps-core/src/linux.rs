@@ -8,6 +8,36 @@ use darwin_proc::{RunState, SchedulingPolicy, Status, ThreadInfo};
 
 use crate::{Field, Process};
 
+/// A known process or thread state before formatting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskState {
+    /// Exited but not yet reaped.
+    Zombie,
+    /// Stopped by a signal.
+    Stopped,
+    /// Stopped under tracing.
+    Traced,
+    /// Running.
+    Running,
+    /// In an uninterruptible wait.
+    Uninterruptible,
+    /// Sleeping.
+    Sleeping,
+}
+
+impl From<TaskState> for char {
+    fn from(state: TaskState) -> Self {
+        match state {
+            TaskState::Zombie => 'Z',
+            TaskState::Stopped => 'T',
+            TaskState::Traced => 't',
+            TaskState::Running => 'R',
+            TaskState::Uninterruptible => 'D',
+            TaskState::Sleeping => 'S',
+        }
+    }
+}
+
 /// A process's state in the form of procps-ng's `stat` column: a state
 /// letter followed by modifiers.
 ///
@@ -23,7 +53,7 @@ use crate::{Field, Process};
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinuxState {
-    letter: Option<char>,
+    state: Option<TaskState>,
     modifiers: String,
 }
 
@@ -44,7 +74,7 @@ impl LinuxState {
     /// ```
     #[must_use]
     pub fn letter(&self) -> char {
-        self.letter.unwrap_or('-')
+        self.known_letter().unwrap_or('-')
     }
 
     /// The state letter, or `None` if the source could not read the data that
@@ -61,8 +91,8 @@ impl LinuxState {
     /// # Ok::<(), darwin_proc::Error>(())
     /// ```
     #[must_use]
-    pub const fn known_letter(&self) -> Option<char> {
-        self.letter
+    pub fn known_letter(&self) -> Option<char> {
+        self.state.map(char::from)
     }
 }
 
@@ -216,15 +246,10 @@ impl Process {
     /// ```
     #[must_use]
     pub fn linux_state(&self) -> LinuxState {
-        self.linux_state_with(self.state_letter())
+        self.linux_state_with(self.state())
     }
 
-    /// The state with `letter`, which is the process's letter or one of its
-    /// threads' letters, followed by modifiers computed from the process. On
-    /// Linux, the `<` and `N` modifiers of a thread's row come from the
-    /// thread's own nice value. Darwin keeps one nice value for each process,
-    /// so every thread has its process's modifiers.
-    pub(crate) fn linux_state_with(&self, letter: Option<char>) -> LinuxState {
+    pub(crate) fn linux_state_with(&self, state: Option<TaskState>) -> LinuxState {
         let mut modifiers = String::new();
 
         if self.info.nice < 0 {
@@ -249,36 +274,52 @@ impl Process {
             modifiers.push('+');
         }
 
-        LinuxState { letter, modifiers }
+        LinuxState { state, modifiers }
     }
 
-    /// The state letter, or `None` if the source could not read the data that
-    /// decides it.
-    fn state_letter(&self) -> Option<char> {
+    pub(crate) fn observed_threads(&self) -> Option<&[ThreadInfo]> {
+        let threads = self.threads.as_ref()?.available()?;
+        (!threads.is_empty()).then_some(threads)
+    }
+
+    fn fixed_state(&self) -> Option<TaskState> {
         match self.info.status {
-            Status::Zombie => return Some('Z'),
-            Status::Stopped if self.info.flags.is_traced() => return Some('t'),
-            Status::Stopped => return Some('T'),
-            _ => {}
+            Status::Zombie => Some(TaskState::Zombie),
+            Status::Stopped if self.info.flags.is_traced() => Some(TaskState::Traced),
+            Status::Stopped => Some(TaskState::Stopped),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn state(&self) -> Option<TaskState> {
+        if let Some(state) = self.fixed_state() {
+            return Some(state);
         }
 
-        if let Some(Field::Available(threads)) = &self.threads {
-            let states = || threads.iter().map(|thread| thread.run_state);
-
-            if states().any(|state| state == RunState::Running) {
-                return Some('R');
+        if let Some(threads) = self.observed_threads() {
+            if threads
+                .iter()
+                .any(|thread| thread.run_state == RunState::Running)
+            {
+                return Some(TaskState::Running);
             }
 
-            if states().any(|state| state == RunState::Uninterruptible) {
-                return Some('D');
+            if threads
+                .iter()
+                .any(|thread| thread.run_state == RunState::Uninterruptible)
+            {
+                return Some(TaskState::Uninterruptible);
             }
 
-            return Some('S');
+            return Some(TaskState::Sleeping);
         }
 
         let task = self.usage.as_ref()?.task.available()?;
-
-        Some(if task.running_threads > 0 { 'R' } else { 'S' })
+        Some(if task.running_threads > 0 {
+            TaskState::Running
+        } else {
+            TaskState::Sleeping
+        })
     }
 
     /// The number of threads, from the threads group or the usage group, or
@@ -302,7 +343,7 @@ impl Process {
             return Some(1);
         }
 
-        if let Some(Field::Available(threads)) = &self.threads {
+        if let Some(threads) = self.observed_threads() {
             return Some(threads.len());
         }
 
@@ -518,19 +559,14 @@ impl Process {
     /// running thread is `R`, a thread in an uninterruptible wait is `D`, and
     /// any other thread is `S`.
     #[must_use]
-    pub(crate) fn linux_thread_state(&self, thread: &ThreadInfo) -> char {
-        match self.info.status {
-            Status::Zombie => 'Z',
-            Status::Stopped if self.info.flags.is_traced() => 't',
-            Status::Stopped => 'T',
-            _ => match thread.run_state {
-                RunState::Running => 'R',
-                RunState::Uninterruptible => 'D',
-                RunState::Stopped | RunState::Waiting | RunState::Halted | RunState::Other(_) => {
-                    'S'
-                }
-            },
-        }
+    pub(crate) fn linux_thread_state(&self, thread: &ThreadInfo) -> TaskState {
+        self.fixed_state().unwrap_or(match thread.run_state {
+            RunState::Running => TaskState::Running,
+            RunState::Uninterruptible => TaskState::Uninterruptible,
+            RunState::Stopped | RunState::Waiting | RunState::Halted | RunState::Other(_) => {
+                TaskState::Sleeping
+            }
+        })
     }
 }
 
@@ -598,7 +634,7 @@ mod tests {
         process.info.flags = ProcessFlags::from(flags);
         let thread = thread(1, b"", run_state);
 
-        assert_eq!(process.linux_thread_state(&thread), expected);
+        assert_eq!(char::from(process.linux_thread_state(&thread)), expected);
     }
 
     #[rstest]

@@ -296,7 +296,7 @@ impl Frames<'_> {
         let mut counts = Counts::default();
 
         for (task, _) in &tasks {
-            counts.add(task.state_letter());
+            counts.add(task.state());
         }
 
         let system = sample.snapshot.system.as_ref();

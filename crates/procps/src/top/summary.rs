@@ -13,7 +13,7 @@
 // src/top/top_nls.c, and from library/uptime.c.
 
 use darwin_proc::{CalendarTime, LoadAverage};
-use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap};
+use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, TaskState};
 
 use crate::top::{
     options::{Graph, Scale, Tasks, Window, WindowFlags},
@@ -80,17 +80,17 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    /// Counts a task in the state `letter`, or in no known state for `None`,
+    /// Counts a task in `state`, or in no known state for `None`,
     /// as procps-ng's `pids_proc_tally` does.
-    pub(crate) const fn add(&mut self, letter: Option<char>) {
+    pub(crate) const fn add(&mut self, state: Option<TaskState>) {
         self.total += 1;
 
-        match letter {
-            Some('R') => self.running += 1,
-            Some('D') => self.disk_sleep += 1,
-            Some('T' | 't') => self.stopped += 1,
-            Some('Z') => self.zombie += 1,
-            _ => self.sleeping += 1,
+        match state {
+            Some(TaskState::Running) => self.running += 1,
+            Some(TaskState::Uninterruptible) => self.disk_sleep += 1,
+            Some(TaskState::Stopped | TaskState::Traced) => self.stopped += 1,
+            Some(TaskState::Zombie) => self.zombie += 1,
+            Some(TaskState::Sleeping) | None => self.sleeping += 1,
         }
     }
 }
@@ -1065,16 +1065,16 @@ mod tests {
     fn stopped_and_traced_tasks_are_counted_together() {
         let mut counts = Counts::default();
 
-        for letter in [
-            Some('R'),
-            Some('T'),
-            Some('t'),
-            Some('Z'),
-            Some('D'),
+        for state in [
+            Some(super::TaskState::Running),
+            Some(super::TaskState::Stopped),
+            Some(super::TaskState::Traced),
+            Some(super::TaskState::Zombie),
+            Some(super::TaskState::Uninterruptible),
             None,
-            Some('I'),
+            Some(super::TaskState::Sleeping),
         ] {
-            counts.add(letter);
+            counts.add(state);
         }
 
         assert_eq!(

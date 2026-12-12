@@ -119,6 +119,14 @@ fn process(spec: Spec) -> Result<Process, darwin_proc::Error> {
     "Dl"
 )]
 #[case::waiting_threads(Spec { threads: Some(vec![RunState::Waiting]), ..Spec::default() }, "S")]
+#[case::vanished_threads(
+    Spec { threads: Some(vec![]), task: Some(task(SchedulingPolicy::Timeshare, 31, 2, 1)), ..Spec::default() },
+    "Rl"
+)]
+#[case::threads_take_precedence(
+    Spec { threads: Some(vec![RunState::Waiting]), task: Some(task(SchedulingPolicy::Timeshare, 31, 2, 1)), ..Spec::default() },
+    "S"
+)]
 #[case::running_task(
     Spec { task: Some(task(SchedulingPolicy::Timeshare, 31, 1, 1)), ..Spec::default() },
     "R"
