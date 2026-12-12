@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use darwin_proc::{Host, ProcessInfo};
+use darwin_proc::{Host, ProcessInfo, Status};
 use pretty_assertions::assert_eq;
 
 /// Runs `sysctl -n` for `name` and returns its output without the trailing
@@ -124,10 +124,13 @@ fn every_processor_reports_ticks_that_only_increase() -> Result<(), Box<dyn std:
 #[test]
 fn the_task_count_is_close_to_the_process_count() -> Result<(), Box<dyn std::error::Error>> {
     let totals = Host::task_totals()?;
-    let processes = ProcessInfo::all()?.len();
+    // A zombie has a process entry but no task. The two reads can still
+    // differ when a process starts or exits between them.
+    let processes = ProcessInfo::all()?
+        .iter()
+        .filter(|process| process.status != Status::Zombie)
+        .count();
 
-    // Processes start and exit between the two reads, and a zombie has a
-    // process entry but no task.
     assert_eq!(
         (
             totals.tasks.abs_diff(processes) < 50,

@@ -88,6 +88,11 @@ jobs:
 
       - run: nix flake check --all-systems --print-build-logs
 
+      - name: Test signal confinement outside the Nix build sandbox
+        run: |
+          nix develop -c env -u PROCPS_DARWIN_TEST_NIX_BUILD \
+            cargo test --locked -p procps --test pgrep a_scenario_in_a_sandbox_passes
+
   # Publish a release only after `build` has put its binaries in the cache and
   # the checks have passed, so that a user of the release can substitute them.
   flakehub:
