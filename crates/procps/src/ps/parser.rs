@@ -30,8 +30,8 @@ use crate::{
             self, PidList, Predicate, Selection, Selector, SimpleSelect, SimpleTests, Terminal,
             parse_list,
         },
-        system::System,
     },
+    system::System,
 };
 
 /// The size of procps-ng's output buffer. It is the initial width of a line
@@ -1148,14 +1148,16 @@ mod tests {
     use rstest::rstest;
 
     use super::{Parsed, parse};
-    use crate::ps::{
-        error::{InternalError, PsError, QuickPidConflict, SyntaxError, Warning},
-        format::{Column, Content, Order, SortKey},
-        help::Section,
-        options::{Command, DisplayMode, Forest, Header, Info, Modifiers, Options, Screen},
-        personality::Personality,
-        selection::{PidList, Predicate, Selection, Selector, SimpleTests, Terminal},
-        specifier,
+    use crate::{
+        ps::{
+            error::{InternalError, PsError, QuickPidConflict, SyntaxError, Warning},
+            format::{Column, Content, Order, SortKey},
+            help::Section,
+            options::{Command, DisplayMode, Forest, Header, Info, Modifiers, Options, Screen},
+            personality::Personality,
+            selection::{PidList, Predicate, Selection, Selector, SimpleTests, Terminal},
+            specifier,
+        },
         system::{Letters, WindowSize, testing::FakeSystem},
     };
 

@@ -6,7 +6,7 @@
 // Translated from procps-ng v4.0.7 src/top/top.c ("Special UTF-8 Multi-Byte
 // support" and "Basic Formatting support").
 
-use crate::{ps::escape::width as glibc_width, top::options::Scale};
+use crate::{ctype::width as glibc_width, top::options::Scale};
 
 /// The size of procps-ng's buffers for a column (`SCREENMAX`). The text in
 /// one has at most one byte less.

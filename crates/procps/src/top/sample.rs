@@ -17,8 +17,8 @@ use darwin_proc::{Pid, ProcessorTicks};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, LinuxTask, Process, Snapshot};
 
 use crate::{
-    ps::print::{cpu_ticks, major_faults, minor_faults},
     top::options::{CpuMode, Tasks},
+    values::{cpu_ticks, major_faults, minor_faults},
 };
 
 /// Linux's clock ticks per second (`Hertz`), as a `float`.

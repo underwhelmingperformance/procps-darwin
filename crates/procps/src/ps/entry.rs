@@ -10,7 +10,8 @@ use std::{
 
 use crate::{
     output::Output,
-    ps::{error::PsError, parser, run, signals, system::Host},
+    ps::{error::PsError, parser, run, signals},
+    system::Host,
 };
 
 /// Runs `ps` with the process's arguments, and returns its exit status.

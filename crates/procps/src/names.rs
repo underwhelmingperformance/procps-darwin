@@ -9,7 +9,7 @@
 
 use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStringExt};
 
-use crate::ps::system::System;
+use crate::system::System;
 
 /// The size of procps-ng's buffer for a user or group name. A longer name is
 /// shown as its ID.
@@ -69,7 +69,7 @@ mod tests {
     use rstest::rstest;
 
     use super::Names;
-    use crate::ps::system::testing::FakeSystem;
+    use crate::system::testing::FakeSystem;
 
     /// The longest name that procps-ng keeps: 32 bytes.
     const LONGEST: &str = "abcdefghijklmnopqrstuvwxyz012345";

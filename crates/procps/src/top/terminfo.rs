@@ -9,7 +9,7 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
-use crate::ps::system::System;
+use crate::system::System;
 
 /// The terminfo database that macOS's curses library reads by default.
 const SYSTEM_DATABASE: &[u8] = b"/usr/share/terminfo";
@@ -273,7 +273,7 @@ pub(crate) mod tests {
     use rstest::rstest;
 
     use super::{Entry, READ_LIMIT, read_prefix, terminal_is_known};
-    use crate::ps::system::testing::FakeSystem;
+    use crate::system::testing::FakeSystem;
 
     /// A compiled entry with `magic`, the names `x|test`, the boolean
     /// capabilities `booleans`, one number of `number_size` bytes, and two
