@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+"""Record the local ps against a private session of procps-test-child processes."""
+
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+
+recordings = Path("docs/recordings").resolve()
+binaries = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
+
+# Give both background jobs the same pipe as the leader. Replacing the shell
+# leaves only test children in this session. Closing the pipe ends all three.
+fixtures = """
+exec 3<&0
+procps-test-child --threads 4 indexer <&3 &
+procps-test-child --threads 2 worker <&3 &
+exec procps-test-child --threads 1 manager
+"""
+expected = """$ ps-ng -s "$sid" --sort=-nlwp -o nlwp=THREADS,args
+THREADS COMMAND
+      4 procps-test-child --threads 4 indexer
+      2 procps-test-child --threads 2 worker
+      1 procps-test-child --threads 1 manager
+$"""
+
+# Keep the notification socket path below Darwin's 104-byte limit.
+with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+    work = Path(directory)
+    (work / "ps-ng").symlink_to(binaries / "ps")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.bind(str(work / "ready"))
+        notify.settimeout(10)
+        with subprocess.Popen(
+            ["/bin/bash", "-ec", fixtures],
+            env={"PATH": str(binaries), "NOTIFY_SOCKET": notify.getsockname()},
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        ) as leader:
+            for _ in range(3):
+                if not notify.recv(2048).startswith(b"READY=1\n"):
+                    raise SystemExit("Unexpected fixture notification")
+            subprocess.run(
+                ["vhs", recordings / "ps.tape"],
+                cwd=work,
+                env={
+                    "HOME": directory,
+                    "TMPDIR": directory,
+                    "LC_ALL": "C",
+                    "PATH": directory + os.pathsep + os.environ["PATH"],
+                    "SHELL": "/bin/bash",
+                    "sid": str(leader.pid),
+                },
+                check=True,
+                timeout=90,
+            )
+    # Only publish a recording whose final screen shows exactly the fixtures.
+    transcript = (work / "ps.ascii").read_text().rstrip("─\n")
+    if transcript.rsplit("─", 1)[-1].strip() != expected:
+        raise SystemExit("Unexpected terminal output; not replacing ps.gif")
+    (work / "ps.gif").replace(recordings / "ps.gif")

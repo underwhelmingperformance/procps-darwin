@@ -8,7 +8,9 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 This file lists each place where the tools approximate a Linux concept with
 Darwin data, and where each value comes from. `procps-core`'s `linux` module
-implements the per-process mappings.
+implements the per-process mappings. The [release contract](compatibility.md)
+records the command-line differences. See the [roadmap](../PLAN.md) for release
+checks.
 
 ## Largest pid
 
@@ -38,15 +40,22 @@ whether it is running or asleep, so the letter comes from several sources:
 | `R`    | a thread's `pth_run_state` is `TH_STATE_RUNNING`                                   |
 | `D`    | no thread is running, and a thread's `pth_run_state` is `TH_STATE_UNINTERRUPTIBLE` |
 | `S`    | no thread is running or in an uninterruptible wait                                 |
-| `-`    | the tools could read neither the threads nor the task information                  |
+| `-`    | no thread observations or task information to decide the state                     |
 
-Without the threads, the number of running threads in `PROC_PIDTASKINFO` decides
-between `R` and `S`, and `D` cannot appear. Another user's threads and task
-information are readable only through the helper, so without it only `Z`, `T`
-and `t` are available for another user's process. Linux has no letter for an
-unknown state. The tools show `-`, as they do for any value that the caller
-cannot read, and `pgrep -r` selects no process whose state is unknown, even with
-`-r -`.
+`Z`, `T` and `t` take precedence. Otherwise use a non-empty thread list,
+checking `R` before `D`. If the list is empty or unavailable, use the running
+thread count in `PROC_PIDTASKINFO` for `R` or `S`. That count cannot establish
+`D`. Without either source the state is unknown, not `S`. For another user's
+process an unprivileged reader without the helper can usually tell only `Z`, `T`
+and `t`. Show `-` for unknown state. It does not match `pgrep -r`, even with
+`-r -`. Only `top`'s summary counts unknown states as sleeping.
+
+Request both threads and task information whenever the process state matters,
+including for selection, sorting and `top`'s summary, regardless of the visible
+columns. For a live process's thread count and `l` modifier use the length of a
+non-empty list, falling back to the task's thread count. A single fallback row
+is not evidence of a count of one. Only a positive count can cap a process's
+`%CPU` in `top`.
 
 The modifiers follow procps-ng's order:
 
@@ -199,16 +208,32 @@ compute them as procps-ng's library computes its items:
 | `PR`, `NI`, `CLS`    | the priority, the nice value and the policy | the values of [Priority, nice and scheduling policy][priority]             |
 | `nDRT`               | none, so Linux shows 0                      | none, so 0                                                                 |
 
-The times are in ticks of 10 milliseconds, as Linux counts them. With `-S`,
-`TIME` and `TIME+` add the times of the children that the process has reaped,
-from `proc_pid_rusage`, as for `ps`'s `cuc`. Linux keeps the children's times
-for the whole process, so with `-H` each thread adds its process's children's
-times to its own.
+When task information is unavailable, `proc_pid_rusage` can still supply a
+process's CPU times and page-ins, but not its total fault count. The times are
+in ticks of 10 milliseconds, as Linux counts them. With `-S`, `TIME` and `TIME+`
+add the times of the children that the process has reaped, from
+`proc_pid_rusage`, as for `ps`'s `cuc`. Linux keeps the children's times for the
+whole process, so with `-H` each thread adds its process's children's times to
+its own.
+
+For `%CPU`, `vMj` and `vMn`, identify a process by its pid and full start time
+from `kinfo_proc`, not its start tick. Identify a thread by its owner's identity
+and its Darwin thread ID, separately from process rows. For a newly seen task,
+count all its ticks and none of its faults, as procps-ng does. A reused pid with
+a different start time is a new task even if its counters are higher.
+
+Track each counter independently. If a known task loses a reading, for example
+when `top` falls back to local reads, show `-` for that change until two
+consecutive readings are available. This also applies when the same task returns
+after a missed refresh and is still in the bounded history. Do not charge
+lifetime CPU time to the recovery interval. The wrapping counters of
+`host_processor_info` are separate from task history.
 
 `CODE` and `DATA` need a walk of the memory regions, so `top` reads the regions
 only when it shows or sorts by one of them, or by `USS`. The helper sends the
 totals of `CODE` and `DATA` to every user, as Linux shows every user `statm`,
-and the regions for `USS` only to the owner and to root.
+but restricts `USS` to the owner and root, like the regions themselves. Asking
+for totals without the individual regions must not change these access rules.
 
 `task_info` with `TASK_VM_INFO` gives a task's resident anonymous memory
 (`internal`), its resident file-backed memory (`external`), its reusable pages
@@ -310,6 +335,13 @@ Apple silicon has pages of 16 KiB, and Linux's pages usually have 4 KiB.
 `MemTotal` leaves out the memory that Linux's kernel reserves, whereas
 `hw.memsize` is the installed memory.
 
+`PROC_PIDREGIONINFO` counts private and shared resident pages in the kernel's 16
+KiB units. Other region counts use the smaller of the caller's and the target's
+page sizes. The tools convert these with the caller's page size. For a Rosetta
+process with 4 KiB pages this overstates `resident`, `shared_now_private`,
+`swapped_out` and `dirtied` by a factor of four. This limitation does not affect
+`rss` or `uss`.
+
 The kernel frees a zombie's memory, and Darwin has no task information, threads
 or memory regions for a zombie. `vsz`, `rss`, `sz`, `%mem`, `trs`, `drs`,
 `tsiz`, `dsiz` and `size` show 0 for a zombie, as on Linux, `nlwp` shows 1, and
@@ -381,7 +413,8 @@ a zombie. `pgrep -a` prints that text, `pgrep -a -Q` prints `-`, and `pgrep -f`
 matches the pattern against that text. On Linux, procfs normally lets every user
 read every process's command line, so procps-ng prints and matches the real one,
 although a `hidepid` mount option can withhold them. With the helper, the tools
-can read the command line of every process apart from `kernel_task`.
+can read the command line of every process apart from `kernel_task`. The
+bracketed command is a defined fallback, not an unknown match.
 
 ## Environment
 
@@ -398,6 +431,13 @@ system `pgrep --env` does not select these binaries, `environ` shows `-` for
 them, and `e` adds nothing after their commands. On Linux, a process's owner can
 read its environment from `/proc/<pid>/environ`, so procps-ng selects it and
 shows it.
+
+For `pkill`, a withheld environment, an unknown state or an unresolved session
+is not evidence of a failed match. Apply the [inverse selection rule][inverse]
+to the whole conjunction after resolving any documented fallbacks. `pgrep` keeps
+its ordinary inversion of the match result.
+
+[inverse]: compatibility.md#pkill-inverse-matches-and-echo
 
 ## Groups
 
@@ -489,7 +529,10 @@ process's session, they take it from another process in the same process group.
 in the `sid` and `sess` columns. `ps` reads the identity of every process to
 find the other members of the group, even when `-p` or `-q` lists the processes.
 The tools find no session for a zombie unless another member of its process
-group has a session that the source can read, and `ps` then shows `-`.
+group has a session that the source can read, and `ps` then shows `-`. For
+`top -p`, resolve `SID` from the same group even when the only readable peer is
+outside the PID list. Look up identities only. Peers outside the list do not add
+rows or change the task counts. Without a readable peer, `SID` shows `-`.
 
 ## Start times
 
@@ -518,10 +561,10 @@ counts a page-in for the first fault on a page that an earlier clustered read
 brought into memory. The tools subtract the page-ins from the faults to
 approximate the minor faults:
 
-| Column                        | Linux source       | Darwin source                                                      |
-| ----------------------------- | ------------------ | ------------------------------------------------------------------ |
-| `maj_flt`, `majflt`, `pagein` | `majflt` in `stat` | `pti_pageins`, or `ri_pageins` from `proc_pid_rusage` for a zombie |
-| `min_flt`, `minflt`           | `minflt` in `stat` | `pti_faults` minus `pti_pageins`, or `-` for a zombie              |
+| Column                        | Linux source       | Darwin source                                                        |
+| ----------------------------- | ------------------ | -------------------------------------------------------------------- |
+| `maj_flt`, `majflt`, `pagein` | `majflt` in `stat` | `pti_pageins`, or `ri_pageins` from `proc_pid_rusage` if unavailable |
+| `min_flt`, `minflt`           | `minflt` in `stat` | `pti_faults` minus `pti_pageins`, or `-` for a zombie                |
 
 With BSD's `S` or `--cumulative`, procps-ng adds the faults of the children that
 the process has waited for, `cmajflt` and `cminflt` in `stat`. The tools add
@@ -579,7 +622,9 @@ numbers. The tools take the names from the table that `pkill` reads, which gives
 glibc's name for each signal that both systems have, such as `POLL` for `SIGIO`,
 and `EMT` and `INFO` for the signals that only Darwin has. They list the names
 in ascending order of Darwin's numbers, so a mask with `SIGUSR1` and `SIGSEGV`
-shows `SEGV,USR1` on macOS and `USR1,SEGV` on Linux.
+shows `SEGV,USR1` on macOS and `USR1,SEGV` on Linux. With `m` or `-m`, changing
+a mask's width and alignment must not change which rows show it. For example,
+`caught` shows `-` on the process row and names on the thread rows.
 
 ## Terminal names
 
@@ -653,12 +698,13 @@ also refuses pid 0.
 
 ## Signals
 
-`pkill` accepts procps-ng's signal names and numbers. A name selects the Darwin
-signal with that name, and a number other than 32 to 64 is sent unchanged.
-Darwin assigns different numbers to several signals: for example, `pkill -10`
-sends `SIGUSR1` on Linux and `SIGBUS` on Darwin. A script that uses names, such
-as `pkill -USR1`, sends the same signal on both systems. Numbers 1 to 6, 8, 9,
-11, 13 to 15, 21, 22 and 24 to 28 refer to the same signal on both.
+A supported signal name selects the Darwin signal with that name. `pkill` uses
+Darwin signal numbers 1 to 31 unchanged. Zero probes whether the call would
+succeed without delivering a signal. Darwin assigns different numbers to several
+signals: for example, `pkill -10` sends `SIGUSR1` on Linux and `SIGBUS` on
+Darwin. A script that uses names, such as `pkill -USR1`, sends the same signal
+on both systems. Numbers 1 to 6, 8, 9, 11, 13 to 15, 21, 22 and 24 to 28 refer
+to the same signal on both.
 
 Darwin has no `SIGCLD`, and defines `SIGPOLL` only in strict POSIX mode, with
 the number of `SIGEMT`. On Linux they are other names for `SIGCHLD` and `SIGIO`,
@@ -666,11 +712,10 @@ so the tools accept `CLD` and `POLL` and send Darwin's `SIGCHLD` and `SIGIO`.
 
 Darwin lacks `SIGPWR`, `SIGSTKFLT` and the real-time signals. The tools
 recognise their names as procps-ng does on Linux: `PWR`, `STKFLT`, `RTMIN`,
-`RTMAX`, `RTMIN+n` and `RTMAX-n`. They also read the numbers 32 to 64, which are
-Linux's real-time signals, as real-time signals. `pkill` then exits with status
-2, as for the other options for Linux concepts, unless a later `--signal`
-replaces the signal. `pgrep` uses the signal only for `-H`, and exits with
-status 2 only then.
+`RTMAX`, `RTMIN+n` and `RTMAX-n`. Both tools interpret numbers 32 to 64 as Linux
+real-time signals. `pkill` exits with status 2 for a Linux-only signal or more
+than one signal specification. `pgrep` uses the signal only for `-H` and refuses
+Linux-only signals only then.
 
 Darwin's `SIGEMT` and `SIGINFO`, which Linux lacks, are accepted as the values
 `EMT` and `INFO` of `--signal`, whereas procps-ng on Linux reports them as
@@ -920,12 +965,14 @@ thread ID within each process. The thread IDs come from `proc_pidinfo` with
 policy and priority from `pth_name`, `pth_run_state`, `pth_user_time`,
 `pth_system_time`, `pth_policy` and `pth_priority` of `PROC_PIDTHREADID64INFO`.
 
-- A thread's ID is its 64-bit Darwin thread ID, which is unique among threads. A
-  Linux thread ID is a pid, and the main thread's ID equals the process ID, so
-  `kill $(pgrep -w name)` signals the threads' processes on Linux. Darwin's
-  thread IDs are not pids, but a thread created soon after boot can have an ID
-  that equals the pid of an unrelated process, which `kill` would then signal.
-  Do not pass the output of `pgrep -w` to `kill` on macOS.
+- Use the full unsigned 64-bit Darwin thread ID for numeric ordering and
+  formatting, even above the largest signed 64-bit value. Column width limits
+  still apply, as for `top -H`. A Linux thread ID is a pid, and the main
+  thread's ID equals the process ID, so `kill $(pgrep -w name)` signals the
+  threads' processes on Linux. Darwin's thread IDs are not pids, but a thread
+  created soon after boot can have an ID that equals the pid of an unrelated
+  process, which `kill` would then signal. Do not pass the output of `pgrep -w`
+  to `kill` on macOS.
 - Darwin does not mark a process's main thread. Darwin assigns thread IDs in
   increasing order, so the main thread, the first thread of the process, has the
   lowest ID. The tools treat that thread as the main thread. Once the main
@@ -972,23 +1019,10 @@ policy and priority from `pth_name`, `pth_run_state`, `pth_user_time`,
   round-robin or FIFO policy has its base priority as its real-time priority,
   limited to 1 to 99, as a process has. Darwin reports no page faults for a
   thread, so `maj_flt` and `min_flt` show `-` in a thread's row.
-- With `m` or `-m`, procps-ng 4.0.7 prints a process's row again and again, and
-  never finishes the listing, when the first task that the selection selects is
-  not the main thread. This happens, for example, with `-C` and the name of
-  another thread, or with `r` when only a later thread runs. The loop of thread
-  rows in `simple_spew` starts at the selected task and compares the task's
-  thread ID with its process ID before it moves on. The two differ, so the loop
-  ends at once, and the selection checks the same task again. `ps` deliberately
-  prints the process's row once, and then a row for that thread and for each
-  later thread of the process.
-- With rows of threads, repetitions of a pid next to each other in `-q` give one
-  listing of the process's threads, because procps-ng's `simple_nexttid` reads
-  the threads of a process again only after another process. Another process
-  that exists between the repetitions makes procps-ng list the threads again.
-  For a list such as `A,X,A`, where X does not exist, procps-ng 4.0.7 crashes
-  with `SIGSEGV`: the failed opening of X's `task` directory sets `taskdir` to
-  `NULL`, but leaves `taskdir_user` set to A, so the second A calls
-  `readdir(NULL)`. `ps` deliberately lists A's threads once.
+- With `m` or `-m`, use the process's values for its summary, even if only a
+  non-main thread matches. Include only matching threads. Sorting must retain
+  the requested thread rows. Each occurrence of a pid in a quick list gives its
+  own rows. See the [selection and ordering rules](compatibility.md).
 - Darwin reports no start time for a thread, so the start columns, the elapsed
   time and the `%cpu`, `c` and `cp` columns of a thread's row use its process's
   start time. On Linux, each thread has its own start time.
@@ -1003,15 +1037,17 @@ policy and priority from `pth_name`, `pth_run_state`, `pth_user_time`,
   permissions, procps-ng lists every thread, because every user can read
   `/proc/<pid>/task`, although a mount option such as `hidepid` can withhold
   other users' processes. The helper reads the threads of every process.
-- `pkill` accepts `--lightweight` too. On Linux, `pkill` then sends the signal
-  to each thread's ID, and the kernel delivers the signal to the thread's
-  process. Darwin's thread IDs are not pids, so `pkill` sends the signal to each
-  thread's process instead. As on Linux, `pkill` sends the signal to a process
-  once for each of its threads, and `-e` reports the thread IDs.
+- Darwin thread IDs are not pids. `pkill --lightweight` exits with status 2
+  before sending any signals.
 
 [process-state]: #process-state
 
 ## Pid reuse before a signal
+
+Use the pid and the unrounded start time for identity checks throughout a
+snapshot. Discard a record that combines data from different processes. A
+process that becomes a zombie with the same start time has not changed identity.
+The 100 Hz comparison for `pgrep -n` and `-o` is not an identity check.
 
 procps-ng's `pkill` selects the processes, then opens a pidfd for each pid just
 before it signals the process. The pidfd refers to whichever process has the pid

@@ -6,8 +6,72 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 # procps-darwin
 
-procps-ng's `ps`, `top`, `pgrep` and `pkill` for macOS. The project is at an
-early stage: see [`PLAN.md`](PLAN.md) for the design and the task list.
+Run familiar procps-ng commands on **arm64 macOS 27**. The tools read Darwin
+process data directly. They use procps-ng 4.0.7 as the reference for Linux
+command lines and output, with [documented differences][compatibility].
+
+| Default command | Plain command | Support                                                  |
+| --------------- | ------------- | -------------------------------------------------------- |
+| `ps-ng`         | `ps`          | Process selection, formats, threads, sorting and trees   |
+| `pgrep-ng`      | `pgrep`       | Select and list processes or threads                     |
+| `pkill-ng`      | `pkill`       | Signal selected processes as the invoking user           |
+| `top-ng`        | `top`         | Batch mode (`-b`); interactive mode is not available yet |
+
+[compatibility]: docs/compatibility.md
+
+## Try it
+
+From this checkout with Nix flakes enabled:
+
+```sh
+nix run .#ps -- -p "$$" -o pid,ppid,stat,comm
+nix run .#pgrep -- -l -P "$$"
+nix run .#top -- -b -n 1 -p "$$"
+```
+
+![ps-ng listing three controlled processes in descending thread-count order][recording]
+
+[recording]: docs/recordings/ps.gif
+
+## Installation
+
+The default package coexists with Apple's tools:
+
+```sh
+nix profile install .
+ps-ng aux
+ps-ng -L -p "$$" -o pid,lwp,stat,time,comm
+```
+
+**Upgrading from the original flake?** To keep using the plain commands, choose
+`.#plain`. Both packages run the same code. The plain commands can change the
+behaviour of scripts that expect Apple's options. Try them in a single shell
+first:
+
+```sh
+nix shell .#plain
+command -v ps
+ps -ef
+/bin/ps -ef
+exit
+```
+
+To give one script the plain commands, put the package first in that script's
+`PATH`. For example, from this checkout:
+
+```sh
+plain=$(nix build --no-link --print-out-paths .#plain)
+PATH="$plain/bin:$PATH" ./my-script
+```
+
+This does not replace system files. Absolute paths such as `/bin/ps`,
+`/usr/bin/top`, `/usr/bin/pgrep` and `/usr/bin/pkill` still select Apple's
+tools. Cargo builds the plain binaries. The flake's app keys are also plain.
+
+With nix-darwin, import `procps-darwin.darwinModules.default` and set
+`programs.procps-darwin.layout` to `"suffixed"`, `"plain"` or `"disabled"` (the
+default). The default overlay provides `procps-darwin` and
+`procps-darwin-plain`.
 
 ## Binary cache
 
@@ -23,3 +87,43 @@ The flake is also on [FlakeHub].
 
 [cupboard]: https://github.com/underwhelmingperformance/cupboard
 [FlakeHub]: https://flakehub.com/flake/underwhelmingperformance/procps-darwin
+
+## Process data and permissions
+
+The optional [helper][helper] runs as root. Installing the commands does not
+enable it. Without the helper, macOS can withhold other users' CPU times,
+memory, threads and arguments. With the helper, **every local user can read
+other users' command lines**. Private fields such as environments and working
+directories have [separate access checks][policy]. The helper never sends
+signals.
+
+Unavailable values generally appear as `-`. See the [Darwin mappings][maps] for
+exceptions, the meaning of CPU and memory figures, and extra fields such as
+`footprint`. Darwin thread IDs are not process IDs. Do not pass the output of
+`pgrep-ng -w` to `kill`.
+
+For a local-only comparison, set `PROCPS_DARWIN_SOURCE=local`. To diagnose a
+helper installation, set `PROCPS_DARWIN_SOURCE=helper` and
+`PROCPS_DARWIN_LOG=debug`. Debug messages go to standard error.
+
+[helper]: docs/helper.md
+[policy]: docs/helper-security.md
+[maps]: docs/mappings.md
+
+## Compatibility and development
+
+Selection can differ from the Linux executable. In particular, `ps-ng -A -p 60`
+selects **all processes**. Use `-p 60` alone for that PID. See the [release
+notes][changes] before changing a script's `PATH`.
+
+For a compatibility report, include the exact arguments, both versions, OS,
+locale, terminal width, exit status, expected result and actual output.
+Reproduce with controlled processes and remove private data before sharing.
+
+Use `nix develop -c just test` to run the workspace tests. See the
+[roadmap][plan] and [verification guide][verification] for the reference
+harness, release checks and measurement procedure.
+
+[changes]: docs/compatibility.md#deliberate-differences
+[plan]: PLAN.md
+[verification]: docs/verification.md
