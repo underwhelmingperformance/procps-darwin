@@ -8,14 +8,15 @@
 use std::{
     ffi::OsString,
     path::PathBuf,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
+use assert_matches::assert_matches;
 use darwin_proc::{Gid, Pid, ProcessFlags, ProcessInfo, Uid};
 use pretty_assertions::assert_eq;
 use procps_core::{
-    Field, FieldGroup, FixtureSource, LocalSource, Process, ProcessSource, Snapshot,
-    SnapshotRequest, Usage, helper::Caller,
+    Budget, Field, FieldGroup, FixtureSource, LocalSource, Process, ProcessSource, Snapshot,
+    SnapshotRequest, SourceError, Usage, helper::Caller,
 };
 use rstest::rstest;
 
@@ -244,5 +245,96 @@ fn groups_that_the_request_left_out_stay_out() -> Result<(), Box<dyn std::error:
         snapshot(vec![process])
     );
 
+    Ok(())
+}
+
+struct NoReading;
+
+impl ProcessSource for NoReading {
+    fn snapshot(&self, _: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+        Err(SourceError::TimedOut)
+    }
+}
+
+#[test]
+fn a_second_read_requires_a_private_value_the_caller_might_receive()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut record = process([OWNER; 3], [GROUP; 3], false)?;
+    let stranger = caller(OWNER + 1);
+    assert_eq!(
+        stranger.redact(snapshot(vec![record.clone()]), &NoReading)?,
+        snapshot(vec![withheld(record.clone())])
+    );
+    record.environment = Some(Field::Failed);
+    record.working_directory = Some(Field::Unsupported);
+    record.file_descriptors = Some(Field::Denied);
+    record.regions = Some(Field::Denied);
+    record.usage.as_mut().expect("usage requested").counters = Field::Failed;
+    assert_eq!(
+        caller(OWNER).redact(snapshot(vec![record.clone()]), &NoReading)?,
+        snapshot(vec![record])
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::environment(FieldGroup::Environment)]
+#[case::directory(FieldGroup::WorkingDirectory)]
+#[case::descriptors(FieldGroup::FileDescriptors)]
+#[case::regions(FieldGroup::Regions)]
+#[case::counters(FieldGroup::Usage)]
+fn each_private_value_requires_a_second_reading(
+    #[case] group: FieldGroup,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let record = process([OWNER; 3], [GROUP; 3], false)?;
+    let first = later(vec![record]).snapshot(&SnapshotRequest::default().with(group))?;
+    assert_matches!(
+        caller(OWNER).redact(first, &NoReading),
+        Err(SourceError::TimedOut)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_recheck_shares_the_deadline_and_the_remaining_memory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut first = procps_core::testing::process(10, "worker");
+    first.environment = Some(Field::Available(vec![]));
+    let mut public = procps_core::testing::process(20, "public");
+    public.arguments = Some(Field::Available(vec![]));
+    let expected = snapshot(vec![first.clone(), public]);
+    let size = |record: &Process| {
+        size_of::<Process>()
+            + record.info.comm.len()
+            + size_of_val(record.info.credentials.groups.as_slice())
+    };
+    let retained: usize = expected.processes.iter().map(size).sum();
+    let enough = size(&first);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let budget = Budget::UNLIMITED.until(deadline);
+    let source = later(vec![first]);
+    let check = |bytes| {
+        caller(OWNER).redact_within(
+            expected.clone(),
+            budget.bytes(retained + bytes),
+            |request, remaining| {
+                assert_eq!(
+                    request,
+                    &SnapshotRequest::default().for_processes([Pid::from(10)])
+                );
+                assert_eq!(remaining, budget.bytes(bytes));
+                source.snapshot_within(request, remaining)
+            },
+        )
+    };
+    assert_matches!(check(enough - 1), Err(SourceError::TooLarge { limit }) if limit == enough - 1);
+    // A callback returning an oversized result must not release private data.
+    assert_matches!(
+        caller(OWNER).redact_within(expected.clone(), budget.bytes(retained), |request, _| {
+            source.snapshot(request)
+        }),
+        Err(SourceError::TooLarge { limit: 0 })
+    );
+    assert_eq!(check(enough)?, expected);
     Ok(())
 }

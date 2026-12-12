@@ -551,3 +551,62 @@ fn a_source_that_reads_locally_applies_the_budget(#[case] source: Source) {
 
     assert_matches!(result, Err(SourceError::TooLarge { limit: 1 }));
 }
+
+#[rstest]
+#[case::empty(SnapshotRequest::default().for_processes([]))]
+#[case::system_only(SnapshotRequest::default().for_processes([]).with_system())]
+fn an_expired_budget_stops_even_an_empty_snapshot(#[case] request: SnapshotRequest) {
+    assert_matches!(
+        LocalSource.snapshot_within(&request, Budget::UNLIMITED.until(Instant::now())),
+        Err(SourceError::TimedOut)
+    );
+}
+
+#[test]
+fn system_statistics_and_each_processors_ticks_count_towards_the_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let request = SnapshotRequest::default().for_processes([]).with_system();
+    assert_matches!(
+        LocalSource.snapshot_within(&request, Budget::UNLIMITED.bytes(1)),
+        Err(SourceError::TooLarge { limit: 1 })
+    );
+    let system = LocalSource
+        .snapshot(&request)?
+        .system
+        .expect("system requested");
+    let bytes = size_of_val(&system) + size_of_val(system.processors.as_slice());
+    let source =
+        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![]).with_system(system);
+    assert_matches!(
+        source.snapshot_within(&request, Budget::UNLIMITED.bytes(bytes - 1)),
+        Err(SourceError::TooLarge { limit }) if limit == bytes - 1
+    );
+    assert_eq!(
+        source.snapshot_within(&request, Budget::UNLIMITED.bytes(bytes))?,
+        source.snapshot(&request)?
+    );
+    Ok(())
+}
+
+#[test]
+fn each_supplementary_group_counts_towards_the_budget() -> Result<(), SourceError> {
+    let mut process = procps_core::testing::process(10, "worker");
+    let bytes = size_of::<Process>()
+        + process.info.comm.len()
+        + size_of_val(process.info.credentials.groups.as_slice());
+    let request = SnapshotRequest::default();
+    let budget = Budget::UNLIMITED.bytes(bytes);
+    let source =
+        |process| FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
+    assert_eq!(
+        source(process.clone()).snapshot_within(&request, budget)?,
+        source(process.clone()).snapshot(&request)?
+    );
+    process
+        .info
+        .credentials
+        .groups
+        .push(darwin_proc::Gid::from(42));
+    assert_matches!(source(process).snapshot_within(&request, budget), Err(SourceError::TooLarge {limit}) if limit == bytes);
+    Ok(())
+}

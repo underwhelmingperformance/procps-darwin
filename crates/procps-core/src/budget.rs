@@ -4,19 +4,16 @@
 
 use std::time::Instant;
 
-use crate::SourceError;
+use crate::{Snapshot, SourceError, System};
 
 /// Limits on the time and memory that one snapshot may use.
 ///
 /// A source that reaches a limit stops reading and returns
 /// [`SourceError::TimedOut`] or [`SourceError::TooLarge`]. The memory limit
 /// applies to an estimate of the snapshot's size, which the source updates
-/// after each process and after each memory region. Only [`LocalSource`]
-/// applies a budget. The default [`ProcessSource::snapshot_within`] ignores
-/// it.
-///
-/// [`LocalSource`]: crate::LocalSource
-/// [`ProcessSource::snapshot_within`]: crate::ProcessSource::snapshot_within
+/// as it collects processes, memory regions and system statistics. This is
+/// separate from the limit on the size of an encoded helper response. A
+/// deadline cannot interrupt an individual kernel read.
 ///
 /// ```
 /// use std::time::{Duration, Instant};
@@ -80,6 +77,25 @@ impl Budget {
             ..self
         }
     }
+
+    /// What a further read may use while `snapshot` remains in memory.
+    pub(crate) fn remaining_after(self, snapshot: &Snapshot) -> Result<Budget, SourceError> {
+        let mut spending = Spending::new(self);
+        spending.check()?;
+        if self.bytes.is_none() {
+            return Ok(self);
+        }
+        for process in &snapshot.processes {
+            spending.spend(process.estimated_size())?;
+        }
+        if let Some(system) = &snapshot.system {
+            spending.spend_system(system)?;
+        }
+        Ok(Budget {
+            bytes: self.bytes.map(|limit| limit - spending.bytes),
+            ..self
+        })
+    }
 }
 
 /// A [`Budget`] and the memory spent from it so far.
@@ -87,30 +103,66 @@ impl Budget {
 pub(crate) struct Spending {
     budget: Budget,
     bytes: usize,
+    #[cfg(test)]
+    pub(crate) now: std::cell::Cell<Option<Instant>>,
 }
 
 impl Spending {
     /// Starts with nothing spent from `budget`.
     pub(crate) const fn new(budget: Budget) -> Self {
-        Self { budget, bytes: 0 }
+        Self {
+            budget,
+            bytes: 0,
+            #[cfg(test)]
+            now: std::cell::Cell::new(None),
+        }
     }
 
-    /// Adds `bytes` to the memory used, and checks both limits.
-    pub(crate) fn spend(&mut self, bytes: usize) -> Result<(), SourceError> {
-        self.bytes = self.bytes.saturating_add(bytes);
+    /// A slow read cannot be interrupted. Check on both sides, including when
+    /// the result is an error or the end of a walk.
+    pub(crate) fn read<T>(&self, read: impl FnOnce() -> T) -> Result<T, SourceError> {
+        self.check()?;
+        let result = read();
+        self.check()?;
+        Ok(result)
+    }
 
+    pub(crate) fn check(&self) -> Result<(), SourceError> {
+        if let Some(until) = self.budget.until {
+            #[cfg(test)]
+            let now = self.now.get().unwrap_or_else(Instant::now);
+            #[cfg(not(test))]
+            let now = Instant::now();
+            if now >= until {
+                return Err(SourceError::TimedOut);
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a provisional allocation without charging it. Only retained
+    /// regions count towards the size of the completed process.
+    pub(crate) fn check_additional(&self, bytes: usize) -> Result<(), SourceError> {
+        self.check()?;
         if let Some(limit) = self.budget.bytes
-            && self.bytes > limit
+            && bytes > limit - self.bytes
         {
             return Err(SourceError::TooLarge { limit });
         }
-
-        if let Some(until) = self.budget.until
-            && Instant::now() >= until
-        {
-            return Err(SourceError::TimedOut);
-        }
-
         Ok(())
+    }
+
+    pub(crate) fn spend(&mut self, bytes: usize) -> Result<(), SourceError> {
+        self.check_additional(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+    }
+
+    pub(crate) fn spend_system(&mut self, system: &System) -> Result<(), SourceError> {
+        self.spend(size_of::<System>() + size_of_val(system.processors.as_slice()))
     }
 }
