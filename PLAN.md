@@ -479,9 +479,10 @@ golden files. A scenario marked `pending` is expected to differ until its tool
 is implemented. Its test fails when the scenario matches, so that the mark is
 removed.
 
-The golden files are TOML, which crane's `cleanCargoSource` keeps, so the flake
-checks run the comparison too. User and group names, and uids, are not masked
-yet; the first `ps` scenario with user columns needs that.
+The flake's `tests` check builds from a source that includes the golden files
+and the scenarios, so the flake checks run the comparison too. User and group
+names, and uids, are not masked yet; the first `ps` scenario with user columns
+needs that.
 
 ### Phase 1: Darwin data layer (`darwin-proc`)
 

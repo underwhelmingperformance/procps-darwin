@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 {inputs, ...}: {
   perSystem = {config, ...}: let
-    inherit (config.procps-darwin) craneLib commonArgs checkArgs checkArtifacts;
+    inherit (config.procps-darwin) craneLib commonArgs checkArgs checkArtifacts testSrc;
     args =
       checkArgs
       // {
@@ -58,6 +58,7 @@
       # test skip its check of the process table if its real group is nixbld.
       tests = craneLib.cargoTest (args
         // {
+          src = testSrc;
           env.PROCPS_DARWIN_TEST_NIX_BUILD = "1";
         });
 
