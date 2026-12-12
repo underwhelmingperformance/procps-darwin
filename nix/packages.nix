@@ -7,17 +7,11 @@ _: {
     lib,
     ...
   }: let
-    inherit (config.procps-darwin) craneLib commonArgs cargoArtifacts;
-
-    tools = ["ps" "top" "pgrep" "pkill"];
-
-    # Crane installs every binary that Cargo builds.
-    programs = tools ++ ["procps-helperd"];
+    inherit (config.procps-darwin) craneLib releaseArgs cargoArtifacts tools;
   in {
-    packages.default = craneLib.buildPackage (commonArgs
+    packages.default = craneLib.buildPackage (releaseArgs
       // {
         inherit cargoArtifacts;
-        cargoExtraArgs = lib.concatStringsSep " " (["--locked"] ++ map (program: "--bin ${program}") programs);
         doCheck = false;
         meta = {
           description = "procps-ng's ps, top, pgrep and pkill for macOS";

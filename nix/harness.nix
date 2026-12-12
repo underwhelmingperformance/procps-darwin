@@ -17,7 +17,11 @@
 
     harness = craneLib.buildPackage (harnessArgs
       // {
-        cargoArtifacts = craneLib.buildDepsOnly harnessArgs;
+        cargoArtifacts = craneLib.buildDepsOnly (harnessArgs
+          // {
+            doCheck = false;
+            buildPhaseCargoCommand = "cargoWithProfile build ${harnessArgs.cargoExtraArgs}";
+          });
         doCheck = false;
         meta.mainProgram = "procps-harness";
       });
