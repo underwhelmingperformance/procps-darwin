@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use crate::{
     Call, Error, Pid,
     ffi::{self, ProcRegionInfo},
-    libproc::pid_info,
+    libproc,
     sysctl::page_size,
 };
 
@@ -234,7 +234,7 @@ impl Iterator for RegionWalk {
 
         let _walking = self.span.enter();
 
-        match pid_info::<ProcRegionInfo>(self.pid, ffi::PROC_PIDREGIONINFO, self.address) {
+        match libproc::region_info(self.pid, self.address) {
             Ok(raw) => {
                 self.address = raw.pri_address.saturating_add(raw.pri_size);
                 Some(Ok(Region::decode(&raw, self.page_size)))

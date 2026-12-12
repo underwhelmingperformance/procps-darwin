@@ -8,11 +8,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::{
-    Call, Error, Pid,
-    libproc::{pid_info, pid_info_into, pid_info_size},
-    sysctl::zeroed,
-};
+use crate::{Call, Error, Pid, libproc, sysctl::zeroed};
 
 impl Pid {
     /// The process's working directory. If the directory has been removed,
@@ -38,7 +34,7 @@ impl Pid {
     /// reason.
     #[tracing::instrument(level = "debug", err(level = "debug"))]
     pub fn working_directory(self) -> Result<PathBuf, Error> {
-        let info = pid_info::<libc::proc_vnodepathinfo>(self, libc::PROC_PIDVNODEPATHINFO, 0)
+        let info = libproc::vnode_path_info(self)
             .map_err(|source| self.live_error(Call::WorkingDirectory, source))?;
         let bytes: Vec<u8> = info
             .pvi_cdir
@@ -78,22 +74,14 @@ impl Pid {
         let error = |source| self.live_error(Call::FileDescriptors, source);
 
         loop {
-            let size = pid_info_size(self, libc::PROC_PIDLISTFDS, 0).map_err(error)?;
-            let capacity = size / size_of::<libc::proc_fdinfo>();
-
-            if capacity == 0 {
-                return Ok(Vec::new());
-            }
+            let capacity = libproc::file_descriptor_capacity(self).map_err(error)?;
 
             let mut buffer = vec![zeroed::<libc::proc_fdinfo>(); capacity];
-            let written =
-                pid_info_into(self, libc::PROC_PIDLISTFDS, 0, &mut buffer).map_err(error)?;
-            let count = written / size_of::<libc::proc_fdinfo>();
 
             // A full buffer can mean that the process opened more descriptors
             // after the kernel reported the size, so the list may be
             // incomplete.
-            if count < capacity {
+            if let Some(count) = libproc::file_descriptors(self, &mut buffer).map_err(error)? {
                 return Ok(buffer[..count].iter().map(|info| info.proc_fd).collect());
             }
         }

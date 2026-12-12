@@ -4,11 +4,7 @@
 
 use std::{ffi::OsString, time::Duration};
 
-use crate::{
-    Call, Error, Pid, SchedulingPolicy, Status, ffi,
-    info::until_nul,
-    libproc::{pid_info, pid_info_into},
-};
+use crate::{Call, Error, Pid, SchedulingPolicy, Status, info::until_nul, libproc};
 
 /// One thread of a process, from `proc_pidinfo` with
 /// `PROC_PIDTHREADID64INFO`.
@@ -129,7 +125,7 @@ impl Pid {
         let mut skipped = false;
 
         for id in ids {
-            match pid_info::<libc::proc_threadinfo>(self, ffi::PROC_PIDTHREADID64INFO, id) {
+            match libproc::thread_info(self, id) {
                 Ok(raw) => threads.push(ThreadInfo::decode(id, &raw)),
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
                     tracing::debug!(thread = id, "the thread was gone when it was read");
@@ -162,11 +158,9 @@ impl Pid {
         let mut ids = vec![0_u64; 64];
 
         loop {
-            let written = pid_info_into(self, ffi::PROC_PIDLISTTHREADIDS, 0, &mut ids)
-                .map_err(|source| self.live_error(Call::ThreadList, source))?;
-            let count = written / size_of::<u64>();
-
-            if count < ids.len() {
+            if let Some(count) = libproc::thread_ids(self, &mut ids)
+                .map_err(|source| self.live_error(Call::ThreadList, source))?
+            {
                 ids.truncate(count);
                 return Ok(ids);
             }
