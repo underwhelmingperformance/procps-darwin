@@ -9,8 +9,11 @@ SPDX-License-Identifier: GPL-3.0-or-later
 ## Goal and scope
 
 Reimplement `ps`, `top`, `pgrep` and `pkill` from [procps-ng] 4.0.7 for macOS.
-The command lines and output should match procps-ng wherever macOS provides the
-underlying data, so that scripts and habits from Linux work unchanged.
+The first release covers `ps`, `pgrep`, `pkill` and batch `top` on arm64
+macOS 27. Interactive `top` follows in phase 8. Linux scripts and familiar
+commands should work with predictable selection, truthful measurements and
+conservative handling of actions. The [release contract](docs/compatibility.md)
+records the approved differences from procps-ng and their effects on scripts.
 
 - Language: Rust, in a Cargo workspace.
 - Licence: GPL-3.0-or-later. procps-ng is GPL-2.0-or-later (its library is
@@ -19,10 +22,9 @@ underlying data, so that scripts and habits from Linux work unchanged.
   describes.
 - Target: macOS 27 on arm64. Other macOS versions and architectures are out of
   scope until someone needs them.
-- Installation: the binaries use the procps names (`ps`, `top`, `pgrep`,
-  `pkill`) and go in a directory that precedes `/bin` and `/usr/bin` in `PATH`.
-  Scripts that call `/bin/ps` or `/usr/bin/top` by absolute path keep Apple's
-  versions.
+- Installation: default to `ps-ng`, `top-ng`, `pgrep-ng` and `pkill-ng`. Offer
+  plain names separately for use ahead of `/bin` and `/usr/bin` in `PATH`. Never
+  replace Apple's files. Both layouts have the same command semantics.
 - Privileges: an optional root helper daemon supplies data that macOS withholds
   from unprivileged processes. The tools work without it, with reduced data.
 - Darwin extensions: `ps` and `top` gain extra fields for data that only macOS
@@ -180,9 +182,11 @@ set size, scheduling policy names and the `f` flags column.
 
 ## Compatibility rules
 
-1. Where macOS provides the data, output matches procps-ng 4.0.7 byte for byte:
-   headers, column widths, alignment, number and time formats, error messages
-   and exit codes.
+1. Match procps-ng 4.0.7's syntax, output bytes, diagnostics, ordering and exit
+   status by default. The exceptions in `docs/compatibility.md` preserve
+   additive selection and requested rows, reject ambiguous actions and avoid
+   misleading reports. Do not emulate crashes, hangs, stale identities or
+   fabricated measurements. There is no runtime strictness switch.
 2. When a value exists on macOS but the caller is not permitted to read it, the
    column shows `-`.
 3. A `ps` format specifier or `top` field for a concept that macOS lacks is
@@ -200,136 +204,19 @@ set size, scheduling policy names and the `f` flags column.
 7. Messages are in English. procps-ng and glibc translate their messages for the
    locale. The tools always print the messages that procps-ng prints in the C
    locale.
+8. Further changes to deterministic successful behaviour require review. Record
+   the upstream version, manual and source evidence, previous result, local
+   rule, impact on scripts and regression case in `docs/compatibility.md`. Keep
+   unrelated quirks and diagnostics.
 
 ## Architecture
 
-### Crates
+The [architecture guide][architecture] describes the crates, snapshot
+invariants, helper protocol and shared calculations. See [Darwin
+mappings][mappings] for the source and limitations of individual values.
 
-| Crate            | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `darwin-proc`    | FFI declarations that the `libc` crate lacks, and safe readers for processes, threads, memory regions and system statistics. It also compiles glibc's regular expression code, sets locales as glibc reads their names, sends and catches signals, breaks times down into calendar fields, and restores the state that Rust's runtime changes at start-up. Errors distinguish a process that has exited, a denied read, and an unsupported call. |
-| `procps-core`    | Domain model, the `ProcessSource` trait and its implementations, the helper protocol and client, procps-ng's escaping, and formatting helpers (times, sizes, terminal names, cached user and group names).                                                                                                                                                                                                                                       |
-| `procps-helperd` | The root helper daemon.                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `procps`         | The `ps`, `top`, `pgrep` and `pkill` binaries.                                                                                                                                                                                                                                                                                                                                                                                                   |
-
-The `libc` crate (0.2.189) already declares `proc_pidinfo`, `proc_pid_rusage`,
-`proc_listallpids`, `proc_bsdinfo`, `proc_taskinfo`, `proc_threadinfo`,
-`proc_vnodepathinfo`, `rusage_info_v4`, `host_statistics64`, `vm_statistics64`
-and `getutxent`. `darwin-proc` adds `kinfo_proc`, `proc_regionwithpathinfo`,
-`rusage_info_v6`, the thread-ID flavours and a parser for the `KERN_PROCARGS2`
-buffer. Tests check each added struct's size against the SDK header.
-
-### Data model and sources
-
-Each process record has its identity, which a source always reads, and field
-groups: arguments, environment, usage (CPU time, memory and I/O), threads,
-memory regions, file descriptors and working directory. Every value apart from
-the `kinfo_proc` record is a `Field<T>`, or for the usage group three of them
-and for the regions and descriptors groups two each. A `Field<T>` is available,
-denied, unsupported on macOS for that process, or failed for another reason. The
-formatter decides how each case is shown, following the compatibility rules.
-
-A `SnapshotRequest` lists the field groups that the caller needs.
-`ps -o pid,comm` therefore never reads arguments or walks memory regions, and
-`top` walks memory regions only when a displayed field needs them.
-
-```rust
-trait ProcessSource {
-    fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError>;
-}
-```
-
-There are three implementations:
-
-- `LocalSource` reads through `darwin-proc` in the current process. Running as
-  root, it returns everything that root can read.
-- `HelperSource` sends the request to the helper daemon.
-- `FixtureSource` returns fixed records for tests.
-
-The binaries choose a source once at start-up. They use `LocalSource` when the
-effective user is root, `HelperSource` when the helper's socket exists, and
-`LocalSource` otherwise. `HelperSource` uses the socket only if it passes the
-checks below. An environment variable forces a particular source for debugging
-and tests.
-
-### Helper daemon
-
-`procps-helperd` runs as root under launchd with socket activation. launchd
-creates the Unix stream socket that the plist's `Sockets` entry specifies, at
-`/var/run/procps-helperd.sock`, and the daemon obtains it with
-`launch_activate_socket`. launchd starts the daemon on the first connection, and
-the daemon exits a set time after it starts or after its last connection closes,
-whichever is later, but not while a snapshot is running.
-
-- The daemon only reads. It never sends signals: `pkill` calls `kill(2)` as the
-  invoking user, so the kernel's permission checks still apply.
-- It identifies each client with `getpeereid` on the connection.
-- Before it connects, the client checks that the socket's path is a socket that
-  root owns and that has no other links. After it connects, it also checks that
-  `getpeereid` reports root, which means that root called `listen` on the
-  socket. launchd calls `listen` as root for every job's socket, including a
-  user's own launch agent, so `getpeereid` alone cannot tell the helper from
-  another job.
-- Requests and responses are versioned, length-prefixed and encoded with `serde`
-  and `postcard`. The daemon refuses a request above a fixed size or one that
-  exceeds a time limit.
-- Each record contains the process start time. `pkill` (task 4.4) reads the
-  start time again just before `kill(2)` and compares it with the start time in
-  the record, to detect a recycled pid.
-
-The access policy follows Linux procfs defaults (no `hidepid`):
-
-- Any user may read identity, command line, state, CPU times, memory sizes and
-  page faults, thread lists, scheduling parameters, signal masks, the text, data
-  and shared sizes, and the number of open file descriptors. Linux exposes these
-  through `/proc/<pid>/stat`, `status`, `cmdline` and `statm`, which every user
-  can read, and the number of descriptors as the size of `/proc/<pid>/fd`, which
-  every user can read with `stat`.
-- Only root, or a caller whose user ID equals the target's real, effective and
-  saved user IDs and whose group ID equals the target's real, effective and
-  saved group IDs, while the target does not have `P_SUGID` set, may read the
-  environment, working directory, file descriptors, disk I/O byte counts,
-  instruction, cycle and energy counters, and the memory regions. Linux guards
-  the equivalent files (`environ`, `cwd`, `io`, `maps`, `smaps_rollup`) with a
-  ptrace read-access check, and lets only the owner list `fd`. This rule models
-  the check.
-
-Task 3.2 records where each Darwin extension field falls.
-
-### Other implementation choices
-
-- Pattern matching in `pgrep` and `pkill` uses glibc's `regcomp` and `regexec`
-  with `REG_EXTENDED`, as procps-ng does. `darwin-proc` compiles glibc 2.44's
-  regular expression code from source, for the reasons in `docs/mappings.md`.
-  The Rust `regex` crate's syntax differs from POSIX extended regular
-  expressions, for example in bracket expressions and back-references.
-- `top` draws the screen itself on top of `crossterm` for raw mode, the
-  alternate screen and resize events. procps-ng's layout rules are ported
-  directly, and a widget library would add a layout model that has to be worked
-  around.
-- `pgrep`, `pkill` and `procps-helperd` parse arguments with `clap`. procps-ng
-  parses `pgrep` and `pkill` with `getopt_long`, whose syntax `clap` accepts.
-  `pkill` first removes the first argument of the form `-<signal>`, as
-  procps-ng's `signal_option` does. `clap` errors are rendered in procps-ng's
-  format with exit status 2.
-- `ps` and `top` use parsers ported from procps-ng. `ps` mixes BSD, UNIX and GNU
-  forms in one command line, which `clap` cannot express. uutils/procps uses
-  `clap` for `ps` and rejects `ps aux`, `ps -u USER`, `ps -s SID` and `--sort`
-  as a result. Its table of format specifiers has only their headers, so `ps`
-  uses a translation of procps-ng's table, which also has each specifier's width
-  and flags, the macros and the AIX descriptors.
-- Errors use `thiserror` in every crate. Each binary, or each set of binaries
-  that share an entry function, has a top-level error enum, which decides the
-  exit status.
-- The tools buffer standard output as C does, through `procps::output`, which
-  calls `write(2)` itself. They keep the `SIGPIPE` disposition that they
-  inherit, so a closed pipe terminates them silently as it terminates procps-ng,
-  unless the parent ignores `SIGPIPE`.
-- Library crates are instrumented with `tracing`. The tools install a subscriber
-  only when `PROCPS_DARWIN_LOG` is set, so by default they print nothing beyond
-  procps-ng's output.
-
-`AGENTS.md` lists the coding conventions that follow from these choices.
+[architecture]: docs/architecture.md
+[mappings]: docs/mappings.md
 
 ## Tasks
 
@@ -340,6 +227,16 @@ complete, but `ps` and `top` can start against `LocalSource`.
 Each task follows red/green TDD where the change allows it, and is done only
 when `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and
 `cargo test` pass.
+
+### Work before the first release
+
+The first release covers all four commands, with `top` in batch mode. The
+[verification guide][verification] covers the harness, measurement procedure and
+checks for the two installation layouts. The remaining release checks include
+activation, upgrades and removal on a separately authorised test Mac.
+Interactive work starts with task 8.1.
+
+[verification]: docs/verification.md
 
 ### Phase 0: groundwork
 
@@ -428,8 +325,7 @@ is deleted, macOS can kill a process that is starting from the same file under
 another name.
 
 Output that depends on processes outside the session, such as `ps -e` and bare
-`ps`, cannot be checked this way; it belongs in `FixtureSource` tests, or in a
-later harness feature that keeps only the session's rows.
+`ps`, cannot be checked this way; it belongs in `FixtureSource` tests.
 
 `top`'s summary area shows the time, the load and the system's processors and
 memory, and its memory and user columns differ between Linux and macOS. A
@@ -486,6 +382,16 @@ and the scenarios, so the flake checks run the comparison too. User and group
 names, and uids, are not masked yet; the first `ps` scenario with user columns
 needs that.
 
+#### 0.4 Approved differences in reference tests (done)
+
+The reference suite checks the complete upstream and local outcomes separately
+for each approved tool and scenario, including both streams, status and fixture
+states. Fail on an unexpected upstream change, an unused exception or an
+unapproved difference. Never rewrite Linux goldens, widen masks or use `pending`
+to accommodate a deliberate difference. Use fixed records for broad selectors
+and platform-dependent IDs. Do not run upstream hang or crash cases in the
+harness.
+
 ### Phase 1: Darwin data layer (`darwin-proc`)
 
 #### 1.1 FFI additions (done with 1.2)
@@ -536,11 +442,10 @@ and dirtied sizes in bytes. Task 2.3 decides which of the sizes that `ps` and
 
 The kernel counts the private and shared resident pages in its own 16 KiB pages.
 It reports the other page counts in the smaller of the caller's and the target's
-page sizes. No call reports another process's page size, so `darwin-proc`
-converts every page count with the caller's. On Apple silicon every arm64
-process has 16 KiB pages. Only an x86_64 program running under Rosetta can have
-4 KiB pages, and its `resident`, `shared_now_private`, `swapped_out` and
-`dirtied` sizes are then four times too large.
+page sizes. `darwin-proc` converts every page count with the caller's. On Apple
+silicon every arm64 process has 16 KiB pages. Only an x86_64 program running
+under Rosetta can have 4 KiB pages, and its `resident`, `shared_now_private`,
+`swapped_out` and `dirtied` sizes are then four times too large.
 
 For each region that has a memory object, the kernel visits every page and
 checks whether it is resident. A resident page costs much more to visit than a
@@ -638,6 +543,21 @@ Implement and document in `docs/mappings.md`:
 - What `kernel_task` shows in the `exe` column and the size columns (done): `-`
   for the executable and the region columns, and `[kernel_task]` for its command
   line.
+
+#### 2.4 State and identity (done)
+
+Request `Threads` and `Usage` together for process state, including selection,
+sorting and `top`'s summary. With empty or unavailable threads, use task data
+for `R` or `S` and the thread count. With neither source, keep the state unknown
+and retain a single fallback row. Preserve zombie and stopped states. Check that
+adding columns or changing screen width cannot change the selection. Keep
+ordinary `pgrep -w` enumeration cheap.
+
+Validate ascending unique non-negative pids in snapshots. Keep requested order
+and repetitions separate. Recheck the pid and unrounded Darwin start time after
+per-process reads. Discard mixed records and test disappearance, reuse and a
+transition to a zombie. Preserve the helper's credential checks and `pkill`'s
+last local check. Use full unsigned thread IDs for sorting and display.
 
 ### Phase 3: privileged helper
 
@@ -803,18 +723,12 @@ When the helper refuses a request and closes the connection while the tool is
 still writing it, the write fails with `EPIPE` or `ENOTCONN`, and the tool then
 reads the refusal.
 
-`SourceChoice::choose` decides the source, and the tools will call it at
-start-up. `PROCPS_DARWIN_SOURCE` forces a source when it is `local` or `helper`,
-an empty value counts as unset, and any other value is an error. When the
-variable forces the helper, the tool returns the helper's errors and does not
-read process data itself, so those errors are visible when debugging the helper.
-Root reads process data itself. A user other than root reads through the helper
-when its socket exists, and reads process data itself when the helper fails.
-After an error that the helper would repeat, such as an untrusted socket or
-another protocol version, the tool reads every later snapshot itself, so `top`
-does not wait for a failing helper on each refresh. When a tool reads process
-data itself, it shows `-` for each value that macOS withholds from other users'
-processes, including values that Linux shows to every user.
+`SourceChoice::choose` selects the source. `PROCPS_DARWIN_SOURCE=local` forces
+local reads and `PROCPS_DARWIN_SOURCE=helper` returns helper errors without
+fallback. An empty value counts as unset and any other value is an error. In
+automatic mode, `HelperOrLocal` retries temporary failures on the next snapshot,
+but switches to local reads for the rest of the invocation after a persistent
+error such as a protocol mismatch. See `docs/helper.md`.
 
 #### 3.5 Packaging (done)
 
@@ -901,15 +815,16 @@ snapshot's estimated size in memory. `LocalSource` checks the budget before and
 after each process, and after each memory region, which it reads through
 `darwin-proc`'s `RegionWalk`. It stops with `SourceError::TimedOut` or
 `SourceError::TooLarge` when the snapshot reaches a limit. `Source` and
-`HelperOrLocal` pass the budget on. `HelperSource` and `FixtureSource` use the
-default implementation, which ignores it. The helper gives each snapshot the
-rest of the request's time limit and `Response::LIMIT` as its budget, and
-refuses the request with `Refusal::TimedOut` or `Refusal::ResponseTooLarge` when
-the snapshot reaches a limit. Each memory region counts as 96 bytes in the
-estimate, about twice its encoded size, so a snapshot with about 2.8 million
-regions is refused although its encoding would fit. The budget applies to an
-estimate, so the helper still checks the encoding's size before it sends the
-response.
+`HelperOrLocal` pass the budget on. `FixtureSource` applies the budget too.
+`HelperSource` uses its own transport deadline. The daemon requires a
+`BoundedSource` for both collection and the subsequent identity check. The
+helper gives each snapshot the rest of the request's time limit and
+`Response::LIMIT` as its budget, and refuses the request with
+`Refusal::TimedOut` or `Refusal::ResponseTooLarge` when the snapshot reaches a
+limit. Each memory region counts as 96 bytes in the estimate, about twice its
+encoded size, so a snapshot with about 2.8 million regions is refused although
+its encoding would fit. The budget applies to an estimate, so the helper still
+checks the encoding's size before it sends the response.
 
 The budget cannot interrupt a single read from the kernel. Reading one memory
 region takes time in proportion to the region's size, even when little of it is
@@ -930,6 +845,21 @@ regions took 9.9 seconds and produced a response of about 132 MiB. With a
 the default 10-second limit, it refuses the request at the memory limit after
 1.4 seconds.
 
+#### 3.8 Collection limits and aggregate requests (done)
+
+Require bounded collection in the daemon. Check the original deadline and
+remaining allowance even for an empty request, system statistics and private
+value revalidation. Account for retained data separately from temporary reads
+and the encoded frame limit. Validate replies against the request, including pid
+membership, field groups, system data and agreement of details with totals.
+Allow exits and redaction.
+
+Request totals separately from region and descriptor lists. Keep code and data
+totals and descriptor counts public, and `USS` as private as the regions.
+Coordinate the protocol change from version 8 to 9 across client, helper, policy
+and fixed frames. Check parity with detailed reads, version refusal and both
+forced and automatic source selection.
+
 ### Phase 4: pgrep and pkill
 
 #### 4.1 Option parsing (done)
@@ -939,9 +869,9 @@ short options and long options. Reference scenarios cover usage text, error
 messages and exit codes (0 for a match, 1 for no match, 2 for a syntax error, 3
 for a fatal error).
 
-`procps::pgrep::Options::parse` reads the command line into typed options.
-`pkill` first removes the first argument of the form `-<signal>`, as procps-ng's
-`signal_option` does.
+`procps::pgrep::Options::parse` reads the command line into typed options. The
+original port follows procps-ng's `signal_option` and numeric conversions. Task
+4.7 supersedes those rules for actions, namespaces and age.
 
 `clap` checks the syntax, and returns the values grouped by option, not in
 command-line order. procps-ng handles each option as `getopt_long` returns it,
@@ -974,27 +904,16 @@ without `-F` and of `-F` with `-p`, and before the checks of `--quiet` and the
 pattern. An error in reading the pid file therefore comes before the errors of
 those later checks.
 
-Numbers are read as procps-ng reads them. Numeric list elements are read with
-`strict_atol`'s limits. Signal numbers, given as `-<signal>` or with `--signal`,
-are read with a reimplementation of C's `strtol`. A value of `--signal` that
-starts with a digit but is not a signal, and the value of `-O`, are read as
-glibc's `atoi` reads them, which truncates the number to an `int`.
+Numeric list elements are read with `strict_atol`'s limits. The original port
+also follows `atoi` for `-O` and for digit-leading `--signal` values that fail
+signal lookup, and treats a zero conversion of `--ns` as `-r` (task 4.7).
 
-`--cgroup`, `--ns` and `--nslist`, `pkill`'s `-q` and `-m`, and the names of
-Linux signals that Darwin lacks are handled as procps-ng handles them. After
-procps-ng's checks, the parser records the first of these options that is still
-in effect, and the tools refuse it with status 2 where procps-ng would start to
-select processes. procps-ng compiles the pattern there first, so a regex error
-comes before the refusal. `--ns` with a pid that `atoi` reads as 0 is not
-refused, because procps-ng's case for `--ns` then falls through to the case for
-`-r` and uses the argument as the list of run states. `pgrep` accepts `--queue`,
-`--mrelease` and `--echo` and ignores them, as procps-ng does.
-
-A later `--signal` replaces a Linux signal, as it replaces any signal. `pkill`
-applies `-<signal>` before every `--signal`, wherever `-<signal>` appears.
-`pgrep` ignores the signal unless `-H` is given. The names of Darwin's `SIGEMT`
-and `SIGINFO` are signals only as values of `--signal`, because procps-ng on
-Linux reads `pkill -emt` as `-e -m -t`.
+The parser defers unsupported Linux options until after pattern compilation, so
+a regex error comes before the refusal. `pgrep` accepts `--queue`, `--mrelease`
+and `--echo` and ignores them, as procps-ng does. `pgrep` ignores the signal
+unless `-H` is given. The names of Darwin's `SIGEMT` and `SIGINFO` are signals
+only as values of `--signal`, because procps-ng on Linux reads `pkill -emt` as
+`-e -m -t`.
 
 A signal number keeps Darwin's meaning, so `pkill -10` sends Darwin's signal 10,
 `SIGBUS`, whereas on Linux it sends `SIGUSR1`. A user on macOS finds signal
@@ -1007,12 +926,12 @@ numbers with status 2, as they refuse the names of real-time signals.
 `-V` prints `<program> from procps-darwin <version> (procps-ng 4.0.7)`, so the
 output does not claim to be procps-ng.
 
-As in procps-ng, the name that a tool was run as decides its behaviour: `pkill`
-or `lt-pkill` selects `pkill`'s behaviour, and any other name selects `pgrep`'s.
-This project does not implement procps-ng's `pidwait`, which runs under the name
-`pidwait` or `lt-pidwait`. The name is the bytes of `argv[0]` after its last
-`/`. procps-ng's own messages begin with that name, and glibc's getopt messages
-begin with the whole `argv[0]`, both with their bytes unchanged.
+The original port selects `pkill` for `pkill` or `lt-pkill` and `pgrep` for
+other names. Task 7.1 adds `pkill-ng` to the `pkill` names. This project does
+not implement procps-ng's `pidwait`, which runs under the name `pidwait` or
+`lt-pidwait`. The name is the bytes of `argv[0]` after its last `/`. procps-ng's
+own messages begin with that name, and glibc's getopt messages begin with the
+whole `argv[0]`, both with their bytes unchanged.
 
 Standard output is line-buffered on a terminal and fully buffered otherwise, and
 standard error is unbuffered, as in C. When a write to standard output fails,
@@ -1049,13 +968,12 @@ Match by pattern, `-f`, `-i`, `-x`, `-v`, `-u`, `-U`, `-G`, `-g`, `-P`, `-s`,
 `-n`, `-o` and `-A`, excluding the tool's own process.
 
 `procps::pgrep` ports procps-ng's `select_procs`. It takes a single snapshot of
-all processes. The snapshot includes the arguments only for `-f` and `-a`, the
-environment only for `--env`, and the threads only for `-w` and `-r`. `-r` needs
-the threads because they decide the state. The selection applies the filters in
-procps-ng's order, matches the pattern, and keeps one task for `-n` or `-o`,
-with procps-ng's tie-break on the task's ID. Like procps-ng, it compares start
-times, and computes the elapsed time for `-O`, in clock ticks since boot, at 100
-ticks a second.
+all processes. Request arguments only when matching or printing them, the
+environment only for `--env`, threads for `-w` and both threads and usage for
+`-r` (task 2.4). The selection applies the filters in procps-ng's order, matches
+the pattern, and keeps one task for `-n` or `-o`, with procps-ng's tie-break on
+the task's ID. Like procps-ng, it compares start times, and computes the elapsed
+time for `-O`, in clock ticks since boot, at 100 ticks a second.
 
 The pattern is matched against the command name, or with `-f` the command line,
 as procps-ng shows them. `procps-core` ports the escaping of `library/escape.c`,
@@ -1127,8 +1045,8 @@ Tests replace the read and the signal through the `Signaller` trait.
 
 #### 4.5 Unsupported options (done)
 
-`-m`, `-q`, `--cgroup`, `--ns` and `--nslist` exit with status 2 as described
-under compatibility rules. Task 4.1 implements the refusal.
+Reject `pkill`'s `-m` and `-q` and both tools' `--cgroup`, `--ns` and `--nslist`
+with status 2. Task 4.7 closes the `--ns` exception in task 4.1.
 
 #### 4.6 Tests (done)
 
@@ -1141,41 +1059,39 @@ procps-ng. `crates/procps/tests/pgrep.rs` runs both tools against children on
 the live system. The tests select children with `pgrep` by command line,
 environment, process group, parent, session, terminal, age and start order, and
 run `pkill` with a signal and `-e`. The age test also selects launchd by its
-pid. Each child is the test binary itself, running an ignored test with a marker
-argument that no other process uses: the test binary's pid followed by a
-counter. A child that starts children of its own gives them its marker followed
-by a counter. The environment and age tests, and the process group test for
-`-P`, also run a query that must select no process. The process group, session
-and start-order tests check that a query selects some of their children and
-leaves out the others. The process group and session tests start two children in
-one process group or session. A child reports on standard output that it is
-ready. The tests wait for that report, and for the end of a child, with
-`poll(2)` and a deadline, and they do not sleep for a fixed time or poll the
-process table. The only system tool that they start is `sandbox-exec`. The
-`pkill` test starts its child and `pkill` in a sandbox that lets them signal
-only the processes in the sandbox, so a selection bug cannot signal the user's
-other processes. macOS refuses to apply that sandbox under some sandbox
-profiles, including the profile that Nix applies to each build on macOS, even
-with `sandbox = false`. When `sandbox-exec` is refused for that reason in the
-Nix build of the tests, and the test's real group is `nixbld`, the default value
-of Nix's `build-users-group` when Nix runs as root, the test runs `pkill`
-without a sandbox of its own. Nix sends `SIGKILL` to the processes of a build
-user before it starts a build as that user. macOS can also start processes for a
-build user during a build, such as a `distnoted` agent, and a selection bug
-could kill them. The test accepts that, because no person uses a build user's
-account. Otherwise the test sends signal 0 to every process except the test
-binary, its ancestors and its descendants. It ignores the processes that run the
-test binary with a marker of the test run. It also ignores a process that is
-exiting, which includes a zombie. A zombie accepts signal 0 from every process,
-even from a sandbox, and the kernel discards every signal to a process that is
-exiting. In this fallback, the test runs `pkill` without a sandbox of its own
-only if the check finds no other process that accepts the signal. The check does
-not probe the ancestors. When other processes of the user accept the signal, the
-test fails and lists them. Further tests run the fallback in an outer sandbox
-that confines signals, and under which macOS refuses the test's sandbox. They
-run it alone, with an orphaned process of the test run, and with an orphaned
-process of no run. They also check, in a sandbox, that the process that runs
-`pkill` fails before it runs `pkill` when its parent is in its sandbox or when
+pid. Each controlled child has a unique marker argument: the test binary's pid
+followed by a counter. A child that starts children of its own gives them its
+marker followed by a counter. The environment and age tests, and the process
+group test for `-P`, also run a query that must select no process. The process
+group, session and start-order tests check that a query selects some of their
+children and leaves out the others. The process group and session tests start
+two children in one process group or session. Each controlled child reports
+readiness as described in task 5.7. The tests wait for readiness or exit with a
+deadline. The only system tool that they start is `sandbox-exec`. The `pkill`
+test starts its child and `pkill` in a sandbox that lets them signal only the
+processes in the sandbox, so a selection bug cannot signal the user's other
+processes. macOS refuses to apply that sandbox under some sandbox profiles,
+including the profile that Nix applies to each build on macOS, even with
+`sandbox = false`. When `sandbox-exec` is refused for that reason in the Nix
+build of the tests, and the test's real group is `nixbld`, the default value of
+Nix's `build-users-group` when Nix runs as root, the test runs `pkill` without a
+sandbox of its own. Nix sends `SIGKILL` to the processes of a build user before
+it starts a build as that user. macOS can also start processes for a build user
+during a build, such as a `distnoted` agent, and a selection bug could kill
+them. The test accepts that, because no person uses a build user's account.
+Otherwise the test sends signal 0 to every process except the test binary, its
+ancestors and its descendants. It ignores the processes that run the test binary
+with a marker of the test run. It also ignores a process that is exiting, which
+includes a zombie. A zombie accepts signal 0 from every process, even from a
+sandbox, and the kernel discards every signal to a process that is exiting. In
+this fallback, the test runs `pkill` without a sandbox of its own only if the
+check finds no other process that accepts the signal. The check does not probe
+the ancestors. When other processes of the user accept the signal, the test
+fails and lists them. Further tests run the fallback in an outer sandbox that
+confines signals, and under which macOS refuses the test's sandbox. They run it
+alone, with an orphaned process of the test run, and with an orphaned process of
+no run. They also check, in a sandbox, that the process that runs `pkill` fails
+before it runs `pkill` when its parent is in its sandbox or when
 `PROCPS_DARWIN_TEST_CONFINEMENT` is missing or has an unknown value. macOS
 refuses their sandboxes in a Nix build, so they run only outside Nix.
 `nix/checks.nix` sets `PROCPS_DARWIN_TEST_NIX_BUILD` for the tests. A refusal
@@ -1192,6 +1108,21 @@ the environment of an Apple platform binary from every other process, but gives
 the environment of an ad hoc signed program, such as the test binary, to the
 other processes of the same user. `pgrep` has no option that selects by nice
 value, so the nice-value test moves to task 5.8.
+
+#### 4.7 Selection and action corrections (done)
+
+Bind listing or signalling to the validated command. Reject all namespace
+selectors and invalid ages with status 2. Keep `-O 0` and the inclusive
+whole-second threshold. Refuse `pkill --lightweight`, conflicting or ambiguous
+actions and malformed signal numbers. Validate positions using the option table,
+including values, `--` and `POSIXLY_CORRECT`. Keep signal zero as a probe and
+require a positive process target. Preserve help, version and error precedence.
+
+For `pkill`, keep an unknown match distinct from a definite failure through
+conjunction and inversion. Echo only the successful target's own text. Keep
+counts of selections and delivery-dependent status. Check the cases in
+`docs/compatibility.md` with an injected signaller, asserting zero sends on
+rejection. Keep ordinary `pgrep` inversion, `-w` and unrelated parser quirks.
 
 ### Phase 5: ps
 
@@ -1298,11 +1229,11 @@ record, so every row satisfies the selection, as in procps-ng. A process that
 exits between the two snapshots is left out, and so is one whose start time
 shows that another process has taken its pid. Without a sort key, `ps` lists the
 processes in ascending order of pid, as Linux's `/proc` lists them. For `-q`,
-and for a `-p` that procps-ng reads directly, `ps` lists the processes in the
-order of the list, once for each time that the list has a pid, as procps-ng's
-`procps_pids_select` reads them. The default selection and BSD's `T` compare
-each process's terminal with the terminal in the first snapshot's record of `ps`
-itself.
+and for a sole `-p` list read directly (subject to task 5.9), `ps` lists the
+processes in the order of the list, once for each time that the list has a pid,
+as procps-ng's `procps_pids_select` reads them. The default selection and BSD's
+`T` compare each process's terminal with the terminal in the first snapshot's
+record of `ps` itself.
 
 Linux does not show its idle tasks, which have pid 0, in `/proc`, so procps-ng
 never lists a process with pid 0. `ps` leaves out `kernel_task`, which has pid 0
@@ -1378,9 +1309,9 @@ lower than every other value: first in ascending order and last in descending
 order.
 
 The second snapshot contains only the field groups that the columns, the sort
-keys and the selection need: the arguments for `args` and `cmd`, the threads for
-the state, the usage for CPU time, memory sizes and the scheduling columns, the
-regions for `trs`, `drs` and `size`, and the system statistics for `%mem`.
+keys and the selection need. Request arguments for `args` and `cmd`, threads and
+usage for state (task 2.4), usage for CPU time, memory sizes and scheduling,
+region totals for `trs`, `drs` and `size`, and system statistics for `%mem`.
 
 This task implements the specifiers of every predefined format of every
 personality, the identity, terminal, time, memory and scheduling columns, the
@@ -1483,29 +1414,13 @@ that has memory.
 
 `-L`, `-T`, `H`, `m`, `-m`, `--forest`, `-H` and `f`.
 
-`ps` ports the loops of procps-ng's `simple_spew` and `fancy_spew`. `-L`, `-T`
-and `H` give a row for each thread, and `m` and `-m` a row for each process
-followed by a row for each of its threads. In that combined listing, a process's
-row shows `-` in each column that procps-ng's table marks as a thread's, and a
-thread's row shows `-` in each column for the whole process. `simple_spew` sorts
-the tasks of the combined listing by process ID. The sort options are applied in
-`fancy_spew`, which reads the threads only for `H`, so a sorted listing with
-`-L`, `-T`, `m` or `-m` has a row for each process. The rows use the threads of
-`LinuxTask`, which `pgrep -w` uses too. A listing with rows of threads always
-requests the threads group, and a listing of processes requests it when a
-column, a sort key or BSD's `r` needs the state of the threads.
-
-A listing with rows of threads applies the selection to each task, so `-C`
-compares a thread's own name. In the combined listing, the first task of a
-process that the selection selects gives the process's row, and that task and
-the later threads of the process give thread rows without a further check of the
-selection. When that first task is not the main thread, procps-ng 4.0.7 prints
-the process's row again and again, and never finishes the listing. The loop of
-thread rows in `simple_spew` starts at the selected task and compares the task's
-thread ID with its process ID before it moves on. The two differ, so the loop
-ends at once, and the selection checks the same task again. `ps` deliberately
-prints the process's row once and then the thread rows. procps-ng never finishes
-such a listing, so unit tests check this case.
+The original port follows `simple_spew` and `fancy_spew`. `-L`, `-T` and `H`
+give a row for each thread, and `m` and `-m` a process row followed by thread
+rows. A combined listing shows `-` for columns that do not apply to a row.
+Sorting suppresses thread rows except with `H`. A combined listing uses the
+first matching task for the summary and includes later threads without checking
+them. The port avoids procps-ng's loop on a first match other than the main
+thread. Task 5.9 corrects the remaining differences from the manual.
 
 A selection by command name needs the names of the threads, which the identity
 snapshot does not have. When the rows show threads and the selection has `-C`,
@@ -1519,14 +1434,9 @@ zombie has none on Darwin. When the second snapshot read every requested group
 for every process, `ps -L -C zsh -o pid,lwp,trs` walked the memory regions of
 about 1150 processes and took 4.0 seconds in a debug build. It now takes 72 ms.
 
-With rows of threads, repetitions of a pid next to each other in `-q` give one
-listing of the process's threads, because procps-ng's `simple_nexttid` reads the
-threads of a process again only after another process. Another process that
-exists between the repetitions makes procps-ng list the threads again. For a
-list such as `A,X,A`, where X does not exist, procps-ng 4.0.7 crashes with
-`SIGSEGV`: the failed opening of X's `task` directory sets `taskdir` to `NULL`,
-but leaves `taskdir_user` set to A, so the second A calls `readdir(NULL)`. `ps`
-deliberately lists A's threads once, and a unit test checks it.
+The original port coalesces adjacent quick-list repetitions with thread rows and
+avoids procps-ng's crash on a missing pid between repetitions. Task 5.9 keeps
+each occurrence separate.
 
 A thread's row shows its own state, CPU time, scheduling policy and priority, as
 Linux reads them from `/proc/<pid>/task/<tid>`, and `docs/mappings.md` lists
@@ -1566,11 +1476,11 @@ order of Darwin's numbers. procps-ng also makes each mask column at least 27
 cells wide and replaces its flags with `CF_UNLIMITED`, so the column is aligned
 on the left. The new flags no longer say whether a process's row or a thread's
 row shows the column, so with `m` or `-m` and a mask column, procps-ng reports a
-bug, and `ps` reports the same bug. The reference scenarios compare each option
-with procps-ng. The fixtures have no reaped children, so unit tests check the
-cumulative values.
+bug. The original port reproduces the error; task 5.9 removes it. The reference
+scenarios compare each option with procps-ng. The fixtures have no reaped
+children, so unit tests check the cumulative values.
 
-#### 5.7 Test program
+#### 5.7 Test program (done)
 
 A small program for the integration tests to start as a child, so that each
 attribute that a test checks is one that the test sets. The test binary is a
@@ -1605,15 +1515,21 @@ readable, the child's exit (`EVFILT_PROC` with `NOTE_EXIT`) and a deadline
 of them for the terminating NUL, so the socket's path can have at most 103
 bytes. The test returns an error that gives the path when the path is longer.
 
-The tests in `pgrep.rs` and `locale.rs`, and the tests of `darwin-proc`, can
-move to the program in a later change. The reference harness keeps its own
-fixtures, because golden files record the fixtures' command lines and the
-fixtures also run in the Linux container.
+The ordinary `pgrep` and locale tests use the test program. The session and
+signalling fixtures use the same notification protocol with their own typed
+reports. Their outer sandbox permits local socket operations only under a
+private directory for each test. Signal confinement is unchanged. The
+notification test checks that unrelated sockets and a nested sandbox are still
+refused. The reference harness keeps its own fixtures, because golden files
+record the fixtures' command lines and the fixtures also run in the Linux
+container.
 
-#### 5.8 Tests
+#### 5.8 Tests (done)
 
-Reference scenarios for each predefined format and modifier, and integration
-tests that start the test program as a child and check what `ps` reports for it.
+Reference scenarios check predefined formats and modifiers with reproducible
+output. For formats with platform-specific values, task 5.3 uses fixed records
+in unit tests. The integration tests start the test program as a child and check
+what `ps` reports for it.
 
 A test checks the nice value and the number of threads exactly, and stops a
 child with `SIGSTOP` to check its state. It reads its own clock before and after
@@ -1631,14 +1547,29 @@ tick longer or shorter than the true elapsed time. The test computes the bounds
 of `%CPU` from the bounds of both times, with allowances for each truncation and
 for rounding in the output.
 
-dyld and libSystem make a process's RSS vary. The memory test compares the RSS
-of a child that has written N MiB with the RSS of a child that has written none.
-Measurements made when the test is written decide its tolerance.
+The memory test compares the RSS of two children. One writes 32 MiB and the
+other allocates no extra memory. In 20 pairs on arm64 macOS 27 the difference
+exceeded 32 MiB by 0 to 48 KiB. The test allows 256 KiB either way for variation
+in the resident pages of dyld and libSystem.
 
 The tests do not compare `ps` with `/bin/ps`. A comparison with values read
 through `darwin-proc` would compare `darwin-proc` with itself, because `ps`
 reads its values through `darwin-proc`. The tests compare the values that `ps`
 reports with the attributes that the test gave the child.
+
+#### 5.9 Selection and thread display corrections (done)
+
+Keep direct PID reads separate from selection semantics. A sole `-p`, `p` or
+`--pid` list must not hide processes selected by `-A`, `-e` or explicit simple
+selectors. Keep BSD `r` filtering of `-p`. Reject `-q`, `q` and `--quick-pid`
+with other explicit selections, including `r`, with status 1. Expand each listed
+occurrence in order, skipping missing pids. Keep two-pass selection.
+
+Preserve the requested thread display when sorting. For `m` and `-m`, show the
+owning process once per selected group and only matching threads beneath it.
+Sort groups and threads separately by applicable keys, preserving stable ties.
+Keep mask applicability separate from `--signames` layout. Check the fixtures
+and Linux scenarios in `docs/compatibility.md` without changing Linux goldens.
 
 ### Phase 6: top's batch mode
 
@@ -1654,19 +1585,19 @@ refresh, as procps-ng reads `/proc`. It reads once before the first frame and
 waits 200 milliseconds, so that the first frame has deltas, as procps-ng does.
 The first read asks only for the times, the faults and the system statistics,
 which the deltas need, so a field such as `CODE` does not make `top` walk the
-memory regions twice. The history is keyed by each task's ID, as procps-ng keys
-it, and keeps threads apart from processes, because a Darwin thread's ID is not
-a pid. As in procps-ng, a task that the previous refresh did not see counts all
-its ticks, and none of its faults. `%CPU` divides a task's ticks by the seconds
-since the previous refresh, measured with the snapshots' time since boot, and in
-Solaris mode also by the number of processors. procps-ng reads `/proc/meminfo`
-again only when three seconds have passed by the wall clock since it last read
-it. `top` reads the memory and swap figures in every snapshot, and updates the
-figures that the frames show only every three seconds, so the frames show the
-same values as procps-ng's. Reading the figures takes about 4 microseconds,
-which does not justify a separate request to the helper. procps-ng 4.0.7's `top`
-has no I/O deltas, so `top` has none either. The tests replace the source and
-the waits, so they need no sleeps.
+memory regions twice. The original history uses numeric task IDs, separating
+threads from processes. Task 6.5 distinguishes new tasks from missed readings.
+
+`%CPU` divides a task's ticks by the seconds since the previous refresh,
+measured with the snapshots' time since boot, and in Solaris mode also by the
+number of processors. procps-ng reads `/proc/meminfo` again only when three
+seconds have passed by the wall clock since it last read it. `top` reads the
+memory and swap figures in every snapshot, and updates the figures that the
+frames show only every three seconds, so the frames show the same values as
+procps-ng's. Reading the figures takes about 4 microseconds, which does not
+justify a separate request to the helper. procps-ng 4.0.7's `top` has no I/O
+deltas, so `top` has none either. The tests replace the source and the waits, so
+they need no sleeps.
 
 #### 6.2 Summary area (done)
 
@@ -1791,25 +1722,40 @@ those, the summary area, the fields, the user filters of `-u` and `-U`, which
 cannot select only the scenario's processes, and whole frames against
 `FixtureSource`. An integration test checks that batch mode ignores `SIGHUP`.
 
-### Phase 7: installation and the documentation of `ps`
+#### 6.5 Sampling corrections (done)
 
-`ps`, `pgrep` and `pkill` are complete, and `top` has its batch mode, so this
-phase comes before interactive `top`. The tools can then be in daily use while
-phase 8 is written.
+Key history by pid and full start time for processes, and by owner identity and
+Darwin thread ID for threads. Keep the first-observation rule of all ticks and
+no faults for a new generation. Track CPU, major faults and minor faults
+independently. After a missing reading or a missed refresh of a known task, show
+`-` until the next consecutive pair for that counter. Bound the history. Apply a
+thread-count CPU cap only for a positive count. Check state counts at narrow
+widths and resolve a zombie's `SID` from group peers outside `-p` with
+identity-only reads, without adding tasks to the frame.
+
+### Phase 7: installation and release documentation
 
 #### 7.1 Installation
 
-The flake has a package, which installs only the programs in its list, and an
-app for each tool. Its nix-darwin module, `darwinModules.default`, has a
-`services.procps-helperd.enable` option that runs the helper with launchd. This
-task adds an overlay, and an option in the nix-darwin module that installs the
-tools.
+Build the four tools and helper once. Make suffixed names the flake default,
+provide a separate plain package and an overlay, and offer disabled, suffixed
+and plain tool installation in nix-darwin. Keep `services.procps-helperd.enable`
+independent and opt-in. Retain `procps-helperd` in both packages, but neither
+the harness nor the test child. Keep Cargo binary names and flake app keys.
 
-#### 7.2 Documentation of `ps`
+Before installing aliases, test that `pkill-ng` selects `pkill` and `pgrep-ng`
+selects `pgrep`, retaining the original `argv[0]` for diagnostics. Check both
+packages, app paths, module choices and command resolution without signalling.
+Test helper activation, use, idle exit, mismatch, upgrade and removal only on a
+separately authorised isolated macOS installation.
 
-A man page for `ps`, adapted from procps-ng's, with a section on the differences
-from Linux. A README that covers installation, the helper and its access policy,
-`ps`, and a summary of `docs/mappings.md`.
+#### 7.2 Documentation (done)
+
+Cover both spellings, migration from plain names, `PATH` scope, the Apple paths,
+batch-only `top`, the optional helper and the approved differences in the
+README, release notes and man pages. Adapt the manuals from procps-ng's,
+retaining provenance. Document the procedure for updating procps-ng, glibc,
+character tables, notices, scenarios and golden files.
 
 Recordings made with `vhs` show `ps` in the README. Each recording has a `.tape`
 file, and a `just` recipe regenerates every recording. The recordings show
@@ -1826,8 +1772,10 @@ with `W`, in procps-ng's `toprc` format.
 
 #### 8.1 Terminal
 
-Terminal setup and restoration, resizing, the refresh loop and its delay (`d`,
-`s`), help (`h`, `?`) and quit (`q`).
+First bound interactive helper waits and retry backoff without changing batch
+timeouts. Test responsiveness and recovery of deltas with a controlled clock.
+Then add terminal setup and restoration, resizing, the refresh loop and its
+delay (`d`, `s`), help (`h`, `?`) and quit (`q`).
 
 #### 8.2 Configuration
 
@@ -1867,11 +1815,9 @@ Locate (`L`, `&`) and inspect (`Y`).
 
 `-s` and the system-wide secure-mode configuration in `/etc/toprc`.
 
-### Phase 9: the documentation of `pgrep`, `pkill` and `top`
+### Phase 9: interactive documentation
 
-Man pages for `pgrep`, `pkill` and `top`, adapted from procps-ng's, each with a
-section on the differences from Linux, and a section of the README for each
-tool.
+Extend `top`'s man page and README examples to cover the interactive commands.
 
 ## Testing
 
@@ -1896,7 +1842,7 @@ tool.
   Under `(deny process-info*) (allow process-info* (target self))`, our `ps -e`
   still listed every process with its parent pid and command name. Each test
   therefore selects its own processes by pid, session or process group. Output
-  that covers the whole process table needs `FixtureSource` or masking.
+  that covers the whole process table needs `FixtureSource`.
 
 ## Risks and open questions
 
@@ -1913,8 +1859,9 @@ tool.
   longer than `top`'s default refresh interval of 1.5 seconds (task 1.5). `top`
   walks regions only when it shows or sorts by `CODE`, `DATA` or `USS`, and
   those fields may need a slower refresh or a cache.
-- A pid can be reused between enumeration and a later read. Records compare
-  start times to detect this; the tools then treat the process as exited.
+- A pid can be reused between enumeration and a later read. Task 2.4 extends
+  start-time checks to individual snapshots. A pid can still be reused between
+  `pkill`'s last local check and `kill(2)`.
 
 ## Appendix: ps format specifiers by data source
 

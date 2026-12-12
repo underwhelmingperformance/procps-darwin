@@ -31,6 +31,10 @@ reuse:
 harness-generate *ARGS:
     scripts/harness-generate "$@"
 
+record-ps:
+    cargo build --locked -p procps --bin ps --bin procps-test-child
+    scripts/record-ps
+
 helper-plist:
     install -m 644 "$(nix build --no-link --print-out-paths .#helper-plist)" \
       packaging/launchd/io.github.underwhelmingperformance.procps-helperd.plist

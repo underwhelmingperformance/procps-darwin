@@ -1,0 +1,279 @@
+.\" SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+.\"
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\"
+.\" Original description of procps-darwin's batch implementation.
+.\" Interface reference: procps-ng v4.0.7 man/top.1 (Jim Warner, 2002-2026).
+.\" Its notice does not specify a GPL version. No upstream text is copied.
+.Dd December 12, 2026
+.Dt TOP 1
+.Os
+.Sh NAME
+.Nm top ,
+.Nm top-ng
+.Nd sample macOS process and system activity in procps-ng batch format
+.Sh SYNOPSIS
+.Nm top
+.Fl b
+.Op Ar option ...
+.Nm top-ng
+.Fl b
+.Op Ar option ...
+.Nm top
+.Fl h | O | V
+.Nm top-ng
+.Fl h | O | V
+.Sh DESCRIPTION
+.Nm top
+writes successive reports, called frames, to standard output.
+Each frame contains system statistics, task counts and a table of tasks.
+.Sy Only batch mode is available.
+Use
+.Fl b Fl n Cm 1
+for a single report.
+Without
+.Fl b ,
+only help, the field list and version work.
+There are no interactive commands and no
+.Pa toprc
+files are read.
+.Pp
+The procps-darwin default package installs
+.Nm top-ng .
+Update scripts to use this name or put the plain package's bin directory
+first in
+.Ev PATH
+for the script only.
+Both spellings use procps-ng 4.0.7 options and layout.
+Apple's
+.Pa /usr/bin/top
+uses different options, including
+.Fl l
+for logging instead of
+.Fl b .
+.Sh OPTIONS
+.Ss Sampling
+.Bl -tag -width Ds
+.It Fl b , Fl Fl batch-mode
+Print frames until interrupted or the iteration count is reached.
+.It Fl n , Fl Fl iterations Ar count
+Stop after this many frames, at least one.
+This does not limit the number of task rows.
+.It Fl d , Fl Fl delay Ar seconds
+Wait between frames, by default 1.5 seconds.
+Zero and fractional seconds are allowed.
+Collecting and printing the next frame takes additional time.
+.It Fl s , Fl Fl secure-mode
+Disallow a delay set with
+.Fl d .
+This does not change access to process data.
+.It Fl A , Fl Fl apply-defaults
+Request built-in settings.
+No other command-line argument is allowed.
+Used alone it does not enable batch mode.
+Omit it for normal batch use: the defaults already apply.
+.El
+.Ss Selection
+Use at most one of the PID, effective user and any user filters.
+.Bl -tag -width Ds
+.It Fl p , Fl Fl pid Ar list
+Sample only these processes, including for the task counts.
+Give up to 20 PIDs separated by commas or repeat the option.
+Zero selects
+.Nm top
+itself, never Darwin's
+.Li kernel_task ,
+which is always omitted.
+.It Fl u , Fl Fl filter-only-euser Ar user
+Show rows with this effective user name or numeric ID.
+Prefix the user with a quoted
+.Sq \&!
+to exclude it.
+.It Fl U , Fl Fl filter-any-user Ar user
+As above, but test the real, effective and saved user IDs.
+Neither user filter changes the summary counts.
+.It Fl H , Fl Fl threads-show
+Count and list threads rather than processes.
+.Fl p
+still takes process IDs.
+The PID column can contain a 64-bit Darwin thread ID, sometimes truncated
+with a plus sign.
+If threads are unavailable the process contributes a single row with its PID.
+Do not use these mixed identifiers for signalling.
+.It Fl i , Fl Fl idle-toggle
+Toggle between showing all rows (the default) and only those that
+accumulated CPU ticks in the interval.
+.El
+.Ss Display
+.Bl -tag -width Ds
+.It Fl o , Fl Fl sort-override Ar field
+Replace the default process tree with a flat list sorted by this field.
+Use its exact, case-sensitive name from
+.Fl O .
+Prefix it with
+.Sq +
+for high to low (the default) or
+.Sq -
+for low to high, the opposite of
+.Nm ps Fl Fl sort .
+Sorting by a hidden field does not add it to the display.
+.It Fl c , Fl Fl cmdline-toggle
+Toggle between command lines (the default) and short command names.
+When arguments cannot be read, a bracketed name takes their place.
+.It Fl S , Fl Fl accum-time-toggle
+Toggle inclusion of reaped children's CPU time in the accumulated time.
+In thread mode each thread adds its process's child times.
+.It Fl 1 , Fl Fl single-cpu-toggle
+Toggle between separate processor readings (the default) and a combined
+CPU summary.
+.It Fl E , Fl Fl scale-summary-mem Ar unit
+Choose the summary memory unit:
+.Cm k , m , g , t , p
+or
+.Cm e
+for KiB through EiB.
+The default is GiB.
+.It Fl e , Fl Fl scale-task-mem Ar unit
+Choose the starting unit for task sizes, from
+.Cm k
+through
+.Cm p .
+The default is MiB.
+.It Fl w , Fl Fl width Op Ar columns
+Set the width to between 3 and 512 columns.
+With no number, use
+.Ev COLUMNS
+or 512 and honour
+.Ev LINES .
+Otherwise the number of rows is unlimited.
+.It Fl O , Fl Fl list-fields
+List all sort field names, including Darwin extensions, and exit.
+.It Fl h , Fl Fl help
+Print help and exit.
+.It Fl V , Fl Fl version
+Print the version and exit.
+.El
+.Sh READING A FRAME
+The summary reports uptime including sleep, login sessions and load averages,
+then task states, processor use and memory.
+A task with unknown state counts as sleeping but shows a dash in its state
+column.
+Darwin includes niced work in user time and has no separate Linux I/O wait,
+interrupt or stolen time counters.
+Their contributions are zero.
+Batch output renders the summary's block graphs as spaces.
+.Pp
+Available memory approximates free, file-backed and purgeable pages.
+The cache estimate uses file-backed and purgeable pages.
+Used memory is the total minus the available estimate.
+Swap totals come from Darwin's system swap usage.
+Summary memory figures update at three-second intervals even with a shorter
+delay between frames.
+.Ss Task columns
+The table normally shows PID, USER, priority (PR), nice value (NI), virtual
+and resident sizes (VIRT and RES), %CPU, %MEM, accumulated time (TIME+),
+state (S) and COMMAND.
+Narrow output can omit columns or cut their contents.
+Virtual size includes address space reservations; %MEM compares resident
+size with installed memory.
+The state letters are R (running), S (sleeping), D (uninterruptible wait),
+T (stopped), t (tracing stop) and Z (zombie).
+.Pp
+%CPU measures CPU time since the preceding sample, not the lifetime average
+shown by
+.Nm ps .
+One fully occupied processor is 100%; a process can exceed this.
+An initial sample and a 200 ms pause precede the first visible frame.
+A new task contributes all its CPU ticks but no initial fault changes.
+A reused PID with a different start time denotes a new task.
+After a gap in a known task's counter, allow for a dash until two consecutive
+readings are available again.
+.Ss Other sort fields
+Unavailable values normally appear as a dash, not zero.
+In particular, Darwin has no proportional set size (PSS), shared total
+(SHR), last processor (P) or Linux control groups (CGROUPS).
+The per-task SWAP estimate counts compressed memory, including pages
+still in RAM, not just memory written to disk.
+Sorting by CODE, DATA or USS can be slow because it requires a walk
+of memory regions.
+.Pp
+These Darwin fields are available for sorting with
+.Fl o :
+.Bl -tag -width MAXFOOT -compact
+.It Cm ARCH
+.Cm arm64
+or, under Rosetta,
+.Cm x86_64 .
+.It Cm CSW
+Context switches.
+.It Cm CYCLES
+CPU cycles.
+.It Cm ENERGY
+Energy used in millijoules.
+.It Cm FOOT
+Physical footprint, as in Activity Monitor.
+.It Cm INSTRS
+Instructions retired.
+.It Cm MAXFOOT
+Peak physical footprint since start.
+.El
+.Pp
+.Cm RSlk
+uses Darwin's wired memory.
+To print selected fields rather than just sort by them, use
+.Nm ps-ng Fl o
+with the corresponding column names.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev COLUMNS , Ev LINES
+Without
+.Fl w ,
+use the terminal width when available, otherwise
+.Ev COLUMNS
+or 80.
+Only
+.Fl w
+without a number uses the row limit in
+.Ev LINES .
+.It Ev PROCPS_DARWIN_SOURCE
+Set to
+.Cm local
+for direct reads or
+.Cm helper
+to require the optional read-only
+.Nm procps-helperd .
+By default root reads locally; other users try the helper if its socket
+exists and fall back to local reads on failure.
+Other users' CPU, memory, thread and command-line data can then disappear.
+A temporary failure allows another attempt on the next refresh, but a
+protocol mismatch switches to local reads for the rest of the run.
+.El
+.Sh EXIT STATUS
+Exit 0 after successful reporting or an information request.
+Errors, including attempts to start interactive mode, give status 1.
+.Sh EXAMPLES
+Capture three frames with a one-second delay, busiest tasks first:
+.Bd -literal -offset indent
+top-ng -b -n 3 -d 1 -o %CPU -w 160
+.Ed
+.Pp
+Inspect the calling shell's threads in increasing ID order:
+.Bd -literal -offset indent
+top-ng -b -n 1 -H -p "$$" -o -PID
+.Ed
+.Pp
+List sort fields, then order this user's processes by decreasing physical
+footprint and show short names:
+.Bd -literal -offset indent
+top-ng -O
+top-ng -b -n 1 -u "$(id -u)" -o FOOT -c
+.Ed
+.Sh SEE ALSO
+.Bl -tag -width "pgrep-ng, pgrep" -compact
+.It Nm pgrep-ng , Nm pgrep
+Find processes by pattern.
+.It Nm pkill-ng , Nm pkill
+Signal matching processes.
+.It Nm ps-ng , Nm ps
+List processes with a choice of columns.
+.El

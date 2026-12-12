@@ -45,6 +45,7 @@ SPDX-License-Identifier = "LGPL-2.1-or-later"
 path = [
   "Cargo.lock",
   "crates/procps-harness/golden/**",
+  "docs/recordings/ps.gif",
   "flake.lock",
   "nix/wrapscallion/sources.json",
   "packaging/launchd/*.plist",

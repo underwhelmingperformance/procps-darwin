@@ -1,0 +1,253 @@
+.\" SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+.\" SPDX-FileCopyrightText: 2004-2025 Craig Small <csmall@dropbear.xyz>
+.\" SPDX-FileCopyrightText: 2013-2024 Jim Warner <james.warner@comcast.net>
+.\" SPDX-FileCopyrightText: 2011-2012 Sami Kerola <kerolasa@iki.fi>
+.\" SPDX-FileCopyrightText: 2002-2004 Albert Cahalan
+.\" SPDX-FileCopyrightText: 2000 Kjetil Torgrim Homme
+.\"
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\"
+.\" Adapted from procps-ng v4.0.7 man/pgrep.1 (GPL-2.0-or-later).
+.Dd December 12, 2026
+.Dt PGREP 1
+.Os
+.Sh NAME
+.Nm pgrep ,
+.Nm pgrep-ng
+.Nd find macOS processes or threads by name and other attributes
+.Sh SYNOPSIS
+.Nm pgrep
+.Op Ar option ...
+.Op Ar pattern
+.Nm pgrep-ng
+.Op Ar option ...
+.Op Ar pattern
+.Sh DESCRIPTION
+.Nm pgrep
+prints matching process IDs, one per line.
+It never lists itself or PID 0
+.Pq Li kernel_task .
+Supply one extended regular expression, at least one selection criterion,
+or both.
+Different criteria must all match.
+Within a comma-separated list any entry suffices.
+For example,
+.Fl u Ar user Fl x Cm zsh
+finds shells named zsh belonging to that effective user.
+.Pp
+The default procps-darwin package installs
+.Nm pgrep-ng .
+Update scripts to use that spelling or put the plain package's bin
+directory first in
+.Ev PATH
+for the script only.
+Both names use procps-ng 4.0.7 syntax.
+Unlike Apple's
+.Pa /usr/bin/pgrep ,
+this command accepts only one pattern, includes ancestors by default and uses
+.Fl a
+to print arguments.
+.Sh MATCHING
+The pattern matches any part of the short command name by default.
+Quote shell metacharacters and use
+.Fl Fl
+before a pattern starting with a dash.
+Names use the first 15 bytes of the Darwin command name.
+For a script this can be the interpreter, and for a symbolic link the
+resolved executable.
+.Bl -tag -width Ds
+.It Fl f , Fl Fl full
+Search the command line, with arguments joined by spaces.
+This changes matching, not the output.
+Missing arguments give a bracketed name such as
+.Li [zsh] ,
+followed by
+.Li <defunct>
+for a zombie.
+The pattern is tested against this fallback too.
+.It Fl x , Fl Fl exact
+Match the whole name or, with
+.Fl f ,
+the whole command line.
+The pattern is still a regular expression.
+.It Fl i , Fl Fl ignore-case
+Ignore case.
+Repeating this option displays help.
+.It Fl A , Fl Fl ignore-ancestors
+Exclude ancestors before matching.
+In thread mode only their main threads are excluded.
+This is not a selection criterion on its own.
+.It Fl v , Fl Fl inverse
+Invert the combined test, not just the pattern.
+An unreadable attribute can turn into a match here, unlike an unknown
+result in
+.Nm pkill Fl Fl inverse .
+.It Fl n , Fl Fl newest
+Keep only the newest match.
+.It Fl o , Fl Fl oldest
+Keep only the oldest match.
+Start times are compared in 10 ms ticks.
+Ties favour the highest ID for newest and the lowest for oldest.
+Use at most one of
+.Fl n , Fl o
+and
+.Fl v .
+.It Fl O , Fl Fl older Ar seconds
+Match an age of at least this many whole seconds.
+Use decimal digits only, from 0 to 2147483647.
+Zero counts as a criterion and imposes no age restriction.
+.El
+.Sh SELECTION
+.Bl -tag -width Ds
+.It Fl p , Fl Fl pid Ar list
+Match PIDs, including in thread mode where these are the owners' PIDs.
+.It Fl P , Fl Fl parent Ar list
+Match direct children of the given PIDs.
+.It Fl F , Fl Fl pidfile Ar file
+Read a single PID from the beginning of the file or from standard input for
+.Sq - .
+Do not combine with
+.Fl p .
+.It Fl L , Fl Fl logpidfile
+Require another process to hold a lock on the file given to
+.Fl F .
+.It Fl g , Fl Fl pgroup Ar list
+Match process group IDs; 0 means the caller's group.
+.It Fl s , Fl Fl session Ar list
+Match session IDs; 0 means the caller's session.
+.It Fl t , Fl Fl terminal Ar list
+Match controlling terminals by name without
+.Pa /dev/ ,
+for example
+.Cm ttys001 .
+Use a quoted
+.Sq \&?
+for no terminal.
+.It Fl u , Fl Fl euid Ar list
+Match effective users by name or ID.
+.It Fl U , Fl Fl uid Ar list
+Match real users by name or ID.
+.It Fl G , Fl Fl group Ar list
+Match real groups by name or ID.
+.It Fl r , Fl Fl runstates Ar states
+Match any listed state letter: R (running), S (sleeping), D (uninterruptible
+wait), T (stopped), t (tracing stop) or Z (zombie).
+An unknown state matches none of them.
+.It Fl Fl env Ar list
+Match any listed environment entry.
+Use a variable name for any value or
+.Ar name Ns = Ns Ar value
+for an exact match.
+macOS can withhold the environment even for the caller's own processes,
+notably Apple platform binaries.
+.It Fl H , Fl Fl require-handler
+Match processes that have installed a handler for the chosen signal.
+.It Fl Fl signal Ar signal
+Choose the signal for
+.Fl H
+by name or Darwin number, default TERM.
+Without
+.Fl H
+this does not filter the results.
+.Nm pgrep
+never sends a signal.
+.El
+.Pp
+Linux control group and namespace selection
+.Pq Fl Fl cgroup , Fl Fl ns , Fl Fl nslist
+is unsupported, even for namespace PID 0.
+.Sh OUTPUT
+.Bl -tag -width Ds
+.It Fl l , Fl Fl list-name
+Append the short name to each ID.
+.It Fl a , Fl Fl list-full
+Append the command line instead.
+.It Fl Q , Fl Fl shell-quote
+Quote names or individual arguments for the shell.
+This does not enable
+.Fl l
+or
+.Fl a .
+With
+.Fl a Fl Q ,
+unreadable arguments print as a dash.
+Text after the ID can be truncated at 131071 bytes.
+.It Fl d , Fl Fl delimiter Ar string
+Separate matches with this string and end the last with a newline.
+.It Fl c , Fl Fl count
+Print only the number of matches, including zero.
+This takes precedence over
+.Fl Fl quiet .
+.It Fl Fl quiet
+Suppress the listing; use the exit status to test for a match.
+Incompatible with
+.Fl a
+and
+.Fl l .
+.It Fl w , Fl Fl lightweight
+Match and list threads instead of processes.
+The thread with the lowest ID takes the process name, as do unnamed threads.
+Age and start order use the owning process's start time.
+If no threads can be read, the process contributes one task with its PID.
+.Sy Never pass these results to a signalling command.
+A Darwin thread ID is a 64-bit number that can equal an unrelated PID.
+.It Fl h , Fl Fl help
+Print help and exit.
+.It Fl V , Fl Fl version
+Print the version and exit.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev POSIXLY_CORRECT
+If set, end option processing at the first operand.
+.It Ev LC_ALL , Ev LC_CTYPE , Ev LANG
+Affect character handling.
+The regular expression syntax is glibc's, but character classes, ranges
+and case comparisons outside the C locale can differ from Linux.
+.It Ev PROCPS_DARWIN_SOURCE
+Set to
+.Cm local
+for direct reads or
+.Cm helper
+to require the optional read-only
+.Nm procps-helperd .
+By default root reads locally; other users try the helper if its socket
+exists and fall back to local reads on failure.
+This can change which command lines, states and threads are visible.
+The helper restricts access to environments.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width 2n -compact
+.It 0
+At least one match, or a successful help or version request.
+.It 1
+No match, a PID file failure, conflicting PID sources or an output error.
+.It 2
+Invalid syntax, pattern or age, or an unsupported selector.
+.It 3
+A fatal error choosing or reading the process source.
+.El
+.Sh EXAMPLES
+Show the command lines of this user's zsh processes in this session:
+.Bd -literal -offset indent
+pgrep-ng -a -s 0 -u "$(id -u)" -x zsh
+.Ed
+.Pp
+Find a script by its arguments without matching the invoking shell:
+.Bd -literal -offset indent
+pgrep-ng -Af '(^|/| )report[.]sh( |$)'
+.Ed
+.Pp
+Count threads belonging to the calling shell:
+.Bd -literal -offset indent
+pgrep-ng -wc -p "$$"
+.Ed
+.Sh SEE ALSO
+.Bl -tag -width "pkill-ng, pkill" -compact
+.It Nm pkill-ng , Nm pkill
+Signal matching processes.
+.It Nm ps-ng , Nm ps
+List processes with a choice of columns.
+.It Nm top-ng , Nm top
+Monitor activity in batch mode.
+.El

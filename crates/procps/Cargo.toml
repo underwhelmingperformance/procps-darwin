@@ -28,6 +28,11 @@ rstest.workspace = true
 rustix = { workspace = true, features = ["pty"] }
 tempfile.workspace = true
 
+# Rustdoc writes both this driver and its library to procps_test_child/.
+[[bin]]
+name = "procps-test-child"
+doc = false
+
 # The reference test has its own `main`, so that its binary can also run as the
 # harness's session leader and fixture processes.
 [[test]]
@@ -40,6 +45,7 @@ clap.workspace = true
 darwin-proc.workspace = true
 libc.workspace = true
 procps-core.workspace = true
+procps-test-child.workspace = true
 rustix = { workspace = true, features = ["fs", "param", "termios"] }
 thiserror.workspace = true
 tracing.workspace = true
