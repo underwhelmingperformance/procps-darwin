@@ -76,7 +76,7 @@ pub(crate) enum Graph {
         not(test),
         expect(
             dead_code,
-            reason = "toprc and the interactive t and m commands select bars, in tasks 6.5 and 6.6"
+            reason = "toprc and the interactive t and m commands select bars, in tasks 8.2 and 8.5"
         )
     )]
     Bars,
