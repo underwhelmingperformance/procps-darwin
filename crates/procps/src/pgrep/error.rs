@@ -34,6 +34,8 @@ pub enum LinuxOption {
     Ns,
     /// `--nslist`.
     Nslist,
+    /// `pkill` cannot address Darwin thread IDs as processes.
+    Lightweight,
     /// `pkill`'s `-q` or `--queue`.
     Queue,
     /// `pkill`'s `-m` or `--mrelease`.
@@ -49,6 +51,7 @@ impl LinuxOption {
             Self::Cgroup => "--cgroup is not supported on macOS",
             Self::Ns => "--ns is not supported on macOS",
             Self::Nslist => "--nslist is not supported on macOS",
+            Self::Lightweight => "--lightweight is not supported on macOS",
             Self::Queue => "-q, --queue is not supported on macOS",
             Self::Mrelease => "-m, --mrelease is not supported on macOS",
             Self::Signal(LinuxSignal::Power) => "SIGPWR is not supported on macOS",
@@ -61,12 +64,13 @@ impl LinuxOption {
 /// An error that ends `pgrep` or `pkill`.
 ///
 /// Each variant has procps-ng's message and exit status, except that
-/// [`PgrepError::Unsupported`], [`PgrepError::Choice`] and
-/// [`PgrepError::Source`] have this project's own messages. The errors in
-/// reading the pid file, `-F` together with `-p`, and failed writes exit with
-/// status 1. [`PgrepError::Choice`] and [`PgrepError::Source`] are fatal
-/// errors, which exit with status 3, and every other variant exits with status
-/// 2.
+/// [`PgrepError::InvalidAge`], [`PgrepError::AmbiguousSignal`],
+/// [`PgrepError::MultipleSignals`], [`PgrepError::Unsupported`],
+/// [`PgrepError::Choice`] and [`PgrepError::Source`] have this project's own
+/// messages. The errors in reading the pid file, `-F` together with `-p`, and
+/// failed writes exit with status 1. [`PgrepError::Choice`] and
+/// [`PgrepError::Source`] are fatal errors, which exit with status 3, and every
+/// other variant exits with status 2.
 ///
 /// [`PgrepError::Usage`], [`PgrepError::UnknownNamespace`] and a failed write
 /// to standard error have a message only for `Display`, because procps-ng
@@ -99,6 +103,12 @@ pub enum PgrepError {
     UnknownNamespace,
     /// The value of `--signal` is not a signal.
     UnknownSignal(OsString),
+    /// A signal-looking argument could change the action or its targets.
+    AmbiguousSignal(OsString),
+    /// More than one action was specified.
+    MultipleSignals,
+    /// `-O` did not give a non-negative decimal age in range.
+    InvalidAge(OsString),
     /// A list contains only commas.
     EmptyList,
     /// A list of numbers has an element that is not a number.
@@ -196,9 +206,12 @@ impl PgrepError {
             | Self::QuietAndListFull
             | Self::QuietAndListName
             | Self::TwoPatterns
+            | Self::AmbiguousSignal(_)
+            | Self::MultipleSignals
             | Self::NoCriteria
             | Self::Unsupported(_) => Shape::WithHelpHint,
-            Self::NotANumber(_)
+            Self::InvalidAge(_)
+            | Self::NotANumber(_)
             | Self::UnknownUser(_)
             | Self::UnknownGroup(_)
             | Self::InvalidProcessGroup(_)
@@ -223,6 +236,9 @@ impl PgrepError {
             Self::UnknownNamespace => text("invalid namespace"),
             Self::UnknownSignal(value) => [b"Unknown signal \"", value.as_bytes(), b"\"."].concat(),
             Self::EmptyList => text("invalid empty list"),
+            Self::InvalidAge(value) => with_value(b"invalid age: ", value),
+            Self::AmbiguousSignal(value) => with_value(b"ambiguous signal argument: ", value),
+            Self::MultipleSignals => text("only one signal can be provided"),
             Self::NotANumber(value) => with_value(b"not a number: ", value),
             Self::UnknownUser(value) => with_value(b"invalid user name: ", value),
             Self::UnknownGroup(value) => with_value(b"invalid group name: ", value),

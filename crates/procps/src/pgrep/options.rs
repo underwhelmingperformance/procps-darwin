@@ -13,12 +13,12 @@
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
 
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
-use darwin_proc::{CaseFolding, Gid, Locale, Uid};
+use darwin_proc::{CaseFolding, Gid, Locale, Pid, Regex, Uid};
 
 use crate::{
     c_number::atoi,
@@ -29,17 +29,17 @@ use crate::{
         pidfile,
         table::{FlagId, OPTIONS, OptionId, Takes, ValueId},
     },
-    signal::{self, Form, LinuxSignal, Lookup},
+    signal::{self, ActionSignal, Form, Lookup},
 };
 
 /// The namespaces that procps-ng's `--nslist` accepts.
 const NAMESPACES: [&str; 8] = ["cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"];
 
 /// What the command line asks the tool to do.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum Command {
     /// Print the usage text on standard output and exit with status 0.
-    Help,
+    Help(Mode),
     /// Print the version and exit with status 0.
     Version,
     /// Select processes as the [`Options`] describe.
@@ -52,6 +52,8 @@ pub(crate) enum Pick {
     /// Every process that matches.
     #[default]
     All,
+    /// The complement of the conjunction (`-v`).
+    Inverse,
     /// Only the process that started most recently (`-n`).
     Newest,
     /// Only the process that started least recently (`-o`).
@@ -79,46 +81,76 @@ pub(crate) struct Matching {
     pub(crate) exact: bool,
 }
 
+/// An accepted number outside the Darwin type's range is still a filter,
+/// but cannot match any record. In particular it must not wrap to a valid ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Id<T> {
+    Value(T),
+    OutOfRange(i64),
+}
+
+impl<T> Id<T> {
+    fn checked<U: TryFrom<i64>>(number: i64, convert: impl FnOnce(U) -> T) -> Self {
+        U::try_from(number).map_or(Self::OutOfRange(number), |id| Self::Value(convert(id)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ProcessGroup(pub(super) Pid);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Session(pub(super) Pid);
+
 /// The criteria other than the pattern. Each list keeps the values in the
 /// order of the command line, and a later occurrence of an option replaces the
 /// list of an earlier one, as in procps-ng.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Filters {
     /// `-G`: real group IDs.
-    pub(crate) real_groups: Option<Vec<i64>>,
+    pub(super) real_groups: Option<Vec<Id<Gid>>>,
     /// `-p`, or the pid from the pid file of `-F`: process IDs.
-    pub(crate) pids: Option<Vec<i64>>,
+    pub(super) pids: Option<Vec<Id<Pid>>>,
     /// `-P`: parent process IDs.
-    pub(crate) parents: Option<Vec<i64>>,
+    pub(super) parents: Option<Vec<Id<Pid>>>,
     /// `-U`: real user IDs.
-    pub(crate) real_users: Option<Vec<i64>>,
+    pub(super) real_users: Option<Vec<Id<Uid>>>,
     /// `-u`: effective user IDs.
-    pub(crate) effective_users: Option<Vec<i64>>,
+    pub(super) effective_users: Option<Vec<Id<Uid>>>,
     /// `-g`: process group IDs, with 0 replaced by the tool's own process
     /// group.
-    pub(crate) process_groups: Option<Vec<i64>>,
+    pub(super) process_groups: Option<Vec<Id<ProcessGroup>>>,
     /// `-s`: session IDs, with 0 replaced by the tool's own session.
-    pub(crate) sessions: Option<Vec<i64>>,
+    pub(super) sessions: Option<Vec<Id<Session>>>,
     /// `-t`: terminal names.
     pub(crate) terminals: Option<Vec<OsString>>,
     /// `--env`: `NAME` or `NAME=value` entries.
     pub(crate) environment: Option<Vec<OsString>>,
     /// `-r`: the process states to select.
     pub(crate) states: Option<OsString>,
-    /// `-O`: the age in seconds that a process must reach. procps-ng ignores
-    /// an age of 0, so the field is `None` for it.
-    pub(crate) older: Option<libc::c_int>,
-    /// `-H`: select only processes that catch the signal.
-    pub(crate) require_handler: bool,
+    /// `-O`: inclusive age in whole seconds, including an explicit zero.
+    pub(super) older: Option<u32>,
     /// `-A`: leave out the tool's ancestors.
     pub(crate) ignore_ancestors: bool,
 }
 
-/// What `pgrep` prints for each task, as `-l` and `-a` decide. For a task that
-/// it signals, `pkill -e` prints procps-ng's output buffer: a name with `Ids`
-/// and `Names`, and a command line with `CommandLines`. The buffer can be
-/// empty or contain another task's text, as
-/// [`Selected::output`](crate::pgrep::select::Selected::output) describes.
+impl Filters {
+    fn has_criterion(&self) -> bool {
+        self.real_groups.is_some()
+            || self.pids.is_some()
+            || self.parents.is_some()
+            || self.real_users.is_some()
+            || self.effective_users.is_some()
+            || self.process_groups.is_some()
+            || self.sessions.is_some()
+            || self.terminals.is_some()
+            || self.environment.is_some()
+            || self.states.is_some()
+            || self.older.is_some()
+    }
+}
+
+/// `pkill -e` uses the task's name unless `--list-full` selects its command
+/// line.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Listing {
     /// The task's ID.
@@ -155,8 +187,6 @@ pub(crate) struct Output {
     pub(crate) delimiter: OsString,
     /// `-Q`: quote names and command lines for the shell.
     pub(crate) shell_quote: bool,
-    /// `-e`: print each process that `pkill` signals.
-    pub(crate) echo: bool,
 }
 
 impl Default for Output {
@@ -166,37 +196,66 @@ impl Default for Output {
             listing: Listing::default(),
             delimiter: OsString::from("\n"),
             shell_quote: false,
-            echo: false,
         }
     }
 }
 
-/// The options of a `pgrep` or `pkill` command line, after procps-ng's checks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Operation {
+    List {
+        tasks: Tasks,
+        handler: Option<libc::c_int>,
+    },
+    Action(Action),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Action {
+    pub(super) signal: ActionSignal,
+    pub(super) echo: bool,
+    require_handler: bool,
+}
+
+impl Operation {
+    pub(super) const fn mode(self) -> Mode {
+        match self {
+            Self::List { .. } => Mode::Pgrep,
+            Self::Action(_) => Mode::Pkill,
+        }
+    }
+
+    pub(super) const fn tasks(self) -> Tasks {
+        match self {
+            Self::List { tasks, .. } => tasks,
+            Self::Action(_) => Tasks::Processes,
+        }
+    }
+
+    pub(super) fn handler(self) -> Option<libc::c_int> {
+        match self {
+            Self::List { handler, .. } => handler,
+            Self::Action(action) => action.require_handler.then_some(action.signal.number()),
+        }
+    }
+}
+
+/// The operation and its shared selection and output settings.
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Settings {
+    pub(super) operation: Operation,
+    pub(super) pattern: Option<OsString>,
+    pub(super) matching: Matching,
+    pub(super) pick: Pick,
+    pub(super) filters: Filters,
+    pub(super) output: Output,
+    pub(super) opened_pid_file: bool,
+}
+
+/// A validated `pgrep` or `pkill` invocation, including the compiled pattern.
+#[derive(Debug)]
 pub struct Options {
-    /// The signal that `pkill` sends.
-    pub(crate) signal: libc::c_int,
-    /// The pattern.
-    pub(crate) pattern: Option<OsString>,
-    /// How the pattern is matched.
-    pub(crate) matching: Matching,
-    /// `-v`: select the tasks that do not match.
-    pub(crate) inverse: bool,
-    /// `-n` or `-o`.
-    pub(crate) pick: Pick,
-    /// `-w`: whether the tool selects processes or threads.
-    pub(crate) tasks: Tasks,
-    /// The criteria other than the pattern.
-    pub(crate) filters: Filters,
-    /// How the tool prints what it selected.
-    pub(crate) output: Output,
-    /// The first option for a Linux concept that is still in effect after
-    /// procps-ng's checks. The tools refuse it where procps-ng would start to
-    /// select processes.
-    pub(crate) unsupported: Option<LinuxOption>,
-    /// Whether the pid came from a pid file that the tool opened by its path,
-    /// which procps-ng keeps open. A pid file of `-` is standard input.
-    pub(crate) opened_pid_file: bool,
+    settings: Settings,
+    regex: Option<Regex>,
 }
 
 /// What [`Options::parse`] reads from outside the command line.
@@ -260,20 +319,12 @@ impl Inputs for LiveInputs {
 }
 
 impl Options {
-    /// The options before procps-ng reads the command line.
-    fn initial(signal: libc::c_int) -> Self {
-        Self {
-            signal,
-            pattern: None,
-            matching: Matching::default(),
-            inverse: false,
-            pick: Pick::All,
-            tasks: Tasks::Processes,
-            filters: Filters::default(),
-            output: Output::default(),
-            unsupported: None,
-            opened_pid_file: false,
-        }
+    pub(super) const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub(super) const fn regex(&self) -> Option<&Regex> {
+        self.regex.as_ref()
     }
 
     /// Reads the command line `arguments`, which start with the program name.
@@ -312,43 +363,30 @@ impl Options {
         arguments: impl IntoIterator<Item = OsString>,
         inputs: &impl Inputs,
     ) -> Result<Command, PgrepError> {
-        let mut arguments: Vec<OsString> = arguments.into_iter().collect();
-        let mut signal = libc::SIGTERM;
-        let mut signal_option_unsupported = None;
-
-        if mode == Mode::Pkill {
-            match take_signal_option(&mut arguments, inputs.case_folding()) {
-                Some(Ok(number)) => signal = number,
-                Some(Err(linux)) => signal_option_unsupported = Some(LinuxOption::Signal(linux)),
-                None => {}
-            }
-        }
-
-        let program = arguments.first().cloned().unwrap_or_default();
-        let mut arguments: Vec<OsString> = std::iter::once(program.clone())
-            .chain(getopt::detach_equals_values(
-                mode,
-                arguments.get(1..).unwrap_or_default(),
-            ))
-            .collect();
+        let mut arguments = arguments.into_iter();
+        let program = arguments.next().unwrap_or_default();
         let require_order = inputs.posixly_correct();
-
-        // `clap` reads options after operands too. With `POSIXLY_CORRECT`,
-        // insert `--` before the first operand so that `clap` stops there, as
-        // `getopt_long` does.
-        if require_order
-            && let Stop::Operand(index) =
-                getopt::scan(mode, arguments.get(1..).unwrap_or_default(), true)
-        {
-            arguments.insert(index + 1, OsString::from("--"));
-        }
-
+        let prepared = getopt::prepare(
+            mode,
+            &arguments.collect::<Vec<_>>(),
+            require_order,
+            inputs.case_folding(),
+        );
+        let arguments: Vec<_> = std::iter::once(program.clone())
+            .chain(prepared.arguments)
+            .collect();
         let command = command(mode);
-        let mut replay = Replay::new(mode, signal, inputs);
-        replay.unsupported.extend(signal_option_unsupported);
-
+        let mut replay = Replay::new(mode, inputs);
         let error = match command.clone().try_get_matches_from(&arguments) {
-            Ok(matches) => return replay.run(&matches),
+            Ok(matches) => {
+                if let Some(command) = replay.run_loop(&matches)? {
+                    return Ok(command);
+                }
+                if let Some(argument) = prepared.ambiguous {
+                    return Err(PgrepError::AmbiguousSignal(argument));
+                }
+                return replay.finish(&matches);
+            }
             Err(error) => error,
         };
 
@@ -375,35 +413,6 @@ impl Options {
             message: found.message,
         })
     }
-}
-
-/// Removes the first argument of the form `-<signal>` and returns the signal,
-/// as procps-ng's `signal_option` does for `pkill`. On Linux, procps-ng
-/// accepts the signals that Darwin lacks, so their arguments are removed too,
-/// and `-rtmin` is not read as `-r tmin`. Such a signal is returned as the
-/// error. The caller refuses it after procps-ng's checks, unless a `--signal`
-/// replaces it.
-fn take_signal_option(
-    arguments: &mut Vec<OsString>,
-    folding: CaseFolding,
-) -> Option<Result<libc::c_int, LinuxSignal>> {
-    let (index, signal) = arguments
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find_map(|(index, argument)| {
-            let name = argument.as_bytes().strip_prefix(b"-")?;
-
-            match signal::lookup(OsStr::from_bytes(name), Form::Option, folding) {
-                Lookup::Signal(number) => Some((index, Ok(number))),
-                Lookup::LinuxOnly(signal) => Some((index, Err(signal))),
-                Lookup::Unknown => None,
-            }
-        })?;
-
-    arguments.remove(index);
-
-    Some(signal)
 }
 
 /// The `clap` command for the tool that `mode` selects, built from
@@ -460,39 +469,45 @@ enum Occurrence<'a> {
 struct Replay<'a, I> {
     mode: Mode,
     inputs: &'a I,
-    options: Options,
+    matching: Matching,
+    filters: Filters,
+    pick: Pick,
+    tasks: Tasks,
+    output: Output,
+    echo: bool,
+    require_handler: bool,
+    list_signal: libc::c_int,
+    action_signal: Option<ActionSignal>,
     pidfile: Option<PathBuf>,
     lock: bool,
-    criteria: usize,
-    /// The options among `-c`, `--quiet`, `-l` and `-a` that the command line
-    /// gives. procps-ng checks their combinations after the option loop.
     reports: HashSet<FlagId>,
-    /// The options for Linux concepts that are still in effect, in
-    /// command-line order. A `-<signal>` comes first, because procps-ng
-    /// applies it before the option loop.
+    /// Deferred refusals, in command-line order.
     unsupported: Vec<LinuxOption>,
 }
 
 impl<'a, I: Inputs> Replay<'a, I> {
-    fn new(mode: Mode, signal: libc::c_int, inputs: &'a I) -> Self {
+    fn new(mode: Mode, inputs: &'a I) -> Self {
         Self {
             mode,
             inputs,
-            options: Options::initial(signal),
+            matching: Matching::default(),
+            filters: Filters::default(),
+            pick: Pick::All,
+            tasks: Tasks::Processes,
+            output: Output::default(),
+            echo: false,
+            require_handler: false,
+            list_signal: libc::SIGTERM,
+            action_signal: None,
             pidfile: None,
             lock: false,
-            criteria: 0,
             reports: HashSet::new(),
             unsupported: Vec::new(),
         }
     }
 
-    /// Runs procps-ng's option loop, then its checks of the result.
-    fn run(mut self, matches: &ArgMatches) -> Result<Command, PgrepError> {
-        if let Some(command) = self.run_loop(matches)? {
-            return Ok(command);
-        }
-
+    /// Complete procps-ng's checks before constructing executable settings.
+    fn finish(mut self, matches: &ArgMatches) -> Result<Command, PgrepError> {
         let patterns: Vec<&OsString> = matches
             .get_many::<OsString>(PATTERNS)
             .into_iter()
@@ -503,13 +518,14 @@ impl<'a, I: Inputs> Replay<'a, I> {
             return Err(PgrepError::LockWithoutPidfile);
         }
 
+        let mut opened_pid_file = false;
         if let Some(pidfile) = &self.pidfile {
-            if self.options.filters.pids.is_some() {
+            if self.filters.pids.is_some() {
                 return Err(PgrepError::PidfileAndPid);
             }
 
-            self.options.filters.pids = Some(vec![self.inputs.read_pidfile(pidfile, self.lock)?]);
-            self.options.opened_pid_file = pidfile.as_os_str() != "-";
+            self.filters.pids = Some(vec![pid_id(self.inputs.read_pidfile(pidfile, self.lock)?)]);
+            opened_pid_file = pidfile.as_os_str() != "-";
         }
 
         let given = |id| self.reports.contains(&id);
@@ -536,25 +552,61 @@ impl<'a, I: Inputs> Replay<'a, I> {
         } else {
             Listing::Ids
         };
-        let options = &mut self.options;
-        options.output.report = report;
-        options.output.listing = listing;
+        self.output.report = report;
+        self.output.listing = listing;
 
-        match patterns.as_slice() {
-            [pattern] => options.pattern = Some((*pattern).clone()),
-            [] if self.criteria == 0 => return Err(PgrepError::NoCriteria),
-            [] => {}
+        let pattern = match patterns.as_slice() {
+            [pattern] => Some((*pattern).clone()),
+            [] => None,
             _ => return Err(PgrepError::TwoPatterns),
+        };
+
+        // A rejected selector still needs its own diagnostic, not a missing
+        // criterion error. Action-only switches retain procps-ng's precedence.
+        if pattern.is_none()
+            && !self.filters.has_criterion()
+            && !self.require_handler
+            && !matches!(self.pick, Pick::Newest | Pick::Oldest)
+            && !self
+                .unsupported
+                .iter()
+                .any(|item| matches!(item, LinuxOption::Ns | LinuxOption::Cgroup))
+        {
+            return Err(PgrepError::NoCriteria);
         }
 
-        // The signal matters to `pgrep` only for `-H`.
-        if self.mode == Mode::Pgrep && !self.options.filters.require_handler {
-            self.withdraw(|option| matches!(option, LinuxOption::Signal(_)));
+        let regex = pattern
+            .as_deref()
+            .map(|pattern| compile(pattern, self.matching))
+            .transpose()?;
+        if self.mode == Mode::Pgrep && !self.require_handler {
+            self.withdraw_signal();
+        }
+        if let Some(option) = self.unsupported.first() {
+            return Err(PgrepError::Unsupported(*option));
         }
 
-        self.options.unsupported = self.unsupported.first().copied();
-
-        Ok(Command::Run(Box::new(self.options)))
+        let operation = match self.mode {
+            Mode::Pgrep => Operation::List {
+                tasks: self.tasks,
+                handler: self.require_handler.then_some(self.list_signal),
+            },
+            Mode::Pkill => Operation::Action(Action {
+                signal: self.action_signal.unwrap_or(ActionSignal::TERM),
+                echo: self.echo,
+                require_handler: self.require_handler,
+            }),
+        };
+        let settings = Settings {
+            operation,
+            pattern,
+            matching: self.matching,
+            pick: self.pick,
+            filters: self.filters,
+            output: self.output,
+            opened_pid_file,
+        };
+        Ok(Command::Run(Box::new(Options { settings, regex })))
     }
 
     /// Runs procps-ng's option loop over every occurrence. Returns the
@@ -570,23 +622,15 @@ impl<'a, I: Inputs> Replay<'a, I> {
         Ok(None)
     }
 
-    /// Records that the command line uses `option`, an option for a Linux
-    /// concept. After procps-ng's checks, which follow the option loop, the
-    /// first option for a Linux concept that is still in effect becomes
-    /// [`Options::unsupported`].
     fn unsupported(&mut self, option: LinuxOption) {
         if !self.unsupported.contains(&option) {
             self.unsupported.push(option);
         }
     }
 
-    /// Removes the options for which `which` returns true from the options for
-    /// Linux concepts.
-    ///
-    /// Callers withdraw an option when a later occurrence replaces it, or when
-    /// `pgrep` ignores the signal because `-H` is absent.
-    fn withdraw(&mut self, which: impl Fn(&LinuxOption) -> bool) {
-        self.unsupported.retain(|option| !which(option));
+    fn withdraw_signal(&mut self) {
+        self.unsupported
+            .retain(|option| !matches!(option, LinuxOption::Signal(_)));
     }
 
     /// Applies one occurrence, as one pass of procps-ng's `switch` does.
@@ -604,45 +648,37 @@ impl<'a, I: Inputs> Replay<'a, I> {
 
     /// Applies an option that takes no argument.
     fn apply_flag(&mut self, id: FlagId) -> Result<Option<Command>, PgrepError> {
-        let options = &mut self.options;
-
         match id {
-            FlagId::Echo => options.output.echo = true,
+            FlagId::Echo => self.echo = true,
             FlagId::Logpidfile => self.lock = true,
             FlagId::Version => return Ok(Some(Command::Version)),
             FlagId::Count | FlagId::ListName | FlagId::ListFull | FlagId::Quiet => {
                 self.reports.insert(id);
             }
-            FlagId::Full => options.matching.full = true,
-            FlagId::IgnoreCase if options.matching.ignore_case => return Ok(Some(Command::Help)),
-            FlagId::IgnoreCase => options.matching.ignore_case = true,
-            FlagId::IgnoreAncestors => options.filters.ignore_ancestors = true,
-            FlagId::Newest | FlagId::Oldest | FlagId::Inverse
-                if options.pick != Pick::All || options.inverse =>
-            {
+            FlagId::Full => self.matching.full = true,
+            FlagId::IgnoreCase if self.matching.ignore_case => {
+                return Ok(Some(Command::Help(self.mode)));
+            }
+            FlagId::IgnoreCase => self.matching.ignore_case = true,
+            FlagId::IgnoreAncestors => self.filters.ignore_ancestors = true,
+            FlagId::Newest | FlagId::Oldest | FlagId::Inverse if self.pick != Pick::All => {
                 return Err(PgrepError::Usage);
             }
-            FlagId::Newest => {
-                options.pick = Pick::Newest;
-                self.criteria += 1;
+            FlagId::Newest => self.pick = Pick::Newest,
+            FlagId::Oldest => self.pick = Pick::Oldest,
+            FlagId::Inverse => self.pick = Pick::Inverse,
+            FlagId::Lightweight if self.mode == Mode::Pkill => {
+                self.unsupported(LinuxOption::Lightweight);
             }
-            FlagId::Oldest => {
-                options.pick = Pick::Oldest;
-                self.criteria += 1;
-            }
-            FlagId::Inverse => options.inverse = true,
-            FlagId::Lightweight => options.tasks = Tasks::Threads,
-            FlagId::Exact => options.matching.exact = true,
-            FlagId::RequireHandler => {
-                options.filters.require_handler = true;
-                self.criteria += 1;
-            }
+            FlagId::Lightweight => self.tasks = Tasks::Threads,
+            FlagId::Exact => self.matching.exact = true,
+            FlagId::RequireHandler => self.require_handler = true,
             // `pgrep` accepts `--mrelease` and ignores it, as procps-ng does,
             // because the option only changes what `pkill` does.
             FlagId::Mrelease if self.mode == Mode::Pgrep => {}
             FlagId::Mrelease => self.unsupported(LinuxOption::Mrelease),
-            FlagId::ShellQuote => options.output.shell_quote = true,
-            FlagId::Help => return Ok(Some(Command::Help)),
+            FlagId::ShellQuote => self.output.shell_quote = true,
+            FlagId::Help => return Ok(Some(Command::Help(self.mode))),
             FlagId::Question => return Err(PgrepError::Usage),
         }
 
@@ -651,60 +687,45 @@ impl<'a, I: Inputs> Replay<'a, I> {
 
     /// Applies an option that takes the argument `value`.
     fn apply_value(&mut self, id: ValueId, value: &OsStr) -> Result<(), PgrepError> {
-        let options = &mut self.options;
         let inputs = self.inputs;
         let text = |text: &OsStr| Ok(text.to_owned());
 
         match id {
-            ValueId::Signal => {
-                let signal = signal_value(value, inputs.case_folding())?;
-                let replaced = |option: &LinuxOption| matches!(option, LinuxOption::Signal(_));
-
-                match signal {
-                    Ok(number) => {
-                        self.options.signal = number;
-                        self.withdraw(replaced);
-                    }
-                    Err(linux) => {
-                        self.withdraw(replaced);
-                        self.unsupported(LinuxOption::Signal(linux));
-                    }
-                }
-            }
+            ValueId::Signal => self.apply_signal(value)?,
             ValueId::Pidfile => self.pidfile = Some(PathBuf::from(value)),
             ValueId::Group => {
-                options.filters.real_groups = Some(list(value, |text| group_id(inputs, text))?);
+                self.filters.real_groups = Some(list(value, |text| group_id(inputs, text))?);
             }
-            ValueId::Pid => options.filters.pids = Some(list(value, number)?),
-            ValueId::Parent => options.filters.parents = Some(list(value, number)?),
+            ValueId::Pid => self.filters.pids = Some(list(value, |text| number(text).map(pid_id))?),
+            ValueId::Parent => {
+                self.filters.parents = Some(list(value, |text| number(text).map(pid_id))?);
+            }
             ValueId::Uid => {
-                options.filters.real_users = Some(list(value, |text| user_id(inputs, text))?);
+                self.filters.real_users = Some(list(value, |text| user_id(inputs, text))?);
             }
-            ValueId::Delimiter => value.clone_into(&mut options.output.delimiter),
+            ValueId::Delimiter => value.clone_into(&mut self.output.delimiter),
             ValueId::Pgroup => {
-                options.filters.process_groups =
+                self.filters.process_groups =
                     Some(list(value, |text| process_group(inputs, text))?);
             }
             ValueId::Older => {
-                options.filters.older = Some(atoi(value.as_bytes())).filter(|&older| older != 0);
+                let age = value
+                    .to_str()
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&age| i32::try_from(age).is_ok())
+                    .ok_or_else(|| PgrepError::InvalidAge(value.to_owned()))?;
+                self.filters.older = Some(age);
             }
             ValueId::Session => {
-                options.filters.sessions = Some(list(value, |text| session(inputs, text))?);
+                self.filters.sessions = Some(list(value, |text| session(inputs, text))?);
             }
-            ValueId::Terminal => options.filters.terminals = Some(list(value, text)?),
+            ValueId::Terminal => self.filters.terminals = Some(list(value, text)?),
             ValueId::Euid => {
-                options.filters.effective_users = Some(list(value, |text| user_id(inputs, text))?);
-            }
-            // When `atoi` reads the pid as 0, `--ns` also sets `-r`'s run
-            // states, because the `if` in procps-ng's `--ns` case contains
-            // `-r`'s case label. procps-ng then reads no namespaces, so only
-            // the run states take effect.
-            ValueId::Ns if atoi(value.as_bytes()) == 0 => {
-                options.filters.states = Some(value.to_owned());
-                self.withdraw(|option| *option == LinuxOption::Ns);
+                self.filters.effective_users = Some(list(value, |text| user_id(inputs, text))?);
             }
             ValueId::Ns => self.unsupported(LinuxOption::Ns),
-            ValueId::Runstates => options.filters.states = Some(value.to_owned()),
+            ValueId::Runstates => self.filters.states = Some(value.to_owned()),
             ValueId::Nslist => {
                 list(value, namespace)?;
                 self.unsupported(LinuxOption::Nslist);
@@ -717,20 +738,46 @@ impl<'a, I: Inputs> Replay<'a, I> {
                 list(value, text)?;
                 self.unsupported(LinuxOption::Cgroup);
             }
-            ValueId::Env => options.filters.environment = Some(list(value, text)?),
-        }
-
-        // Every option with an argument counts as a matching criterion, except
-        // these.
-        if !matches!(
-            id,
-            ValueId::Signal | ValueId::Delimiter | ValueId::Nslist | ValueId::Queue
-        ) {
-            self.criteria += 1;
+            ValueId::Env => self.filters.environment = Some(list(value, text)?),
         }
 
         Ok(())
     }
+
+    fn apply_signal(&mut self, value: &OsStr) -> Result<(), PgrepError> {
+        let unknown = || PgrepError::UnknownSignal(value.to_owned());
+        if self.mode == Mode::Pkill
+            && (self.action_signal.is_some()
+                || self
+                    .unsupported
+                    .iter()
+                    .any(|option| matches!(option, LinuxOption::Signal(_))))
+        {
+            return Err(PgrepError::MultipleSignals);
+        }
+        self.withdraw_signal();
+        match signal_value(self.mode, value, self.inputs.case_folding()) {
+            Lookup::Signal(number) if self.mode == Mode::Pgrep => self.list_signal = number,
+            Lookup::Signal(number) => {
+                self.action_signal = Some(ActionSignal::new(number).ok_or_else(unknown)?);
+            }
+            Lookup::LinuxOnly(signal) => self.unsupported(LinuxOption::Signal(signal)),
+            Lookup::Unknown => return Err(unknown()),
+        }
+        Ok(())
+    }
+}
+
+/// procps-ng compiles the pattern before refusing unsupported options.
+fn compile(pattern: &OsStr, matching: Matching) -> Result<Regex, PgrepError> {
+    let exact;
+    let pattern = if matching.exact {
+        exact = OsString::from_vec([b"^(", pattern.as_bytes(), b")$"].concat());
+        &exact
+    } else {
+        pattern
+    };
+    Regex::new(pattern, matching.ignore_case).map_err(PgrepError::Regex)
 }
 
 /// Every option on the command line, in command-line order.
@@ -771,25 +818,15 @@ fn occurrences(matches: &ArgMatches) -> Vec<Occurrence<'_>> {
         .collect()
 }
 
-/// The signal for `--signal`: a signal name or number. Otherwise, a value
-/// that starts with a digit is converted as `atoi` converts it. A signal that
-/// Darwin lacks, including a real-time signal number from `atoi`, is returned
-/// as the inner error.
-fn signal_value(
-    value: &OsStr,
-    folding: CaseFolding,
-) -> Result<Result<libc::c_int, LinuxSignal>, PgrepError> {
-    let lookup = match signal::lookup(value, Form::Value, folding) {
-        Lookup::Unknown if value.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+/// Only `pgrep` retains procps-ng's `atoi` fallback for digit-prefixed values.
+fn signal_value(mode: Mode, value: &OsStr, folding: CaseFolding) -> Lookup {
+    match signal::lookup(value, Form::Value, folding) {
+        Lookup::Unknown
+            if mode == Mode::Pgrep && value.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+        {
             signal::from_number(atoi(value.as_bytes()))
         }
         lookup => lookup,
-    };
-
-    match lookup {
-        Lookup::Signal(number) => Ok(Ok(number)),
-        Lookup::LinuxOnly(signal) => Ok(Err(signal)),
-        Lookup::Unknown => Err(PgrepError::UnknownSignal(value.to_owned())),
     }
 }
 
@@ -863,42 +900,40 @@ fn number(value: &OsStr) -> Result<i64, PgrepError> {
     strict_number(value).ok_or_else(|| PgrepError::NotANumber(value.to_owned()))
 }
 
-fn user_id(inputs: &impl Inputs, value: &OsStr) -> Result<i64, PgrepError> {
-    if let Some(id) = strict_number(value) {
-        return Ok(id);
-    }
+fn pid_id(number: i64) -> Id<Pid> {
+    Id::checked::<i32>(number, Pid::from)
+}
 
-    inputs
-        .user_id(value)
-        .map(i64::from)
+fn user_id(inputs: &impl Inputs, value: &OsStr) -> Result<Id<Uid>, PgrepError> {
+    strict_number(value)
+        .or_else(|| inputs.user_id(value).map(i64::from))
+        .map(|id| Id::checked::<u32>(id, Uid::from))
         .ok_or_else(|| PgrepError::UnknownUser(value.to_owned()))
 }
 
-fn group_id(inputs: &impl Inputs, value: &OsStr) -> Result<i64, PgrepError> {
-    if let Some(id) = strict_number(value) {
-        return Ok(id);
-    }
-
-    inputs
-        .group_id(value)
-        .map(i64::from)
+fn group_id(inputs: &impl Inputs, value: &OsStr) -> Result<Id<Gid>, PgrepError> {
+    strict_number(value)
+        .or_else(|| inputs.group_id(value).map(i64::from))
+        .map(|id| Id::checked::<u32>(id, Gid::from))
         .ok_or_else(|| PgrepError::UnknownGroup(value.to_owned()))
 }
 
-fn process_group(inputs: &impl Inputs, value: &OsStr) -> Result<i64, PgrepError> {
-    match strict_number(value) {
-        Some(0) => Ok(inputs.process_group()),
-        Some(id) => Ok(id),
-        None => Err(PgrepError::InvalidProcessGroup(value.to_owned())),
-    }
+fn process_group(inputs: &impl Inputs, value: &OsStr) -> Result<Id<ProcessGroup>, PgrepError> {
+    let id = match strict_number(value) {
+        Some(0) => inputs.process_group(),
+        Some(id) => id,
+        None => return Err(PgrepError::InvalidProcessGroup(value.to_owned())),
+    };
+    Ok(Id::checked::<i32>(id, |raw| ProcessGroup(Pid::from(raw))))
 }
 
-fn session(inputs: &impl Inputs, value: &OsStr) -> Result<i64, PgrepError> {
-    match strict_number(value) {
-        Some(0) => Ok(inputs.session()),
-        Some(id) => Ok(id),
-        None => Err(PgrepError::InvalidSession(value.to_owned())),
-    }
+fn session(inputs: &impl Inputs, value: &OsStr) -> Result<Id<Session>, PgrepError> {
+    let id = match strict_number(value) {
+        Some(0) => inputs.session(),
+        Some(id) => id,
+        None => return Err(PgrepError::InvalidSession(value.to_owned())),
+    };
+    Ok(Id::checked::<i32>(id, |raw| Session(Pid::from(raw))))
 }
 
 /// A namespace name, which procps-ng's `conv_ns` checks.
@@ -922,13 +957,13 @@ mod tests {
     };
 
     use assert_matches::assert_matches;
-    use darwin_proc::CaseFolding;
+    use darwin_proc::{CaseFolding, Gid, Pid, Uid};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
     use super::{
-        Command, Filters, Inputs, Listing, Matching, Options, Output, Pick, Report, Tasks, command,
-        list, strict_number,
+        Action, ActionSignal, Command, Filters, Id, Inputs, Listing, Matching, Operation, Options,
+        Output, Pick, ProcessGroup, Report, Session, Settings, Tasks, command, list, strict_number,
     };
     use crate::pgrep::{
         LinuxOption, LinuxSignal, Mode, PgrepError,
@@ -983,16 +1018,19 @@ mod tests {
                     "pgrep", "-g", "0,7", "-s", "0", "-u", "alice,0", "-U", "alice", "-G", "staff"
                 ],
             )?,
-            Options {
+            Settings {
                 filters: Filters {
-                    process_groups: Some(vec![4242, 7]),
-                    sessions: Some(vec![4343]),
-                    effective_users: Some(vec![501, 0]),
-                    real_users: Some(vec![501]),
-                    real_groups: Some(vec![20]),
+                    process_groups: Some(vec![
+                        Id::Value(ProcessGroup(Pid::from(4242))),
+                        Id::Value(ProcessGroup(Pid::from(7)))
+                    ]),
+                    sessions: Some(vec![Id::Value(Session(Pid::from(4343)))]),
+                    effective_users: Some(vec![Id::Value(Uid::from(501)), Id::Value(Uid::from(0))]),
+                    real_users: Some(vec![Id::Value(Uid::from(501))]),
+                    real_groups: Some(vec![Id::Value(Gid::from(20))]),
                     ..Filters::default()
                 },
-                ..Options::initial(libc::SIGTERM)
+                ..initial()
             }
         );
 
@@ -1052,18 +1090,33 @@ mod tests {
         parse_with(mode, arguments, &INPUTS)
     }
 
-    fn options(mode: Mode, arguments: &[&str]) -> Result<Options, Box<dyn std::error::Error>> {
+    fn options(mode: Mode, arguments: &[&str]) -> Result<Settings, Box<dyn std::error::Error>> {
         match parse(mode, arguments)? {
-            Command::Run(options) => Ok(*options),
+            Command::Run(options) => Ok(options.settings),
             other => Err(format!("expected options, got {other:?}").into()),
         }
     }
 
+    fn initial() -> Settings {
+        Settings {
+            operation: Operation::List {
+                tasks: Tasks::Processes,
+                handler: None,
+            },
+            pattern: None,
+            matching: Matching::default(),
+            pick: Pick::All,
+            filters: Filters::default(),
+            output: Output::default(),
+            opened_pid_file: false,
+        }
+    }
+
     /// The options of a command line that has only the pattern `x`.
-    fn with_pattern() -> Options {
-        Options {
+    fn with_pattern() -> Settings {
+        Settings {
             pattern: Some(OsString::from("x")),
-            ..Options::initial(libc::SIGTERM)
+            ..initial()
         }
     }
 
@@ -1088,7 +1141,7 @@ mod tests {
 
         assert_eq!(
             options(Mode::Pgrep, &arguments)?,
-            Options {
+            Settings {
                 output: Output {
                     report,
                     listing,
@@ -1144,42 +1197,108 @@ mod tests {
     }
 
     #[test]
+    fn invalid_age_keeps_non_utf8_bytes() {
+        let args = [OsStr::new("pgrep"), OsStr::from_bytes(b"-O1\xff")];
+        let error = Options::parse_with(Mode::Pgrep, args.map(OsStr::to_owned), &INPUTS)
+            .expect_err("the age contains a non-digit");
+        let mut stderr = Vec::new();
+        let status = error.report(Mode::Pgrep, args[0], &mut stderr);
+        assert_eq!(
+            (status, stderr),
+            (
+                std::process::ExitCode::from(2),
+                b"pgrep: invalid age: 1\xff\n".to_vec()
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::negative("-1")]
+    #[case::sign("+2")]
+    #[case::non_numeric("sleep")]
+    #[case::junk("12x")]
+    #[case::overflow("2147483648")]
+    #[case::overflow_long("18446744073709551616")]
+    fn invalid_ages_are_rejected_in_both_tools(
+        #[case] value: &str,
+        #[values(Mode::Pgrep, Mode::Pkill)] mode: Mode,
+    ) {
+        let error = parse(mode, &[mode.name(), "-O", value, "-h"]).expect_err("invalid age");
+        let mut stderr = Vec::new();
+        let status = error.report(mode, mode.name().as_ref(), &mut stderr);
+        assert_eq!(
+            (status, stderr),
+            (
+                std::process::ExitCode::from(2),
+                format!("{}: invalid age: {value}\n", mode.name()).into_bytes()
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::zero(&["--ns", "0"])]
+    #[case::invalid(&["--ns=S"])]
+    #[case::repeated(&["--ns", "1", "--ns", "0"])]
+    fn namespaces_never_become_states(
+        #[case] args: &[&str],
+        #[values(Mode::Pgrep, Mode::Pkill)] mode: Mode,
+    ) {
+        let error =
+            parse(mode, &[&[mode.name()][..], args].concat()).expect_err("namespace selection");
+        let mut stderr = Vec::new();
+        let name = mode.name();
+        let status = error.report(mode, name.as_ref(), &mut stderr);
+        assert_eq!((status, stderr), (std::process::ExitCode::from(2), format!("{name}: --ns is not supported on macOS\nTry `{name} --help' for more information.\n").into_bytes()));
+    }
+
+    #[test]
+    fn a_posix_operand_is_not_a_signal_option() {
+        let inputs = FakeInputs {
+            posixly_correct: true,
+            ..INPUTS
+        };
+        let result = parse_with(Mode::Pkill, &["pkill", "sleep", "-9"], &inputs);
+        assert_matches!(result, Err(error) if error.status() == 2);
+    }
+
+    #[test]
     fn every_selection_option_is_read() -> Result<(), Box<dyn std::error::Error>> {
         let options = options(
             Mode::Pgrep,
             &[
                 "pgrep", "-c", "-f", "-i", "-x", "-l", "-a", "-w", "-Q", "-d", ",", "-u", "0,1",
-                "-U", "2", "-G", "3", "-p", "4,,5", "-P", "6", "-t", "ttys000", "-O", "7x", "-s",
+                "-U", "2", "-G", "3", "-p", "4,,5", "-P", "6", "-t", "ttys000", "-O", "7", "-s",
                 "8", "-g", "9", "--env", "A=1,B", "-r", "S", "-A", "-H", "-n", "pattern",
             ],
         )?;
 
         assert_eq!(
             options,
-            Options {
-                signal: libc::SIGTERM,
+            Settings {
+                operation: Operation::List {
+                    tasks: Tasks::Threads,
+                    handler: Some(libc::SIGTERM)
+                },
                 pattern: Some(OsString::from("pattern")),
                 matching: Matching {
                     full: true,
                     ignore_case: true,
                     exact: true,
                 },
-                inverse: false,
                 pick: Pick::Newest,
-                tasks: Tasks::Threads,
                 filters: Filters {
-                    real_groups: Some(vec![3]),
-                    pids: Some(vec![4, 5]),
-                    parents: Some(vec![6]),
-                    real_users: Some(vec![2]),
-                    effective_users: Some(vec![0, 1]),
-                    process_groups: Some(vec![9]),
-                    sessions: Some(vec![8]),
+                    real_groups: Some(vec![Id::Value(Gid::from(3))]),
+                    pids: Some(vec![Id::Value(Pid::from(4)), Id::Value(Pid::from(5))]),
+                    parents: Some(vec![Id::Value(Pid::from(6))]),
+                    real_users: Some(vec![Id::Value(Uid::from(2))]),
+                    effective_users: Some(vec![Id::Value(Uid::from(0)), Id::Value(Uid::from(1))]),
+                    process_groups: Some(vec![Id::Value(ProcessGroup(Pid::from(9)))]),
+                    sessions: Some(vec![Id::Value(Session(Pid::from(8)))]),
                     terminals: Some(vec![OsString::from("ttys000")]),
                     environment: Some(vec![OsString::from("A=1"), OsString::from("B")]),
                     states: Some(OsString::from("S")),
                     older: Some(7),
-                    require_handler: true,
                     ignore_ancestors: true,
                 },
                 output: Output {
@@ -1187,9 +1306,7 @@ mod tests {
                     listing: Listing::CommandLines,
                     delimiter: OsString::from(","),
                     shell_quote: true,
-                    echo: false,
                 },
-                unsupported: None,
                 opened_pid_file: false,
             }
         );
@@ -1204,12 +1321,10 @@ mod tests {
     #[case::vertical_tab(&["pkill", "-\x0b9", "x"], libc::SIGKILL)]
     #[case::long_name(&["pkill", "--signal", "SIGUSR1", "x"], libc::SIGUSR1)]
     #[case::long_negative_zero(&["pkill", "--signal=-0", "x"], 0)]
-    #[case::long_number(&["pkill", "--signal", "99", "x"], 99)]
-    #[case::number_with_letters(&["pkill", "--signal", "9x", "x"], 9)]
-    #[case::truncated(&["pkill", "--signal", "4294967305", "x"], libc::SIGKILL)]
+    #[case::maximum(&["pkill", "-31", "x"], 31)]
+    #[case::abbreviated(&["pkill", "--sig=0", "x"], 0)]
+    #[case::prefixed(&["pkill", "-sigusr1", "x"], libc::SIGUSR1)]
     #[case::darwin_value(&["pkill", "--signal", "INFO", "x"], libc::SIGINFO)]
-    #[case::replaced_linux_signal(&["pkill", "-RTMIN", "--signal", "TERM", "x"], libc::SIGTERM)]
-    #[case::replaced_linux_value(&["pkill", "--signal", "RTMIN", "--signal", "HUP", "x"], libc::SIGHUP)]
     #[case::default(&["pkill", "x"], libc::SIGTERM)]
     fn pkill_reads_its_signal(
         #[case] arguments: &[&str],
@@ -1217,35 +1332,33 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             options(Mode::Pkill, arguments)?,
-            Options {
-                signal,
+            Settings {
+                operation: Operation::Action(Action {
+                    signal: ActionSignal::new(signal).expect("valid signal"),
+                    require_handler: false,
+                    echo: false,
+                }),
                 ..with_pattern()
             }
         );
-
         Ok(())
     }
 
     #[rstest]
-    #[case::zero(&["pgrep", "--ns", "0", "x"])]
-    #[case::not_a_number(&["pgrep", "--ns", "abc", "x"])]
-    #[case::zero_after_pid(&["pgrep", "--ns", "5", "--ns", "0", "x"])]
-    fn a_namespace_pid_of_0_selects_by_state(
-        #[case] arguments: &[&str],
+    #[case::number_with_letters("9x", 9)]
+    #[case::truncated("4294967305", 9)]
+    #[case::large_number("99", 99)]
+    fn pgrep_retains_its_signal_number_rules(
+        #[case] value: &str,
+        #[case] signal: libc::c_int,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let states = OsString::from(arguments[arguments.len() - 2]);
-
         assert_eq!(
-            options(Mode::Pgrep, arguments)?,
-            Options {
-                filters: Filters {
-                    states: Some(states),
-                    ..Filters::default()
-                },
-                ..with_pattern()
+            options(Mode::Pgrep, &["pgrep", "-H", "--signal", value])?.operation,
+            Operation::List {
+                tasks: Tasks::Processes,
+                handler: Some(signal)
             }
         );
-
         Ok(())
     }
 
@@ -1269,36 +1382,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_the_first_signal_option_is_a_signal() {
-        assert_matches!(
-            parse(Mode::Pkill, &["pkill", "-KILL", "-9", "x"]),
-            Err(PgrepError::Getopt { program, message })
-                if program == "pkill" && message == b"invalid option -- '9'"
-        );
-    }
-
-    #[test]
-    fn the_signal_option_is_removed_even_as_another_option_s_value() {
-        assert_matches!(
-            parse(Mode::Pkill, &["pkill", "-p", "-9"]),
-            Err(PgrepError::Getopt { program, message })
-                if program == "pkill" && message == b"option requires an argument -- 'p'"
-        );
-    }
-
-    #[test]
-    fn the_signal_option_is_removed_after_the_end_of_the_options()
-    -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            options(Mode::Pkill, &["pkill", "--", "-9", "x"])?,
-            Options {
-                signal: libc::SIGKILL,
-                ..with_pattern()
-            }
-        );
-
-        Ok(())
+    #[rstest]
+    #[case::separate(&["pkill", "-p", "-9"])]
+    #[case::separator(&["pkill", "--", "-9", "x"])]
+    fn an_ambiguous_argument_is_never_removed(#[case] arguments: &[&str]) {
+        assert_matches!(parse(Mode::Pkill, arguments), Err(PgrepError::AmbiguousSignal(value)) if value == "-9");
     }
 
     #[rstest]
@@ -1326,41 +1414,50 @@ mod tests {
         &["pkill", "--signal", "SIGSTKFLT", "x"],
         LinuxOption::Signal(LinuxSignal::StackFault)
     )]
-    #[case::real_time_number_with_letters(
-        Mode::Pkill,
-        &["pkill", "--signal", "40abc", "x"],
-        LinuxOption::Signal(LinuxSignal::RealTime)
-    )]
-    #[case::real_time_number_after_truncation(
-        Mode::Pkill,
-        &["pkill", "--signal", "4294967328", "x"],
-        LinuxOption::Signal(LinuxSignal::RealTime)
-    )]
-    fn a_linux_only_option_is_recorded_for_refusal(
+    #[case::lightweight(Mode::Pkill, &["pkill", "--lightweight", "x"], LinuxOption::Lightweight)]
+    fn a_linux_only_option_cannot_reach_execution(
         #[case] mode: Mode,
         #[case] arguments: &[&str],
         #[case] expected: LinuxOption,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(options(mode, arguments)?.unsupported, Some(expected));
+    ) {
+        assert_matches!(parse(mode, arguments), Err(PgrepError::Unsupported(option)) if option == expected);
+    }
 
-        Ok(())
+    fn early(command: &Command) -> &'static str {
+        match command {
+            Command::Version => "version",
+            Command::Help(mode) => mode.name(),
+            Command::Run(_) => "run",
+        }
     }
 
     #[rstest]
-    #[case::help(Mode::Pkill, &["pkill", "-q", "1", "-h"], Ok(Command::Help))]
-    #[case::help_after_signal(Mode::Pkill, &["pkill", "-RTMAX", "-h"], Ok(Command::Help))]
+    #[case::signal_value(Mode::Pkill, &["pkill", "--signal", "-9", "x"], Err(message("Unknown signal \"-9\".")))]
+    #[case::help_before_ambiguity(Mode::Pkill, &["pkill", "-hp", "-9", "x"], Ok("pkill"))]
+    #[case::version_before_conflict(Mode::Pkill, &["pkill", "-0", "-V", "-9", "x"], Ok("version"))]
+    #[case::error_before_ambiguity(Mode::Pkill, &["pkill", "-pbad", "-p", "-9"], Err(message("not a number: bad")))]
+    #[case::ambiguity_before_help(Mode::Pkill, &["pkill", "-p", "-9", "-h"], Err(message("ambiguous signal argument: -9")))]
+    #[case::conflict_before_help(Mode::Pkill, &["pkill", "--signal=0", "-9", "-h"], Err(message("only one signal can be provided")))]
+    #[case::earlier_unsupported(Mode::Pkill, &["pkill", "--ns", "0", "-PWR", "x"], Err(message("--ns is not supported on macOS")))]
+    #[case::help(Mode::Pkill, &["pkill", "-q", "1", "-h"], Ok("pkill"))]
+    #[case::help_after_signal(Mode::Pkill, &["pkill", "-RTMAX", "-h"], Ok("pkill"))]
     #[case::info_option(Mode::Pkill, &["pkill", "-info", "x"], Err(Failure::Usage))]
     #[case::emt_missing_argument(Mode::Pkill, &["pkill", "-emt"], Err(message("option requires an argument -- 't'")))]
     #[case::conversion(Mode::Pgrep, &["pgrep", "--cgroup", "a", "-p", "z"], Err(message("not a number: z")))]
     #[case::empty_list(Mode::Pgrep, &["pgrep", "--cgroup", ","], Err(message("invalid empty list")))]
     #[case::namespace(Mode::Pgrep, &["pgrep", "--nslist", "bogus", "x"], Err(Failure::UnknownNamespace))]
     #[case::two_patterns(Mode::Pkill, &["pkill", "-m", "a", "b"], Err(message("only one pattern can be provided")))]
-    fn a_linux_only_option_is_refused_after_procps_ng_s_checks(
+    fn pkill_and_deferred_errors_follow_option_order(
         #[case] mode: Mode,
         #[case] arguments: &[&str],
-        #[case] expected: Result<Command, Failure>,
+        #[case] expected: Result<&str, Failure>,
     ) {
-        assert_eq!(parse(mode, arguments).map_err(Failure::from), expected);
+        assert_eq!(
+            parse(mode, arguments)
+                .map(|command| early(&command))
+                .map_err(Failure::from),
+            expected
+        );
     }
 
     // procps-ng checks `--quiet` with `-a` before `--quiet` with `-l`, whatever
@@ -1370,7 +1467,9 @@ mod tests {
     #[case::list_full_first(&["pgrep", "--quiet", "-a", "-l", "x"])]
     fn quiet_with_both_listings_is_the_list_full_error(#[case] arguments: &[&str]) {
         assert_eq!(
-            parse(Mode::Pgrep, arguments).map_err(Failure::from),
+            parse(Mode::Pgrep, arguments)
+                .map(|command| early(&command))
+                .map_err(Failure::from),
             Err(message(
                 "Cannot use --quiet and -a,--list-full options together"
             ))
@@ -1378,43 +1477,37 @@ mod tests {
     }
 
     #[rstest]
-    #[case::queue(&["pgrep", "--queue", "1", "x"], false)]
-    #[case::mrelease(&["pgrep", "--mrelease", "x"], false)]
-    #[case::echo(&["pgrep", "--echo", "x"], true)]
-    fn pgrep_accepts_the_long_options_that_only_change_pkill(
+    #[case::queue(&["pgrep", "--queue", "1", "x"])]
+    #[case::mrelease(&["pgrep", "--mrelease", "x"])]
+    #[case::echo(&["pgrep", "--echo", "x"])]
+    fn pgrep_ignores_the_long_options_that_only_change_pkill(
         #[case] arguments: &[&str],
-        #[case] echo: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(
-            options(Mode::Pgrep, arguments)?,
-            Options {
-                output: Output {
-                    echo,
-                    ..Output::default()
-                },
-                ..with_pattern()
-            }
-        );
-
+        assert_eq!(options(Mode::Pgrep, arguments)?, with_pattern());
         Ok(())
     }
 
     #[rstest]
-    #[case::version_first(&["pgrep", "-V", "-p", "abc"], Ok(Command::Version))]
-    #[case::help_first(&["pgrep", "-h", "-p", "abc"], Ok(Command::Help))]
+    #[case::version_first(&["pgrep", "-V", "-p", "abc"], Ok("version"))]
+    #[case::help_first(&["pgrep", "-h", "-p", "abc"], Ok("pgrep"))]
+    #[case::repeated_pick(&["pgrep", "-nn"], Err(Failure::Usage))]
+    #[case::repeated_inverse(&["pgrep", "-vv", "x"], Err(Failure::Usage))]
+    #[case::incompatible_pick(&["pgrep", "-vo", "x"], Err(Failure::Usage))]
     #[case::list_first(&["pgrep", "-p", "abc", "-V"], Err(message("not a number: abc")))]
     #[case::question_mark(&["pgrep", "-?"], Err(Failure::Usage))]
-    #[case::version_before_invalid(&["pgrep", "-V", "-z"], Ok(Command::Version))]
-    #[case::help_in_cluster(&["pgrep", "-iiz"], Ok(Command::Help))]
+    #[case::version_before_invalid(&["pgrep", "-V", "-z"], Ok("version"))]
+    #[case::help_in_cluster(&["pgrep", "-iiz"], Ok("pgrep"))]
     #[case::question_before_invalid(&["pgrep", "-?", "-z"], Err(Failure::Usage))]
     #[case::list_before_missing(&["pgrep", "-p", "abc", "-d"], Err(message("not a number: abc")))]
     #[case::invalid_before_version(&["pgrep", "-z", "-V"], Err(message("invalid option -- 'z'")))]
     fn options_take_effect_in_command_line_order(
         #[case] arguments: &[&str],
-        #[case] expected: Result<Command, Failure>,
+        #[case] expected: Result<&str, Failure>,
     ) {
         assert_eq!(
-            parse(Mode::Pgrep, arguments).map_err(Failure::from),
+            parse(Mode::Pgrep, arguments)
+                .map(|command| early(&command))
+                .map_err(Failure::from),
             expected
         );
     }
@@ -1461,9 +1554,9 @@ mod tests {
     }
 
     /// The options of a successful parse, or the error.
-    fn outcome(parsed: Result<Command, PgrepError>) -> Result<Options, Failure> {
+    fn outcome(parsed: Result<Command, PgrepError>) -> Result<Settings, Failure> {
         match parsed {
-            Ok(Command::Run(options)) => Ok(*options),
+            Ok(Command::Run(options)) => Ok(options.settings),
             Ok(other) => Err(Failure::Message(format!("{other:?}"))),
             Err(error) => Err(Failure::from(error)),
         }
@@ -1485,13 +1578,13 @@ mod tests {
             pid,
             case_folding: CaseFolding::Ascii,
         };
-        let expected = expected.map(|(pids, opened_pid_file)| Options {
+        let expected = expected.map(|(pids, opened_pid_file)| Settings {
             filters: Filters {
-                pids,
+                pids: pids.map(|pids| pids.into_iter().map(super::pid_id).collect()),
                 ..Filters::default()
             },
             opened_pid_file,
-            ..Options::initial(libc::SIGTERM)
+            ..initial()
         });
 
         assert_eq!(
@@ -1533,7 +1626,7 @@ mod tests {
             pid: None,
             case_folding: CaseFolding::Ascii,
         };
-        let expected = expected.map(|report| Options {
+        let expected = expected.map(|report| Settings {
             output: Output {
                 report,
                 ..Output::default()
@@ -1555,12 +1648,12 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             options(Mode::Pgrep, arguments)?,
-            Options {
+            Settings {
                 filters: Filters {
                     terminals: Some(vec![OsString::from("-p=x")]),
                     ..Filters::default()
                 },
-                ..Options::initial(libc::SIGTERM)
+                ..initial()
             }
         );
 
@@ -1576,14 +1669,14 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             options(Mode::Pgrep, arguments)?,
-            Options {
+            Settings {
                 output: Output {
                     report,
                     delimiter: OsString::from("=x"),
                     ..Output::default()
                 },
                 pattern: Some(OsString::from("y")),
-                ..Options::initial(libc::SIGTERM)
+                ..initial()
             }
         );
 
@@ -1591,23 +1684,19 @@ mod tests {
     }
 
     #[rstest]
-    #[case::number("5", Some(5))]
-    #[case::zero("0x", None)]
-    #[case::wraps_to_zero("4294967296", None)]
-    #[case::wraps_negative("2147483648", Some(i32::MIN))]
-    fn older_is_an_int_as_atoi_reads_it(#[case] value: &str, #[case] older: Option<i32>) {
-        let expected = Options {
-            filters: Filters {
-                older,
-                ..Filters::default()
-            },
-            ..Options::initial(libc::SIGTERM)
-        };
-
+    #[case::number("-O5", 5)]
+    #[case::zero("--older=0", 0)]
+    #[case::maximum("-O2147483647", 2_147_483_647)]
+    fn older_accepts_complete_ages(
+        #[case] argument: &str,
+        #[case] age: u32,
+        #[values(Mode::Pgrep, Mode::Pkill)] mode: Mode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
-            outcome(parse(Mode::Pgrep, &["pgrep", "-O", value])),
-            Ok(expected)
+            options(mode, &[mode.name(), argument])?.filters.older,
+            Some(age)
         );
+        Ok(())
     }
 
     #[rstest]

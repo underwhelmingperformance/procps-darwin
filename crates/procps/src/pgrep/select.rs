@@ -13,25 +13,23 @@
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::ffi::OsStrExt,
 };
 
-use darwin_proc::{Pid, Regex};
+use darwin_proc::Pid;
 use procps_core::{COMMAND_NAME_LENGTH, Charset, FieldGroup, LinuxTask, Snapshot, SnapshotRequest};
 
 use crate::{
     linux::{Clock, session, terminal_name},
     pgrep::{
-        Mode, Options, PgrepError,
-        options::{Listing, Pick, Tasks},
+        Mode, Options,
+        options::{Id, Listing, Operation, Pick, ProcessGroup, Report, Session, Settings, Tasks},
     },
 };
 
 /// What the selection and the report need to know about the running tool.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Invocation<'a> {
-    /// Which tool runs.
-    pub(crate) mode: Mode,
     /// The name that the tool was run as, without its directory.
     pub(crate) program: &'a OsStr,
     /// The tool's own process, which is never selected.
@@ -41,73 +39,31 @@ pub(crate) struct Invocation<'a> {
     pub(crate) charset: Charset,
 }
 
-/// The snapshot request for `options`. It covers every process, and adds the
-/// arguments for `-f` and `-a`, the environment for `--env`, and the threads
-/// for `-w` and `-r`. `-r` needs the threads because they decide the state.
-pub(crate) fn request(options: &Options) -> SnapshotRequest {
+/// Request arguments only for matching or actual command-line output. Unlike
+/// `pgrep -c`, `pkill -ec` still emits text for every successful delivery.
+pub(super) fn request(options: &Settings) -> SnapshotRequest {
     let mut request = SnapshotRequest::default();
-
-    if options.matching.full || options.output.listing == Listing::CommandLines {
+    let emits_text = match options.operation {
+        Operation::List { .. } => options.output.report == Report::List,
+        Operation::Action(action) => action.echo,
+    };
+    if (options.matching.full && options.pattern.is_some())
+        || (emits_text && options.output.listing == Listing::CommandLines)
+    {
         request = request.with(FieldGroup::Arguments);
     }
-
     if options.filters.environment.is_some() {
         request = request.with(FieldGroup::Environment);
     }
-
-    if options.filters.states.is_some() || options.tasks == Tasks::Threads {
+    if options.filters.states.is_some() {
+        request = FieldGroup::STATE
+            .iter()
+            .copied()
+            .fold(request, SnapshotRequest::with);
+    } else if options.operation.tasks() == Tasks::Threads {
         request = request.with(FieldGroup::Threads);
     }
-
     request
-}
-
-/// The options of a selection, with the pattern compiled.
-#[derive(Debug)]
-pub(crate) struct Selection<'a> {
-    options: &'a Options,
-    regex: Option<Regex>,
-}
-
-impl<'a> Selection<'a> {
-    /// The selection that `options` describes. procps-ng compiles the pattern
-    /// when it starts to select processes, so a regex error comes before an
-    /// error in reading them. The exception is `-A`, for which procps-ng reads
-    /// the processes while it parses the options. After compiling the pattern,
-    /// the tools refuse an option for a Linux concept. procps-ng would go on to
-    /// select processes at that point.
-    pub(crate) fn new(options: &'a Options) -> Result<Self, PgrepError> {
-        let regex = compile(options)?;
-
-        if let Some(option) = options.unsupported {
-            return Err(PgrepError::Unsupported(option));
-        }
-
-        Ok(Self { options, regex })
-    }
-
-    /// The options of the selection.
-    pub(crate) const fn options(&self) -> &Options {
-        self.options
-    }
-}
-
-/// The pattern as procps-ng's `do_regcomp` compiles it, or `None` without a
-/// pattern.
-fn compile(options: &Options) -> Result<Option<Regex>, PgrepError> {
-    let Some(pattern) = &options.pattern else {
-        return Ok(None);
-    };
-
-    let pattern = if options.matching.exact {
-        OsString::from_vec([b"^(", pattern.as_bytes(), b")$"].concat())
-    } else {
-        pattern.clone()
-    };
-
-    Regex::new(&pattern, options.matching.ignore_case)
-        .map(Some)
-        .map_err(PgrepError::Regex)
 }
 
 /// The tasks of `snapshot`: its processes, or with `-w` their threads.
@@ -125,71 +81,71 @@ fn tasks(snapshot: &Snapshot, tasks: Tasks) -> Vec<LinuxTask<'_>> {
         .collect()
 }
 
-/// A task that the selection chose.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Selected<'a> {
-    pub(crate) task: LinuxTask<'a>,
-    /// The task whose name or command line is in procps-ng's `cmdoutput` buffer
-    /// when procps-ng selects `task`, or `None` while the buffer is still
-    /// empty. `pkill -e` prints that text. procps-ng allocates the buffer with
-    /// `xmalloc`, which does not clear it. glibc normally serves the 128 KiB
-    /// request with `mmap`, whose pages are zeroed, so the buffer starts empty
-    /// in the reference scenarios, but glibc's allocation tunables can change
-    /// that. This implementation always starts with an empty buffer.
-    pub(crate) output: Option<LinuxTask<'a>>,
-}
-
-/// The task that `-n` or `-o` keeps so far, as procps-ng's
-/// `saved_start_time` and `saved_pid` record it.
-#[derive(Clone, Copy, Debug)]
+/// Order by the 100 Hz start tick, breaking ties by the task's ID.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Saved {
-    /// The start tick, or `None` before the first match. procps-ng starts
-    /// with 0 for `-n` and the largest tick for `-o`. No process started
-    /// before tick 0 or after the largest tick, so the first comparison never
-    /// rejects a process.
-    start: Option<u64>,
+    start: u64,
     id: u64,
 }
 
-impl Selection<'_> {
-    /// The tasks in `snapshot` that pass the selection, as procps-ng's
-    /// `select_procs` chooses them, in the snapshot's order of processes and
-    /// then in ascending order of thread ID. The tool's own process is never
-    /// selected, and with `-A` neither are its ancestors. With `-w`, every
-    /// thread of the tool's own process is left out, but only the main
-    /// thread of each ancestor, as on Linux.
-    pub(crate) fn select<'s>(
-        &self,
-        snapshot: &'s Snapshot,
-        invocation: &Invocation<'_>,
-    ) -> Vec<Selected<'s>> {
-        select(self.options, self.regex.as_ref(), snapshot, invocation)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decision {
+    Match,
+    NoMatch,
+    Unknown,
+}
+
+impl Decision {
+    const fn known(matches: bool) -> Self {
+        if matches { Self::Match } else { Self::NoMatch }
+    }
+
+    const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NoMatch, _) | (_, Self::NoMatch) => Self::NoMatch,
+            (Self::Match, Self::Match) => Self::Match,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+        }
+    }
+
+    const fn inverse(self) -> Self {
+        match self {
+            Self::Match => Self::NoMatch,
+            Self::NoMatch => Self::Match,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    fn selected(self, mode: Mode, pick: Pick) -> bool {
+        if pick == Pick::Inverse {
+            // `pgrep` historically treats missing observations as false. An
+            // action needs positive evidence even after inversion.
+            return match self.inverse() {
+                Self::Match => true,
+                Self::NoMatch => false,
+                Self::Unknown => mode == Mode::Pgrep,
+            };
+        }
+        self == Self::Match
     }
 }
 
-fn select<'a>(
-    options: &Options,
-    regex: Option<&Regex>,
+pub(super) fn select<'a>(
+    command: &Options,
     snapshot: &'a Snapshot,
     invocation: &Invocation<'_>,
-) -> Vec<Selected<'a>> {
+) -> Vec<LinuxTask<'a>> {
+    let options = command.settings();
     let clock = Clock::new(snapshot);
     let ancestors = if options.filters.ignore_ancestors {
         ancestors(snapshot, invocation.myself)
     } else {
         BTreeSet::new()
     };
-    let mut saved = Saved {
-        start: None,
-        id: match options.pick {
-            Pick::Oldest => u64::MAX,
-            Pick::Newest | Pick::All => 0,
-        },
-    };
+    let mut saved: Option<Saved> = None;
     let mut selected = Vec::new();
-    let mut output = None;
 
-    for task in tasks(snapshot, options.tasks) {
+    for task in tasks(snapshot, options.operation.tasks()) {
         let pid = task.process().info.pid;
 
         // Linux does not expose a process with pid 0 in `/proc`, so procps-ng
@@ -202,129 +158,114 @@ fn select<'a>(
         // the ancestors' main threads are left out. procps-ng's `pgrep` has one
         // thread, so leaving out every thread of the tool's own process matches
         // Linux.
-        if pid.as_raw() == 0
+        if pid.as_raw() <= 0
             || pid == invocation.myself
             || (task.is_leader() && ancestors.contains(&pid))
         {
             continue;
         }
 
-        let start = clock.tick(task.process().info.start_time);
-        let mut matches = match (options.pick, saved.start) {
-            (Pick::Newest, Some(saved)) if start < saved => false,
-            (Pick::Oldest, Some(saved)) if start > saved => false,
-            _ => passes_filters(options, snapshot, clock, &task, invocation.charset),
+        let candidate = Saved {
+            start: clock.tick(task.process().info.start_time),
+            id: task.id(),
         };
-
-        // procps-ng refreshes its output buffer under this condition, before it
-        // matches the pattern, whether or not it then selects the task.
-        if options.output.listing != Listing::Ids
-            || options.output.shell_quote
-            || (matches && regex.is_some())
-        {
-            output = Some(task);
+        if saved.is_some_and(|saved| match options.pick {
+            Pick::Newest => saved > candidate,
+            Pick::Oldest => saved < candidate,
+            Pick::All | Pick::Inverse => false,
+        }) {
+            continue;
         }
 
-        if matches && let Some(regex) = regex {
+        let mut decision = passes_filters(options, snapshot, clock, &task, invocation.charset);
+        if decision != Decision::NoMatch
+            && let Some(regex) = command.regex()
+        {
+            // An unreadable command line has a defined [comm] fallback, so
+            // the regular expression always has known text to match.
             let text = if options.matching.full {
                 task.command_line(invocation.charset)
             } else {
                 task.command(invocation.charset)
             };
-
-            matches = regex.is_match(&text);
+            decision = decision.and(Decision::known(regex.is_match(&text)));
         }
-
-        if matches == options.inverse {
+        if !decision.selected(options.operation.mode(), options.pick) {
             continue;
         }
-
-        if options.pick != Pick::All {
-            let id = task.id();
-            let tied = saved.start == Some(start);
-            let keep_saved = match options.pick {
-                Pick::Newest => tied && saved.id > id,
-                Pick::Oldest => tied && saved.id < id,
-                Pick::All => false,
-            };
-
-            if keep_saved {
-                continue;
-            }
-
-            saved = Saved {
-                start: Some(start),
-                id,
-            };
+        if matches!(options.pick, Pick::Newest | Pick::Oldest) {
+            saved = Some(candidate);
             selected.clear();
         }
-
-        selected.push(Selected { task, output });
+        selected.push(task);
     }
-
     selected
 }
 
-/// Whether `task` passes every filter of `options` other than the pattern.
-/// procps-ng checks the filters in this order.
+fn listed<T: PartialEq>(list: Option<&[Id<T>]>, value: T) -> bool {
+    list.is_none_or(|list| list.contains(&Id::Value(value)))
+}
+
+/// A known false predicate decides the conjunction even if another input
+/// is unavailable. Only the consumer resolves a remaining unknown.
 fn passes_filters(
-    options: &Options,
+    options: &Settings,
     snapshot: &Snapshot,
     clock: Clock,
     task: &LinuxTask<'_>,
     charset: Charset,
-) -> bool {
+) -> Decision {
     let process = task.process();
     let info = &process.info;
     let credentials = &info.credentials;
-    let listed = |list: &Option<Vec<i64>>, value: i64| {
-        list.as_ref().is_none_or(|list| list.contains(&value))
-    };
-
-    listed(&options.filters.parents, i64::from(info.ppid.as_raw()))
-        && listed(&options.filters.pids, i64::from(info.pid.as_raw()))
-        && listed(
-            &options.filters.process_groups,
-            i64::from(info.pgid.as_raw()),
-        )
-        && listed(
-            &options.filters.effective_users,
-            i64::from(credentials.euid.as_raw()),
-        )
-        && listed(
-            &options.filters.real_users,
-            i64::from(credentials.ruid.as_raw()),
-        )
-        && listed(
-            &options.filters.real_groups,
-            i64::from(credentials.rgid.as_raw()),
-        )
-        && options.filters.sessions.as_ref().is_none_or(|sessions| {
-            session(snapshot, process)
-                .is_some_and(|session| sessions.contains(&i64::from(session.as_raw())))
-        })
-        && options
-            .filters
+    let filters = &options.filters;
+    let known = listed(filters.parents.as_deref(), info.ppid)
+        && listed(filters.pids.as_deref(), info.pid)
+        && listed(filters.process_groups.as_deref(), ProcessGroup(info.pgid))
+        && listed(filters.effective_users.as_deref(), credentials.euid)
+        && listed(filters.real_users.as_deref(), credentials.ruid)
+        && listed(filters.real_groups.as_deref(), credentials.rgid)
+        && filters
             .older
             .is_none_or(|older| clock.elapsed_seconds(info.start_time) >= i64::from(older))
-        && options.filters.terminals.as_ref().is_none_or(|terminals| {
-            let name = terminal_name(process);
-
-            terminals
-                .iter()
-                .any(|terminal| terminal.as_bytes() == name.as_bytes())
-        })
-        && options.filters.states.as_ref().is_none_or(|states| {
+        && filters
+            .terminals
+            .as_ref()
+            .is_none_or(|terminals| terminals.contains(&terminal_name(process)))
+        && options
+            .operation
+            .handler()
+            .is_none_or(|signal| info.caught_signals.contains(signal));
+    if !known {
+        return Decision::NoMatch;
+    }
+    let mut decision = Decision::Match;
+    if let Some(sessions) = &filters.sessions {
+        decision = decision.and(session(snapshot, process).map_or(Decision::Unknown, |id| {
+            Decision::known(sessions.contains(&Id::Value(Session(id))))
+        }));
+    }
+    if let Some(states) = &filters.states {
+        decision = decision.and(
             task.state_letter()
                 .and_then(|letter| u8::try_from(letter).ok())
-                .is_some_and(|letter| states.as_bytes().contains(&letter))
-        })
-        && options.filters.environment.as_ref().is_none_or(|entries| {
+                .map_or(Decision::Unknown, |letter| {
+                    Decision::known(states.as_bytes().contains(&letter))
+                }),
+        );
+    }
+    if decision != Decision::NoMatch
+        && let Some(entries) = &filters.environment
+    {
+        decision = decision.and(
             process
                 .linux_environment(charset)
-                .is_some_and(|environment| environment_matches(&environment, entries))
-        })
-        && (!options.filters.require_handler || info.caught_signals.contains(options.signal))
+                .map_or(Decision::Unknown, |environment| {
+                    Decision::known(environment_matches(&environment, entries))
+                }),
+        );
+    }
+    decision
 }
 
 /// Whether `environment` has a variable that one of `entries` describes, as
@@ -404,7 +345,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Invocation, Selection, environment_matches, is_long_match, request};
+    use super::{Decision, Invocation, Pick, environment_matches, is_long_match, request, select};
     use crate::pgrep::{Command, LinuxOption, Mode, Options, PgrepError};
 
     /// A process for the snapshot.
@@ -564,7 +505,6 @@ mod tests {
 
     fn invocation(charset: Charset) -> Invocation<'static> {
         Invocation {
-            mode: Mode::Pgrep,
             program: OsStr::new("pgrep"),
             myself: Pid::from(MYSELF),
             charset,
@@ -591,16 +531,41 @@ mod tests {
         charset: Charset,
     ) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
         let options = options(arguments)?;
-        let selected = Selection::new(&options)?.select(snapshot, &invocation(charset));
+        let selected = select(&options, snapshot, &invocation(charset));
 
         Ok(selected
             .iter()
-            .map(|selected| selected.task.process().info.pid.as_raw())
+            .map(|selected| selected.process().info.pid.as_raw())
             .collect())
     }
 
     fn selected(arguments: &[&str]) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
         selected_in(arguments, Charset::Utf8)
+    }
+
+    #[test]
+    fn a_false_predicate_outweighs_missing_evidence() {
+        use Decision::{Match, NoMatch, Unknown};
+        let decisions = [Match, NoMatch, Unknown];
+        assert_eq!(
+            decisions.map(|left| decisions.map(|right| left.and(right))),
+            [
+                [Match, NoMatch, Unknown],
+                [NoMatch; 3],
+                [Unknown, NoMatch, Unknown],
+            ]
+        );
+        assert_eq!(decisions.map(Decision::inverse), [NoMatch, Match, Unknown]);
+        for mode in [Mode::Pgrep, Mode::Pkill] {
+            assert_eq!(
+                decisions.map(|d| d.selected(mode, Pick::All)),
+                [true, false, false]
+            );
+            assert_eq!(
+                decisions.map(|d| d.selected(mode, Pick::Inverse)),
+                [false, true, mode == Mode::Pgrep]
+            );
+        }
     }
 
     #[rstest]
@@ -619,6 +584,13 @@ mod tests {
     #[case::newest(&["pgrep", "-n", "sleep"], &[201])]
     #[case::oldest(&["pgrep", "-o", "sleep"], &[200])]
     #[case::newest_of_all(&["pgrep", "-n"], &[203])]
+    #[case::age_zero(&["pgrep", "-O0"], &[1,60,200,201,202,203,300,400,500])]
+    #[case::large_pid(&["pgrep", "-p", "4294967496"], &[])]
+    #[case::large_uid(&["pgrep", "-u", "4294967797"], &[])]
+    #[case::negative_uid(&["pgrep", "-u", "-1"], &[])]
+    #[case::pid_not_group(&["pgrep", "-g", "202"], &[])]
+    #[case::group_not_session(&["pgrep", "-s", "200"], &[])]
+    #[case::pid_not_user(&["pgrep", "-u", "200"], &[])]
     #[case::parent(&["pgrep", "-P", "60"], &[200, 201, 202, 203])]
     #[case::pid(&["pgrep", "-p", "1,300,999"], &[1, 300])]
     #[case::process_group(&["pgrep", "-g", "200"], &[200, 202])]
@@ -729,9 +701,9 @@ mod tests {
         }
 
         let options = options(arguments)?;
-        let selected = Selection::new(&options)?.select(&snapshot, &invocation(Charset::Utf8));
+        let selected = select(&options, &snapshot, &invocation(Charset::Utf8));
 
-        Ok(selected.iter().map(|selected| selected.task.id()).collect())
+        Ok(selected.iter().map(procps_core::LinuxTask::id).collect())
     }
 
     #[rstest]
@@ -786,15 +758,11 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_pattern_is_a_regex_error() -> Result<(), Box<dyn std::error::Error>> {
-        let options = options(&["pgrep", "("])?;
-
+    fn an_invalid_pattern_is_a_regex_error() {
         assert_matches!(
-            Selection::new(&options),
+            Options::parse(Mode::Pgrep, ["pgrep", "("].map(OsString::from)),
             Err(PgrepError::Regex(error)) if error.kind == RegexErrorKind::Parenthesis
         );
-
-        Ok(())
     }
 
     #[rstest]
@@ -803,35 +771,35 @@ mod tests {
     fn a_linux_option_is_refused_after_the_pattern_is_compiled(
         #[case] arguments: &[&str],
         #[case] regex_error: Option<RegexErrorKind>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let options = options(arguments)?;
+    ) {
+        let result = Options::parse(Mode::Pgrep, arguments.iter().map(OsString::from));
 
         match regex_error {
             Some(kind) => assert_matches!(
-                Selection::new(&options),
+                result,
                 Err(PgrepError::Regex(error)) if error.kind == kind
             ),
-            None => assert_matches!(
-                Selection::new(&options),
-                Err(PgrepError::Unsupported(LinuxOption::Cgroup))
-            ),
+            None => assert_matches!(result, Err(PgrepError::Unsupported(LinuxOption::Cgroup))),
         }
-
-        Ok(())
     }
 
     #[rstest]
     #[case::identities(&["pgrep", "x"], SnapshotRequest::default())]
     #[case::full(&["pgrep", "-f", "x"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::environment(&["pgrep", "--env", "A"], SnapshotRequest::default().with(FieldGroup::Environment))]
-    #[case::states(&["pgrep", "-r", "S"], SnapshotRequest::default().with(FieldGroup::Threads))]
+    #[case::states(&["pgrep", "-r", "S"], SnapshotRequest::default().with(FieldGroup::Threads).with(FieldGroup::Usage))]
+    #[case::only_count(&["pgrep", "-ca", "x"], SnapshotRequest::default())]
+    #[case::no_pattern(&["pgrep", "-f", "-p10"], SnapshotRequest::default())]
+    #[case::quote_only(&["pgrep", "-Q", "x"], SnapshotRequest::default())]
+    #[case::quote_full(&["pgrep", "-Qa", "x"], SnapshotRequest::default().with(FieldGroup::Arguments))]
+    #[case::count_matching(&["pgrep", "-cf", "x"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::command_lines(&["pgrep", "-a", "x"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::threads(&["pgrep", "-w", "x"], SnapshotRequest::default().with(FieldGroup::Threads))]
     fn the_request_asks_only_for_what_the_options_need(
         #[case] arguments: &[&str],
         #[case] expected: SnapshotRequest,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(request(&options(arguments)?), expected);
+        assert_eq!(request(options(arguments)?.settings()), expected);
 
         Ok(())
     }

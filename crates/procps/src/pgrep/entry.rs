@@ -34,7 +34,7 @@ pub fn entry(fallback: &str) -> ExitCode {
     let parsed = Options::parse(mode, arguments);
 
     if let Ok(Command::Run(options)) = &parsed
-        && options.opened_pid_file
+        && options.settings().opened_pid_file
     {
         output.open_pid_file();
     }
@@ -42,7 +42,7 @@ pub fn entry(fallback: &str) -> ExitCode {
     let (stdout, stderr) = output.streams();
 
     let status = match parsed {
-        Ok(command) => super::main(mode, &program, &command, stdout, stderr),
+        Ok(command) => super::main(&program, &command, stdout, stderr),
         Err(error) => error.report(mode, &program, stderr),
     };
 

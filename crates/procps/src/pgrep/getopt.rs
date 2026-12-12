@@ -7,9 +7,14 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-use crate::pgrep::{
-    Mode,
-    table::{self, OPTIONS, Spec, Takes},
+use darwin_proc::CaseFolding;
+
+use crate::{
+    pgrep::{
+        Mode,
+        table::{self, OPTIONS, Spec, Takes},
+    },
+    signal::{self, Form, Lookup},
 };
 
 /// The first error that glibc's `getopt_long` finds in a command line.
@@ -141,38 +146,71 @@ pub(crate) fn scan(mode: Mode, arguments: &[OsString], require_order: bool) -> S
     Stop::End
 }
 
-/// `arguments`, which start after the program name, with some values moved
-/// into arguments of their own. A value moves when it is attached to a short
-/// option and starts with `=`. `getopt_long` reads `-d=x` as `-d` with the
-/// value `=x`, but `clap` drops the `=`. `clap` keeps a value unchanged when
-/// the value is a separate argument, as in `-d` `=x`.
-pub(crate) fn detach_equals_values(mode: Mode, arguments: &[OsString]) -> Vec<OsString> {
-    let mut detached = Vec::with_capacity(arguments.len());
+/// Arguments normalised for `clap`, up to the first ambiguous signal. Replay
+/// this prefix before reporting the ambiguity so earlier errors and help win.
+pub(super) struct Prepared {
+    pub(super) arguments: Vec<OsString>,
+    pub(super) ambiguous: Option<OsString>,
+}
+
+/// Normalise a short signal only at an option boundary. Before the first such
+/// signal, procps-ng's pre-scan would remove a signal-looking value or operand
+/// instead, changing the arguments that follow it. Refuse that interpretation.
+pub(super) fn prepare(
+    mode: Mode,
+    arguments: &[OsString],
+    require_order: bool,
+    folding: CaseFolding,
+) -> Prepared {
+    let mut prepared = Prepared {
+        arguments: Vec::with_capacity(arguments.len()),
+        ambiguous: None,
+    };
+    let out = &mut prepared.arguments;
     let mut rest = arguments.iter();
+    let mut legacy_scan = mode == Mode::Pkill;
+    let signal = |argument: &OsString| {
+        mode == Mode::Pkill
+            && argument.as_bytes().strip_prefix(b"-").is_some_and(|name| {
+                signal::lookup(OsStr::from_bytes(name), Form::Option, folding) != Lookup::Unknown
+            })
+    };
 
     while let Some(argument) = rest.next() {
         let bytes = argument.as_bytes();
-
-        if bytes == b"--" {
-            detached.push(argument.clone());
-            detached.extend(rest.cloned());
+        let operand = bytes == b"-" || !bytes.starts_with(b"-");
+        if bytes == b"--" || (require_order && operand) {
+            if legacy_scan {
+                prepared.ambiguous = rest.as_slice().iter().find(|arg| signal(arg)).cloned();
+            }
+            out.push(OsString::from("--"));
+            if operand {
+                out.push(argument.clone());
+            }
+            out.extend(rest.cloned());
             break;
+        }
+
+        if signal(argument) {
+            legacy_scan = false;
+            let mut option = OsString::from("--signal=");
+            option.push(OsStr::from_bytes(&bytes[1..]));
+            out.push(option);
+            continue;
         }
 
         let takes_next = if let Some(long) = bytes.strip_prefix(b"--") {
             matches!(long_option(long), Ok((spec, None)) if spec.takes() == Takes::Argument)
-        } else if let Some(cluster) = bytes.strip_prefix(b"-").filter(|rest| !rest.is_empty()) {
+        } else if let Some(cluster) = bytes.strip_prefix(b"-") {
             let value_at = cluster.iter().position(|&option| {
                 table::by_short(mode, option).is_some_and(|spec| spec.takes() == Takes::Argument)
             });
-
             match value_at {
+                // `clap` drops an attached `=`; glibc keeps it.
                 Some(position) if cluster.get(position + 1) == Some(&b'=') => {
-                    let (options, value) = cluster.split_at(position + 1);
-                    let options = [b"-", options].concat();
-
-                    detached.push(OsStr::from_bytes(&options).to_owned());
-                    detached.push(OsStr::from_bytes(value).to_owned());
+                    let (options, value) = bytes.split_at(position + 2);
+                    out.push(OsStr::from_bytes(options).to_owned());
+                    out.push(OsStr::from_bytes(value).to_owned());
                     continue;
                 }
                 Some(position) => position + 1 == cluster.len(),
@@ -182,14 +220,18 @@ pub(crate) fn detach_equals_values(mode: Mode, arguments: &[OsString]) -> Vec<Os
             false
         };
 
-        detached.push(argument.clone());
-
+        out.push(argument.clone());
         if takes_next && let Some(value) = rest.next() {
-            detached.push(value.clone());
+            // Replay the option itself too: its value may already be invalid
+            // (for example `-O -1`). Never replay anything after the ambiguity.
+            out.push(value.clone());
+            if legacy_scan && signal(value) {
+                prepared.ambiguous = Some(value.clone());
+                break;
+            }
         }
     }
-
-    detached
+    prepared
 }
 
 /// The long option that `long` selects, and its value after `=`. `long` is
