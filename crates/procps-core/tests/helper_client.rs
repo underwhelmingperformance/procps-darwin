@@ -17,14 +17,14 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-use darwin_proc::{Pid, Protection, Region, ShareMode, Uid};
+use darwin_proc::{Gid, Pid, Protection, Region, ShareMode, Uid};
 use pretty_assertions::assert_eq;
 use procps_core::{
     ChoiceError, Field, FieldGroup, FixtureSource, HelperOrLocal, LocalSource, Process,
-    ProcessSource, RegionTotals, Snapshot, SnapshotRequest, Source, SourceChoice, SourceError,
+    ProcessSource, Snapshot, SnapshotRequest, Source, SourceChoice, SourceError,
     helper::{
-        HelperError, HelperSource, ProtocolError, ReadMessage, Refusal, Request, Response, VERSION,
-        WriteMessage,
+        Caller, HelperError, HelperSource, ProtocolError, ReadMessage, Refusal, Request, Response,
+        VERSION, WriteMessage,
     },
     testing::process,
 };
@@ -49,7 +49,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::from_secs(1),
-        processes,
+        processes: processes.try_into().expect("ordered helper records"),
         system: None,
     }
 }
@@ -167,14 +167,17 @@ fn client(path: &Path) -> Result<HelperSource, darwin_proc::Error> {
 
 /// Sends `request` to a forced helper that replies with `reply`.
 fn exchange(request: SnapshotRequest, reply: &Snapshot) -> Result<Snapshot, SourceError> {
+    exchange_with(
+        request,
+        Behaviour::Respond(Response::Snapshot(Box::new(reply.clone()))),
+    )
+}
+
+fn exchange_with(request: SnapshotRequest, behaviour: Behaviour) -> Result<Snapshot, SourceError> {
     let directory = tempfile::tempdir().expect("a directory for the socket");
     let path = directory.path().join("socket");
     let source = Source::Helper(client(&path).expect("the test's user ID"));
-    let helper = fake_helper(
-        &path,
-        Behaviour::Respond(Response::Snapshot(Box::new(reply.clone()))),
-    )
-    .expect("a fake helper on the socket");
+    let helper = fake_helper(&path, behaviour).expect("a fake helper on the socket");
 
     let result = source.snapshot(&request);
     let received = finish(helper).expect("the helper read the request and sent its reply");
@@ -202,9 +205,34 @@ fn the_helper_sends_system_statistics_only_on_request() -> Result<(), SourceErro
 }
 
 #[rstest]
-#[case::negative(vec![-7], SnapshotRequest::default())]
-#[case::descending(vec![3, 2], SnapshotRequest::default())]
-#[case::duplicate(vec![1, 1], SnapshotRequest::default())]
+#[case::negative(&[-7])]
+#[case::descending(&[3, 2])]
+#[case::duplicate(&[1, 1])]
+fn malformed_snapshot_ids_fail_at_decode_and_at_the_client(#[case] ids: &[i32]) {
+    // The wire fields of Response::Snapshot, without constructing an invalid
+    // index.
+    let records: Vec<_> = ids.iter().map(|&pid| process(pid, "worker")).collect();
+    let body = postcard::to_stdvec(&(
+        0_u8,
+        SystemTime::UNIX_EPOCH,
+        Duration::from_secs(1),
+        records,
+        None::<procps_core::System>,
+    ))
+    .expect("encode the raw response");
+    assert_matches!(
+        postcard::from_bytes::<Response>(&body),
+        Err(postcard::Error::SerdeDeCustom)
+    );
+    let mut wire = header(VERSION, u32::try_from(body.len()).expect("a small fixture"));
+    wire.extend(body);
+    assert_matches!(
+        exchange_with(SnapshotRequest::default(), Behaviour::Send(wire)),
+        Err(SourceError::Helper(HelperError::InvalidSnapshot))
+    );
+}
+
+#[rstest]
 #[case::unselected(vec![1, 2], SnapshotRequest::default().for_processes([Pid::from(1)]))]
 #[case::empty_selection(vec![0], SnapshotRequest::default().for_processes([]))]
 fn a_forced_helper_rejects_invalid_process_ids(
@@ -231,7 +259,7 @@ fn unavailable_groups_are_present_only_on_request() -> Result<(), SourceError> {
         SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![process(1, "worker")],
-    );
+    )?;
     let identity = SnapshotRequest::default();
     let bare = source.snapshot(&identity)?;
 
@@ -280,36 +308,35 @@ fn detail_request() -> SnapshotRequest {
 
 #[test]
 fn public_summaries_can_accompany_redacted_details() -> Result<(), SourceError> {
-    let redacted = Process {
-        regions: Some(Field::Denied),
-        file_descriptors: Some(Field::Denied),
-        ..detailed(2)
-    };
+    let stranger = Caller::new(Uid::from(500), Gid::from(20));
+    let redacted = stranger.redact(snapshot(vec![detailed(2)]), &LocalSource)?;
     let failed = process(3, "worker")
         .with_regions(Field::Failed)
         .with_file_descriptors(Field::Failed);
-    let reply = snapshot(vec![detailed(1), redacted, failed]);
+    let reply = snapshot(vec![detailed(1), redacted.processes[0].clone(), failed]);
 
     assert_eq!(exchange(detail_request(), &reply)?, reply);
     Ok(())
 }
 
+#[test]
+fn aggregate_requests_accept_only_the_requested_summaries() -> Result<(), SourceError> {
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![detailed(1)])?;
+    let request = SnapshotRequest::default()
+        .with(FieldGroup::RegionTotals)
+        .with(FieldGroup::Unique)
+        .with(FieldGroup::FileDescriptorCount);
+    let reply = source.snapshot(&request)?;
+    assert_eq!(exchange(request.clone(), &reply)?, reply);
+    rejects(request, &source.snapshot(&detail_request())?);
+    rejects(detail_request(), &reply);
+    Ok(())
+}
+
 #[rstest]
-#[case::missing_descriptors(Process { file_descriptors: None, ..detailed(2) })]
-#[case::missing_count(Process { file_descriptor_count: None, ..detailed(2) })]
-#[case::wrong_count(Process { file_descriptor_count: Some(Field::Available(3)), ..detailed(2) })]
-#[case::unavailable_count(Process { file_descriptor_count: Some(Field::Failed), ..detailed(2) })]
-#[case::missing_regions(Process { regions: None, ..detailed(2) })]
-#[case::missing_totals(Process { region_totals: None, ..detailed(2) })]
-#[case::wrong_totals(Process {
-    region_totals: Some(Field::Available(RegionTotals { executable: 4096, private_writable: 1 })),
-    ..detailed(2)
-})]
-#[case::unavailable_totals(Process { region_totals: Some(Field::Failed), ..detailed(2) })]
-#[case::overflow(Process {
-    regions: Some(Field::Available(vec![code(u64::MAX), code(4097)])),
-    ..detailed(2)
-})]
+#[case::missing_descriptors(detailed(2).with_file_descriptor_count(Field::Available(2)))]
+#[case::missing_regions(detailed(2).with_region_totals(Field::Failed, Field::Failed))]
+#[case::overflow(detailed(2).with_regions(Field::Available(vec![code(u64::MAX), code(4097)])))]
 fn every_process_needs_consistent_details_and_summaries(#[case] invalid: Process) {
     rejects(detail_request(), &snapshot(vec![detailed(1), invalid]));
 }
@@ -407,6 +434,7 @@ fn large_request() -> SnapshotRequest {
     SnapshotRequest::default(),
     Failure::Io(io::ErrorKind::UnexpectedEof)
 )]
+#[case::version_eight(Behaviour::Send(header(8, 0)), SnapshotRequest::default().with(FieldGroup::Unique), Failure::Version(8))]
 #[case::other_version(Behaviour::Send(header(VERSION + 1, 0)), SnapshotRequest::default(), Failure::Version(VERSION + 1))]
 #[case::too_large(
     Behaviour::Send(header(VERSION, u32::MAX)),
@@ -586,6 +614,7 @@ fn pids(snapshot: &Snapshot) -> Vec<Pid> {
     Behaviour::Respond(Response::Snapshot(Box::new(snapshot(vec![process(0, "kernel_task")])))),
     true
 )]
+#[case::version_eight(Behaviour::Send(header(8, 0)), false)]
 #[case::other_version(Behaviour::Send(header(VERSION + 1, 0)), false)]
 #[case::version_refusal(Behaviour::SendAtOnce(newer_version_refusal()), false)]
 fn helper_or_local_reads_locally_when_the_helper_fails(

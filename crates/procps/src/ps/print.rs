@@ -7,28 +7,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/ps/output.c, and from the parts of
-// library/pids.c and library/devname.c that compute the values that it
-// prints.
+// library/pids.c that compute the values that it prints.
 
 use std::{
     ffi::{CStr, CString},
     os::unix::ffi::OsStrExt,
-    time::Duration,
 };
 
-use darwin_proc::{CalendarTime, ResourceCounters, ResourceUsage, Status, TaskInfo};
+use darwin_proc::CalendarTime;
 use procps_core::{
-    Charset, Field, FieldGroup, LinuxPolicy, LinuxPriority, LinuxTask, Process, Snapshot,
-    helper::Caller,
+    Charset, FieldGroup, LinuxPolicy, LinuxPriority, LinuxTask, Process, Snapshot, helper::Caller,
 };
 
 use crate::{
     linux::{self, Clock},
+    names::Names,
     ps::{
         escape,
         forest::{self, Branch},
-        names::Names,
         options::{Forest, Modifiers},
+    },
+    values::{
+        Frame, architecture, counters, cpu_ticks, cpu_ticks_with_children, elapsed,
+        energy_millijoules, executable, has_no_memory, major_faults, minor_faults, open_files,
+        resources, sizes, supplementary_gids, supplementary_groups, task_info, terminal,
+        unique_size, user_ticks, utilization, utilization_with_children,
     },
 };
 
@@ -231,22 +234,16 @@ pub(crate) struct Room {
 /// What the printers need besides the row: the snapshot, the options and the
 /// system's values.
 pub(crate) struct Context<'a> {
-    /// The identity of every process, which the session columns search for
-    /// another member of a zombie's process group.
-    identities: &'a Snapshot,
-    caller: Caller,
-    clock: Clock,
+    pub(super) frame: Frame<'a>,
     /// The time that `ps` started listing, in seconds since the Unix epoch
     /// (`seconds_since_1970`).
     now: i64,
-    charset: Charset,
     modifiers: Modifiers,
     date_format: Option<CString>,
     /// The installed memory in KiB, for `%mem`.
     memory_total: Option<u64>,
     /// The size of a memory page, for `sz`.
-    page_size: u64,
-    names: Names<'a>,
+    pub(super) page_size: u64,
     /// Breaks a time down in the time zone that the start columns use.
     calendar: fn(i64) -> Option<CalendarTime>,
     /// The process tree, if one is shown.
@@ -293,11 +290,14 @@ impl<'a> Context<'a> {
             });
 
         Self {
-            identities,
-            caller: settings.caller,
-            clock: Clock::new(snapshot),
+            frame: Frame {
+                identities,
+                caller: settings.caller,
+                clock: Clock::new(snapshot),
+                charset: settings.charset,
+                names,
+            },
             now,
-            charset: settings.charset,
             modifiers: settings.modifiers,
             // A format from the command line has no NUL, because the kernel
             // ends each argument at its first NUL.
@@ -309,7 +309,6 @@ impl<'a> Context<'a> {
                 .as_ref()
                 .map(|system| system.memory.total / 1024),
             page_size: settings.page_size,
-            names,
             calendar: settings.calendar,
             forest: settings.forest,
             forest_prefix: Vec::new(),
@@ -329,101 +328,10 @@ impl<'a> Context<'a> {
             .map_or_default(|forest| forest::text(forest, &self.forest_prefix, cells))
     }
 
-    /// The identity of every process.
-    pub(crate) const fn identities(&self) -> &'a Snapshot {
-        self.identities
-    }
-
-    /// The snapshot's clock.
-    pub(crate) const fn clock(&self) -> Clock {
-        self.clock
-    }
-
-    /// The size of a memory page.
-    pub(crate) const fn page_size(&self) -> u64 {
-        self.page_size
-    }
-
-    /// The locale's character encoding.
-    pub(crate) const fn charset(&self) -> Charset {
-        self.charset
-    }
-
-    /// The user and group names.
-    pub(crate) const fn names(&mut self) -> &mut Names<'a> {
-        &mut self.names
-    }
-
     /// Whether the locale's encoding is UTF-8, which decides how `ps`
     /// escapes text.
     fn utf8(&self) -> bool {
-        self.charset == Charset::Utf8
-    }
-}
-
-/// The task information of `process`, if the source read it.
-pub(crate) fn task_info(process: &Process) -> Option<&TaskInfo> {
-    process.usage.as_ref()?.task.available()
-}
-
-/// The user and system CPU time of `task`: a thread's own times, or for a
-/// whole process the times in its task information. A zombie has no task
-/// information, so its times come from its resource usage.
-fn cpu_times(task: &LinuxTask<'_>) -> Option<(Duration, Duration)> {
-    if let Some(thread) = task.thread() {
-        return Some((thread.user_time, thread.system_time));
-    }
-
-    let usage = task.process().usage.as_ref()?;
-
-    match (usage.task.available(), usage.resources.available()) {
-        (Some(task), _) => Some((task.user_time, task.system_time)),
-        (None, Some(resources)) => Some((resources.user_time, resources.system_time)),
-        (None, None) => None,
-    }
-}
-
-/// The CPU time of `task` in clock ticks, as Linux reports `utime` plus
-/// `stime` (`TICS_ALL`).
-pub(crate) fn cpu_ticks(task: &LinuxTask<'_>) -> Option<u64> {
-    cpu_times(task).map(|(user, system)| Clock::ticks(user) + Clock::ticks(system))
-}
-
-/// The user CPU time of `task` in clock ticks (`TICS_USER`).
-pub(crate) fn user_ticks(task: &LinuxTask<'_>) -> Option<u64> {
-    cpu_times(task).map(|(user, _)| Clock::ticks(user))
-}
-
-/// The CPU time of `task` and of the reaped children of its process, in
-/// clock ticks (`TICS_ALL_C`). The threads of a Linux process share the
-/// children's times.
-pub(crate) fn cpu_ticks_with_children(task: &LinuxTask<'_>) -> Option<u64> {
-    Some(cpu_ticks(task)? + children_ticks(task.process())?)
-}
-
-/// The ticks between the start of `process` and the snapshot, as procps-ng
-/// computes them for `TIME_ELAPSED` and `UTILIZATION`, as a real number.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "procps-ng computes the difference as a double"
-)]
-fn running_ticks(context: &Context<'_>, process: &Process) -> f64 {
-    context.clock.now() as f64 - context.clock.tick(process.info.start_time) as f64
-}
-
-/// The seconds between the start of `process` and the snapshot
-/// (`TIME_ELAPSED`), or 0 if the process started later.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "procps-ng divides the ticks as a double"
-)]
-pub(crate) fn elapsed(context: &Context<'_>, process: &Process) -> f64 {
-    let ticks = running_ticks(context, process);
-
-    if ticks > 0.0 {
-        ticks / Clock::HERTZ as f64
-    } else {
-        0.0
+        self.frame.charset == Charset::Utf8
     }
 }
 
@@ -436,106 +344,12 @@ pub(crate) fn cpu_seconds(task: &LinuxTask<'_>) -> Option<f64> {
     cpu_ticks(task).map(|ticks| ticks as f64 / Clock::HERTZ as f64)
 }
 
-/// The CPU time of `task` as a percentage of its process's lifetime
-/// (`UTILIZATION`), or 0 if the process started at the snapshot. Darwin
-/// reports no start time for a thread, so a thread's percentage is also of
-/// its process's lifetime. procps-ng multiplies the ticks by 100 as a
-/// `float`.
-pub(crate) fn utilization(context: &Context<'_>, task: &LinuxTask<'_>) -> Option<f64> {
-    Some(percentage_of_lifetime(
-        context,
-        task.process(),
-        cpu_ticks(task)?,
-    ))
-}
-
-/// The CPU time of `task`, plus the CPU time of its process's reaped
-/// children, as a percentage of the process's lifetime (`UTILIZATION_C`), or
-/// 0 if the process started at the snapshot.
-pub(crate) fn utilization_with_children(
-    context: &Context<'_>,
-    task: &LinuxTask<'_>,
-) -> Option<f64> {
-    Some(percentage_of_lifetime(
-        context,
-        task.process(),
-        cpu_ticks_with_children(task)?,
-    ))
-}
-
-/// `ticks` as a percentage of the time since `process` started, or 0 if it
-/// started at the snapshot.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "procps-ng converts the ticks to a float"
-)]
-fn percentage_of_lifetime(context: &Context<'_>, process: &Process, ticks: u64) -> f64 {
-    let running = running_ticks(context, process);
-
-    if running > 0.0 {
-        f64::from(ticks as f32 * 100.0) / running
-    } else {
-        0.0
-    }
-}
-
-/// The CPU time of the children of `process` that have exited and been
-/// reaped, in clock ticks, which corresponds to Linux's `cutime` plus
-/// `cstime`. Darwin also counts the children that were reaped automatically,
-/// because `process` ignores `SIGCHLD`.
-fn children_ticks(process: &Process) -> Option<u64> {
-    let resources = process.usage.as_ref()?.resources.available()?;
-
-    Some(Clock::ticks(resources.children_user_time) + Clock::ticks(resources.children_system_time))
-}
-
 /// The user CPU time of `task` and of the reaped children of its process, in
 /// clock ticks (`TICS_USER_C`).
 pub(crate) fn user_ticks_with_children(task: &LinuxTask<'_>) -> Option<u64> {
     let resources = task.process().usage.as_ref()?.resources.available()?;
 
     Some(user_ticks(task)? + Clock::ticks(resources.children_user_time))
-}
-
-/// The virtual and resident sizes of `process` in bytes. A zombie has no
-/// memory, so Linux reports 0 for both, and Darwin has no task information
-/// for it.
-pub(crate) fn sizes(process: &Process) -> Option<(u64, u64)> {
-    if let Some(task) = task_info(process) {
-        return Some((task.virtual_size, task.resident_size));
-    }
-
-    (process.info.status == Status::Zombie).then_some((0, 0))
-}
-
-/// Darwin's count of the page-ins of the process `task`, which approximates
-/// Linux's count of the page faults that read from disk (`FLT_MAJ`). Darwin
-/// also counts a page-in for the first fault on a page that an earlier
-/// clustered read brought into memory. Darwin reports no page faults for a
-/// thread, so a thread has no count.
-pub(crate) fn major_faults(task: &LinuxTask<'_>) -> Option<u64> {
-    if task.thread().is_some() {
-        return None;
-    }
-
-    let usage = task.process().usage.as_ref()?;
-
-    usage
-        .task
-        .available()
-        .map(|task| u64::from(task.pageins))
-        .or_else(|| usage.resources.available().map(|usage| usage.pageins))
-}
-
-/// Darwin's count of the page faults of the process `task` minus its
-/// page-ins, which approximates Linux's count of the faults that did not read
-/// from disk (`FLT_MIN`). A thread has no count, as for [`major_faults`].
-pub(crate) fn minor_faults(task: &LinuxTask<'_>) -> Option<u64> {
-    if task.thread().is_some() {
-        return None;
-    }
-
-    task_info(task.process()).map(|task| u64::from(task.faults.saturating_sub(task.pageins)))
 }
 
 /// The scheduling class of `priority` as Linux numbers it (`SCHED_CLASS`):
@@ -548,31 +362,6 @@ pub(crate) const fn class_number(priority: &LinuxPriority) -> i32 {
         Some(LinuxPolicy::RoundRobin) => 2,
         None => -1,
     }
-}
-
-/// The name of the terminal of `process`, as procps-ng's `dev_to_tty`
-/// gives it, with `tty` removed from its start for `TTY_NUMBER`. Bytes that
-/// are not printable ASCII become `?`.
-pub(crate) fn terminal(process: &Process, number: bool) -> Vec<u8> {
-    terminal_text(linux::terminal_name(process).as_bytes(), number)
-}
-
-/// The terminal's name `name` as [`terminal`] gives it.
-fn terminal_text(mut name: &[u8], number: bool) -> Vec<u8> {
-    if number && name.len() > 3 && name.starts_with(b"tty") {
-        name = &name[3..];
-    }
-
-    name.iter()
-        .take(64)
-        .map(|&byte| {
-            if (b'!'..=b'~').contains(&byte) {
-                byte
-            } else {
-                b'?'
-            }
-        })
-        .collect()
 }
 
 /// The signal mask `bits`, as Linux writes a mask in `/proc/<pid>/status`:
@@ -658,7 +447,9 @@ impl Printer {
         reason = "the table must explicitly cover identity-only and unsupported printers"
     )]
     pub(crate) fn groups(self, modifiers: Modifiers) -> &'static [FieldGroup] {
-        use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, Usage};
+        use FieldGroup::{
+            Arguments, Environment, FileDescriptorCount, RegionTotals, Unique, Usage,
+        };
 
         let command = |command_line| -> &'static [FieldGroup] {
             match (command_line, modifiers.contains(Modifiers::ENVIRONMENT)) {
@@ -673,7 +464,7 @@ impl Printer {
             Self::Args => command(!modifiers.contains(Modifiers::COMMAND_NAMES)),
             Self::Comm => command(modifiers.contains(Modifiers::FULL)),
             Self::Environ => &[Environment],
-            Self::Fds => &[FileDescriptors],
+            Self::Fds => &[FileDescriptorCount],
             Self::Stat | Self::S | Self::SgiP => FieldGroup::STATE,
             Self::Bsdtime
             | Self::C
@@ -712,9 +503,10 @@ impl Printer {
             | Self::Instructions
             | Self::MaxFootprint
             | Self::Wired => &[Usage],
-            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Swapable | Self::Uss => {
-                &[Usage, Regions]
+            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Swapable => {
+                &[Usage, RegionTotals]
             }
+            Self::Uss => &[Usage, Unique],
             Self::Agid
             | Self::Agnice
             | Self::Architecture
@@ -834,7 +626,7 @@ impl Printer {
                 command_or_command_line(context, task, command_line, room)
             }
             Self::Fname => {
-                let name = task.command(context.charset);
+                let name = task.command(context.frame.charset);
                 let mut bytes = context.forest_text(room.cells);
                 let cells = (room.cells - bytes.len()).min(8);
                 let escaped = escape::escape(
@@ -853,7 +645,8 @@ impl Printer {
                 }
             }
             Self::Etime => {
-                let (days, hours, minutes, seconds) = split(whole(elapsed(context, process)));
+                let (days, hours, minutes, seconds) =
+                    split(whole(elapsed(&context.frame, process)));
                 let days_text = if days > 0 {
                     format!("{days}-")
                 } else {
@@ -867,7 +660,7 @@ impl Printer {
 
                 Cell::text(format!("{days_text}{hours_text}{minutes:02}:{seconds:02}"))
             }
-            Self::Etimes => Cell::text(whole(elapsed(context, process)).to_string()),
+            Self::Etimes => Cell::text(whole(elapsed(&context.frame, process)).to_string()),
             Self::C => utilization_cell(cumulative_utilization(context, task), |utilization| {
                 format!("{:2}", whole(utilization).min(99))
             }),
@@ -883,9 +676,11 @@ impl Printer {
             Self::Cp => utilization_cell(cumulative_utilization(context, task), |utilization| {
                 format!("{:3}", whole(utilization * 10.0).min(999))
             }),
-            Self::Utilization => utilization_cell(utilization(context, task), lifetime_percentage),
+            Self::Utilization => {
+                utilization_cell(utilization(&context.frame, task), lifetime_percentage)
+            }
             Self::UtilizationC => utilization_cell(
-                utilization_with_children(context, task),
+                utilization_with_children(&context.frame, task),
                 lifetime_percentage,
             ),
             Self::Pgid => Cell::text(info.pgid.as_raw().cast_unsigned().to_string()),
@@ -955,12 +750,12 @@ impl Printer {
             Self::Energy => number_cell(energy_millijoules(process)),
             Self::Architecture => Cell::text(architecture(process)),
             Self::Exe => {
-                let executable = executable(context, process);
+                let executable = executable(&context.frame, process);
 
                 unlimited_cell(context, &executable, room)
             }
             Self::Environ => {
-                let environment = process.linux_environment_line(context.charset);
+                let environment = process.linux_environment_line(context.frame.charset);
 
                 unlimited_cell(context, environment.as_bytes(), room)
             }
@@ -970,7 +765,7 @@ impl Printer {
                 Cell::text(&groups[..groups.len().min(room.cells)])
             }
             Self::Supgrp => {
-                let groups = supplementary_groups(context, process);
+                let groups = supplementary_groups(&mut context.frame, process);
 
                 unlimited_cell(context, &groups, room)
             }
@@ -1081,7 +876,7 @@ impl Printer {
             Self::Nlwp => process
                 .thread_count()
                 .map_or_else(Cell::dash, |count| Cell::text(count.to_string())),
-            Self::Sess => linux::session(context.identities, process)
+            Self::Sess => linux::session(context.frame.identities, process)
                 .map_or_else(Cell::dash, |session| {
                     Cell::text(session.as_raw().to_string())
                 }),
@@ -1184,9 +979,9 @@ fn command_or_command_line(
     room: Room,
 ) -> Cell {
     let text = if command_line {
-        task.command_line(context.charset)
+        task.command_line(context.frame.charset)
     } else {
-        task.command(context.charset)
+        task.command(context.frame.charset)
     };
     let prefix = context.forest_text(room.cells);
     let mut line = Line {
@@ -1202,7 +997,7 @@ fn command_or_command_line(
     }
 
     if context.modifiers.contains(Modifiers::ENVIRONMENT) && line.rightward > 1 {
-        let environment = task.process().linux_environment_line(context.charset);
+        let environment = task.process().linux_environment_line(context.frame.charset);
 
         if environment != "-" {
             line.bytes.push(b' ');
@@ -1246,10 +1041,10 @@ impl Line {
 /// task's process.
 fn cumulative_utilization(context: &Context<'_>, task: &LinuxTask<'_>) -> Option<f64> {
     if context.modifiers.contains(Modifiers::CUMULATIVE) {
-        return utilization_with_children(context, task);
+        return utilization_with_children(&context.frame, task);
     }
 
-    utilization(context, task)
+    utilization(&context.frame, task)
 }
 
 /// The CPU time of `task` in clock ticks as `bsdtime` shows it, with the CPU
@@ -1319,53 +1114,12 @@ fn number_cell(number: Option<impl ToString>) -> Cell {
     number.map_or_else(Cell::dash, |number| Cell::text(number.to_string()))
 }
 
-/// The resource usage of `process`, if the source read it.
-pub(crate) fn resources(process: &Process) -> Option<&ResourceUsage> {
-    process.usage.as_ref()?.resources.available()
-}
-
-/// The energy that `process` has used, in millijoules.
-pub(crate) fn energy_millijoules(process: &Process) -> Option<u64> {
-    counters(process).map(|counters| counters.energy_nanojoules / 1_000_000)
-}
-
-/// The instruction set of `process`: `x86_64` for a process that runs under
-/// Rosetta, and `arm64` otherwise. Apple silicon runs no other instruction
-/// set.
-pub(crate) const fn architecture(process: &Process) -> &'static [u8] {
-    if process.info.flags.is_translated() {
-        b"x86_64"
-    } else {
-        b"arm64"
-    }
-}
-
-/// The disk I/O, instruction, cycle and energy counters of `process`, if the
-/// source read them.
-pub(crate) fn counters(process: &Process) -> Option<&ResourceCounters> {
-    process.usage.as_ref()?.counters.available()
-}
-
-/// The resident memory that only `process` uses, in KiB (`SMAP_PRV_TOTAL`).
-/// A zombie has no memory.
-pub(crate) fn unique_size(process: &Process) -> Option<u64> {
-    if has_no_memory(process) {
-        return Some(0);
-    }
-
-    process
-        .linux_sizes()
-        .unique
-        .and_then(|size| size.available().copied())
-        .map(|size| size >> 10)
-}
-
 /// The start of the stack of `process` (`ADDR_STACK_START`), as far as `ps`
 /// knows it. Linux reports 0 to a caller that may not read the process's
 /// private values and for a process without memory. Darwin does not report
 /// the start of the main thread's stack, so it is unknown otherwise.
 pub(crate) fn stack_start(context: &Context<'_>, process: &Process) -> Option<u64> {
-    (!context.caller.may_read_private(&process.info) || has_no_memory(process)).then_some(0)
+    (!context.frame.caller.may_read_private(&process.info) || has_no_memory(process)).then_some(0)
 }
 
 /// `address` as procps-ng prints an address: 16 hexadecimal digits, or `-`
@@ -1375,65 +1129,6 @@ fn address(address: Option<u64>) -> Vec<u8> {
         || b"-".to_vec(),
         |address| format!("{address:016x}").into_bytes(),
     )
-}
-
-/// The number of open file descriptors of `process` (`OPEN_FILES`). A zombie
-/// has closed its descriptors, and Darwin does not list them.
-pub(crate) fn open_files(process: &Process) -> Option<usize> {
-    match process.file_descriptor_count {
-        Some(Field::Available(count)) => Some(count),
-        Some(Field::Unsupported) if process.info.status == Status::Zombie => Some(0),
-        _ => None,
-    }
-}
-
-/// The path of the executable of `process` (`EXE`), or `-` if `ps` may not
-/// read the process's private values, as Linux guards `/proc/<pid>/exe`.
-pub(crate) fn executable(context: &Context<'_>, process: &Process) -> Vec<u8> {
-    if !context.caller.may_read_private(&process.info) {
-        return b"-".to_vec();
-    }
-
-    process
-        .linux_executable(context.charset)
-        .into_encoded_bytes()
-}
-
-/// The group IDs of `process` separated by commas, as procps-ng's `SUPGIDS`
-/// item writes Linux's `Groups` list, or `-` if the list is empty.
-pub(crate) fn supplementary_gids(process: &Process) -> Vec<u8> {
-    join_groups(process, |gid| gid.to_string().into_bytes())
-}
-
-/// The names of the groups of `process` separated by commas, as procps-ng's
-/// `SUPGROUPS` item writes them, or `-` if the list is empty. A group without
-/// a name has its ID.
-pub(crate) fn supplementary_groups(context: &mut Context<'_>, process: &Process) -> Vec<u8> {
-    join_groups(process, |gid| context.names.group(gid).to_vec())
-}
-
-/// The groups of `process` in ascending order of ID, each written by `write`
-/// and separated by commas, or `-` if the list is empty. Linux sorts the list
-/// when a process sets it, and Darwin keeps the order in which it was set.
-fn join_groups(process: &Process, mut write: impl FnMut(u32) -> Vec<u8>) -> Vec<u8> {
-    let mut groups: Vec<u32> = process
-        .info
-        .credentials
-        .groups
-        .iter()
-        .map(|gid| gid.as_raw())
-        .collect();
-
-    if groups.is_empty() {
-        return b"-".to_vec();
-    }
-
-    groups.sort_unstable();
-    groups
-        .into_iter()
-        .map(&mut write)
-        .collect::<Vec<_>>()
-        .join(&b","[..])
 }
 
 /// The CPU time of `task` in seconds, formatted by `format`, or `-`.
@@ -1452,12 +1147,6 @@ fn priority_cell(task: &LinuxTask<'_>, value: impl FnOnce(i32) -> i32) -> Cell {
     Cell::text(value(task.linux_priority().priority).to_string())
 }
 
-/// Whether the virtual size of `process` is 0, as it is for a zombie.
-/// procps-ng prints 0 in each region column of such a process.
-fn has_no_memory(process: &Process) -> bool {
-    sizes(process).is_some_and(|(virtual_size, _)| virtual_size == 0)
-}
-
 /// The size of the code of `process`, or with `text` false the rest of its
 /// virtual size, in KiB, as procps-ng's `pr_trs` and `pr_drs` print them.
 /// Linux reports both bounds of the code as 1 to a caller that may not read
@@ -1468,7 +1157,7 @@ fn region_cell(context: &Context<'_>, process: &Process, text: bool) -> Cell {
         return Cell::text(*b"0");
     }
 
-    if !context.caller.may_read_private(&process.info) {
+    if !context.frame.caller.may_read_private(&process.info) {
         if text {
             return Cell::text(*b"0");
         }
@@ -1588,7 +1277,7 @@ fn user_cell(context: &mut Context<'_>, uid: u32, room: Room) -> Cell {
     }
 
     let utf8 = context.utf8();
-    let name = context.names.user(uid).to_vec();
+    let name = context.frame.names.user(uid).to_vec();
 
     name_cell(&name, uid, utf8, room)
 }
@@ -1600,7 +1289,7 @@ fn group_cell(context: &mut Context<'_>, gid: u32, room: Room) -> Cell {
     }
 
     let utf8 = context.utf8();
-    let name = context.names.group(gid).to_vec();
+    let name = context.frame.names.group(gid).to_vec();
 
     name_cell(&name, gid, utf8, room)
 }
@@ -1658,20 +1347,26 @@ pub(crate) mod tests {
     };
 
     use darwin_proc::{
-        AccountingFlags, CalendarTime, Gid, LoadAverage, Memory, Pid, ProcessFlags, Protection,
-        Region, ResourceCounters, ResourceUsage, RunState, SchedulingPolicy, ShareMode, SignalSet,
-        Status, Swap, TaskInfo, TaskTotals, Terminal, Uid,
+        AccountingFlags, CalendarTime, Gid, LoadAverage, Memory, Pid, ProcessFlags,
+        ResourceCounters, ResourceUsage, RunState, SchedulingPolicy, SignalSet, Status, Swap,
+        TaskInfo, TaskTotals, Terminal, Uid,
     };
     use pretty_assertions::assert_eq;
     use procps_core::{
-        Charset, Field, Process, RegionTotals, Snapshot, System, Usage,
+        Charset, Field, FieldGroup, FixtureSource, Process, ProcessSource, RegionTotals, Snapshot,
+        SnapshotRequest, System, Usage,
         helper::Caller,
         testing::{process, thread},
     };
     use rstest::rstest;
 
-    use super::{Cell, Context, Room, Settings, signal_cell, terminal_text};
-    use crate::ps::{names::Names, options::Modifiers, specifier, system::testing::FakeSystem};
+    use super::{Cell, Context, Room, Settings, signal_cell};
+    use crate::{
+        names::Names,
+        ps::{options::Modifiers, specifier},
+        system::testing::system,
+        values::{cpu_ticks, major_faults, minor_faults, sizes},
+    };
 
     /// When the snapshot is taken: 2026-10-15 12:00:00 UTC, a Thursday.
     pub(crate) const TAKEN: u64 = 1_792_065_600;
@@ -1702,7 +1397,7 @@ pub(crate) mod tests {
         Snapshot {
             taken: SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN),
             uptime: Duration::from_secs(UPTIME),
-            processes,
+            processes: procps_core::Processes::new(processes).expect("distinct fixture PIDs"),
             system: Some(System {
                 boot_time: SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN - UPTIME),
                 load_average: LoadAverage {
@@ -1727,28 +1422,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The task information of a timesharing process with two threads, one
-    /// of them running, that has used 2 seconds of CPU time.
-    pub(crate) const fn task() -> TaskInfo {
-        TaskInfo {
-            virtual_size: 4 << 30,
-            resident_size: 16 << 20,
-            user_time: Duration::from_millis(1_500),
-            system_time: Duration::from_millis(500),
-            policy: SchedulingPolicy::Timeshare,
-            faults: 30,
-            pageins: 10,
-            copy_on_write_faults: 0,
-            messages_sent: 0,
-            messages_received: 0,
-            mach_system_calls: 0,
-            unix_system_calls: 0,
-            context_switches: 0,
-            threads: 2,
-            running_threads: 1,
-            priority: 31,
-        }
-    }
+    pub(crate) use crate::values::tests::task;
 
     /// The resource usage that goes with [`task`].
     pub(crate) const fn resources() -> ResourceUsage {
@@ -1809,15 +1483,6 @@ pub(crate) mod tests {
         sleeper
     }
 
-    /// A fake system that knows the user 501 as `laney`.
-    pub(crate) fn system() -> FakeSystem {
-        let mut system = FakeSystem::default();
-
-        system.users.insert("laney", 501);
-        system.users.insert("lan\u{e9}y", 503);
-        system
-    }
-
     /// The settings for a test, in UTF-8 with times in UTC.
     pub(crate) fn settings(modifiers: Modifiers) -> Settings {
         Settings {
@@ -1853,6 +1518,33 @@ pub(crate) mod tests {
         let cell = printed(name, process, 1_000, settings(Modifiers::empty()));
 
         String::from_utf8(cell.bytes).expect("the text is UTF-8")
+    }
+
+    #[test]
+    fn process_usage_values_do_not_depend_on_requesting_threads() {
+        let source = FixtureSource::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN),
+            Duration::from_secs(UPTIME),
+            vec![sleeper()],
+        )
+        .expect("the sleep fixture");
+        let usage = SnapshotRequest::default().with(FieldGroup::Usage);
+
+        for request in [usage.clone(), usage.with(FieldGroup::Threads)] {
+            let snapshot = source.snapshot(&request).expect("the sleep fixture");
+            let process = &snapshot.processes[0];
+            let task = process.linux_task();
+
+            assert_eq!(
+                (
+                    cpu_ticks(&task),
+                    major_faults(&task),
+                    minor_faults(&task),
+                    sizes(process)
+                ),
+                (Some(200), Some(10), Some(20), Some((4 << 30, 16 << 20)))
+            );
+        }
     }
 
     #[rstest]
@@ -2155,12 +1847,13 @@ pub(crate) mod tests {
 
         [credentials.ruid, credentials.euid, credentials.svuid] = [Uid::from(uid); 3];
         [credentials.rgid, credentials.egid, credentials.svgid] = [Gid::from(gid); 3];
-        process.region_totals = Some(Field::Available(RegionTotals {
-            executable: 64 << 10,
-            private_writable: 1 << 20,
-        }));
-
-        process
+        process.with_region_totals(
+            Field::Available(RegionTotals {
+                executable: 64 << 10,
+                private_writable: 1 << 20,
+            }),
+            Field::Available(64 << 10),
+        )
     }
 
     // Linux shows the bounds of a process's code only to a caller that passes
@@ -2198,7 +1891,7 @@ pub(crate) mod tests {
             OsString::from("TERM=vt100"),
         ]));
         process.info.credentials.groups = [20, 0, 30].map(Gid::from).to_vec();
-        process = process.with_file_descriptors(Field::Available(vec![0, 1, 2, 5]));
+        process = process.with_file_descriptor_count(Field::Available(4));
         process.usage = Some(Usage {
             task: Field::Available(task()),
             resources: Field::Available(ResourceUsage {
@@ -2216,35 +1909,7 @@ pub(crate) mod tests {
                 energy_nanojoules: 0,
             }),
         });
-        process.regions = Some(Field::Available(vec![
-            region(48 << 10, 0),
-            region(16 << 10, 1),
-        ]));
-
         process
-    }
-
-    /// A region with `private_resident` bytes that only its process uses,
-    /// and `shared_resident` bytes that other processes may use too.
-    fn region(private_resident: u64, shared_resident: u64) -> Region {
-        Region {
-            address: 0,
-            size: 1 << 20,
-            protection: Protection::from(0x3),
-            max_protection: Protection::from(0x7),
-            share_mode: ShareMode::Private,
-            user_tag: 0,
-            resident: private_resident + shared_resident,
-            private_resident,
-            shared_resident,
-            shared_now_private: 0,
-            swapped_out: 0,
-            dirtied: 0,
-            reference_count: 1,
-            object_id: None,
-            is_submap: false,
-            is_shared: false,
-        }
     }
 
     #[rstest]
@@ -2280,8 +1945,8 @@ pub(crate) mod tests {
     fn a_private_value_is_a_dash_for_another_user() {
         let mut process = with_private_values();
         process.environment = Some(Field::Denied);
-        process.file_descriptors = Some(Field::Denied);
-        process.regions = Some(Field::Denied);
+        let totals = process.regions.totals().expect("public region totals");
+        process = process.with_region_totals(totals, Field::Denied);
         process.usage = Some(Usage {
             counters: Field::Denied,
             ..process.usage.expect("the usage")
@@ -2516,8 +2181,9 @@ pub(crate) mod tests {
         let mut process = with_private_values();
         process.info.status = Status::Zombie;
         process.executable = Field::Unsupported;
-        process = process.with_file_descriptors(Field::Unsupported);
-        process.regions = Some(Field::Unsupported);
+        process = process
+            .with_file_descriptor_count(Field::Unsupported)
+            .with_region_totals(Field::Unsupported, Field::Unsupported);
         process.usage = Some(Usage {
             task: Field::Unsupported,
             ..process.usage.expect("the usage")
@@ -2542,8 +2208,7 @@ pub(crate) mod tests {
         });
         process.threads = Some(Field::Failed);
         process.arguments = Some(Field::Unsupported);
-        process.region_totals = Some(Field::Failed);
-        process.regions = Some(Field::Failed);
+        process = process.with_region_totals(Field::Failed, Field::Failed);
 
         let names = [
             "vsz", "rss", "sz", "%mem", "trs", "drs", "tsiz", "dsiz", "size", "nlwp", "class",
@@ -2818,20 +2483,6 @@ pub(crate) mod tests {
         );
 
         assert_eq!(cell, Cell::text(*b"-"));
-    }
-
-    #[rstest]
-    #[case::terminal(b"ttys001", true, b"s001")]
-    #[case::name(b"ttys001", false, b"ttys001")]
-    #[case::only_tty(b"tty", true, b"tty")]
-    #[case::console(b"console", true, b"console")]
-    #[case::unprintable(b"a b\x7f", false, b"a?b?")]
-    fn a_terminal_name_is_abbreviated_as_procps_ng_abbreviates_it(
-        #[case] name: &[u8],
-        #[case] number: bool,
-        #[case] expected: &[u8],
-    ) {
-        assert_eq!(terminal_text(name, number), expected);
     }
 
     #[test]

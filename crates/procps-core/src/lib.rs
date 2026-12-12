@@ -30,7 +30,10 @@ pub use linux::{
 };
 pub use report::ErrorChain;
 pub use request::{FieldGroup, SnapshotRequest};
-pub use snapshot::{Process, RegionTotals, Snapshot, System, Usage};
+pub use snapshot::{
+    DescriptorRead, Process, ProcessIdentity, Processes, RegionRead, RegionTotals, Snapshot,
+    System, Usage,
+};
 pub use source::{FixtureSource, LocalSource, ProcessSource, SourceError};
 pub use summary::{LinuxCpu, LinuxMemory, LinuxSwap};
 pub use task::LinuxTask;

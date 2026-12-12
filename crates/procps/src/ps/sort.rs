@@ -8,7 +8,7 @@
 
 // Translated from procps-ng v4.0.7 library/pids.c and src/ps/display.c.
 
-use std::{cmp::Ordering, os::unix::ffi::OsStrExt};
+use std::os::unix::ffi::OsStrExt;
 
 use procps_core::{FieldGroup, LinuxTask};
 
@@ -17,8 +17,9 @@ use crate::{
     ps::{
         format::{Order, SortKey},
         print::{self, Context},
-        version_order,
     },
+    sort_value::Value,
+    values,
 };
 
 /// A value of procps-ng's process library that `ps` sorts by (`PIDS_*`),
@@ -142,56 +143,6 @@ pub(crate) enum Item {
     Wired,
 }
 
-/// A value to sort by, with procps-ng's comparison for its type.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Value {
-    /// A value that the source could not read, or that macOS lacks. It
-    /// sorts as a value lower than every other value: first in ascending
-    /// order and last in descending order.
-    Missing,
-    /// A signed integer.
-    Signed(i64),
-    /// An unsigned integer.
-    Unsigned(u64),
-    /// A real number.
-    Real(f64),
-    /// Text, which procps-ng compares with `strcoll`. `ps` compares the
-    /// bytes, as `strcoll` does in the C locale.
-    Text(Vec<u8>),
-    /// Text with numbers in it, which procps-ng compares with `strverscmp`.
-    Version(Vec<u8>),
-    /// A value that procps-ng has no data for, so every process has the same
-    /// value.
-    Same,
-}
-
-impl Value {
-    /// The order of `self` and `other`, which come from the same item.
-    pub(crate) fn compare(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Missing, Self::Missing) | (Self::Same, Self::Same) => Ordering::Equal,
-            (Self::Missing, _) => Ordering::Less,
-            (_, Self::Missing) => Ordering::Greater,
-            (Self::Signed(left), Self::Signed(right)) => left.cmp(right),
-            (Self::Unsigned(left), Self::Unsigned(right)) => left.cmp(right),
-            (Self::Real(left), Self::Real(right)) => left.total_cmp(right),
-            (Self::Text(left), Self::Text(right)) => left.cmp(right),
-            (Self::Version(left), Self::Version(right)) => version_order::compare(left, right),
-            (
-                Self::Signed(_)
-                | Self::Unsigned(_)
-                | Self::Real(_)
-                | Self::Text(_)
-                | Self::Version(_)
-                | Self::Same,
-                _,
-            ) => {
-                unreachable!("mixed sort key families")
-            }
-        }
-    }
-}
-
 impl Item {
     /// The field groups that the value comes from.
     #[expect(
@@ -199,13 +150,14 @@ impl Item {
         reason = "the table must explicitly cover identity-only and unsupported sort items"
     )]
     pub(crate) const fn groups(self) -> &'static [FieldGroup] {
-        use FieldGroup::{FileDescriptors, Regions, Usage};
+        use FieldGroup::{FileDescriptorCount, RegionTotals, Unique, Usage};
 
         match self {
             Self::Cmdline => &[FieldGroup::Arguments],
             Self::State => FieldGroup::STATE,
-            Self::OpenFiles => &[FileDescriptors],
-            Self::SmapPrvTotal | Self::VmExe => &[Usage, Regions],
+            Self::OpenFiles => &[FileDescriptorCount],
+            Self::SmapPrvTotal => &[Usage, Unique],
+            Self::VmExe => &[Usage, RegionTotals],
             Self::AddrStackStart
             | Self::FltMaj
             | Self::FltMin
@@ -328,55 +280,56 @@ impl Item {
         let process = task.process();
         let info = &process.info;
         let credentials = &info.credentials;
+        let frame = &mut context.frame;
         let unsigned = |value: Option<u64>| value.map_or(Value::Missing, Value::Unsigned);
 
         match self {
-            Self::Cmd => Value::Text(task.command(context.charset()).as_bytes().to_vec()),
-            Self::Exe => Value::Text(print::executable(context, process)),
+            Self::Cmd => Value::Text(task.command(frame.charset).as_bytes().to_vec()),
+            Self::Exe => Value::Text(values::executable(frame, process)),
             Self::AddrCurrEip | Self::AddrCurrEsp => Value::Unsigned(0),
             // Linux's start of a stack that `ps` may read is an address above
             // 0, so the unknown starts sort after the zeros, as on Linux.
             Self::AddrStackStart => {
                 Value::Unsigned(print::stack_start(context, process).unwrap_or(u64::MAX))
             }
-            Self::Architecture => Value::Text(print::architecture(process).to_vec()),
+            Self::Architecture => Value::Text(values::architecture(process).to_vec()),
             Self::ContextSwitches => {
-                unsigned(print::task_info(process).map(|task| task.context_switches.into()))
+                unsigned(values::task_info(process).map(|task| task.context_switches.into()))
             }
-            Self::Cycles => unsigned(print::counters(process).map(|counters| counters.cycles)),
-            Self::Energy => unsigned(print::energy_millijoules(process)),
+            Self::Cycles => unsigned(values::counters(process).map(|counters| counters.cycles)),
+            Self::Energy => unsigned(values::energy_millijoules(process)),
             Self::Footprint => unsigned(
-                print::resources(process).map(|resources| resources.physical_footprint >> 10),
+                values::resources(process).map(|resources| resources.physical_footprint >> 10),
             ),
             Self::Instructions => {
-                unsigned(print::counters(process).map(|counters| counters.instructions))
+                unsigned(values::counters(process).map(|counters| counters.instructions))
             }
             Self::MaxFootprint => unsigned(
-                print::resources(process).map(|resources| resources.peak_physical_footprint >> 10),
+                values::resources(process).map(|resources| resources.peak_physical_footprint >> 10),
             ),
             Self::Wired => {
-                unsigned(print::resources(process).map(|resources| resources.wired_size >> 10))
+                unsigned(values::resources(process).map(|resources| resources.wired_size >> 10))
             }
             Self::IoReadBytes => {
-                unsigned(print::counters(process).map(|counters| counters.disk_bytes_read))
+                unsigned(values::counters(process).map(|counters| counters.disk_bytes_read))
             }
             Self::IoWriteBytes => {
-                unsigned(print::counters(process).map(|counters| counters.disk_bytes_written))
+                unsigned(values::counters(process).map(|counters| counters.disk_bytes_written))
             }
             Self::MemResPgs => {
-                let page_size = context.page_size().max(1);
+                let page_size = context.page_size.max(1);
 
-                unsigned(print::sizes(process).map(|(_, resident)| resident / page_size))
+                unsigned(values::sizes(process).map(|(_, resident)| resident / page_size))
             }
-            Self::OpenFiles => print::open_files(process)
+            Self::OpenFiles => values::open_files(process)
                 .and_then(|count| i64::try_from(count).ok())
                 .map_or(Value::Missing, Value::Signed),
-            Self::SmapPrvTotal => unsigned(print::unique_size(process)),
-            Self::Supgids => Value::Text(print::supplementary_gids(process)),
-            Self::Supgroups => Value::Text(print::supplementary_groups(context, process)),
+            Self::SmapPrvTotal => unsigned(values::unique_size(process)),
+            Self::Supgids => Value::Text(values::supplementary_gids(process)),
+            Self::Supgroups => Value::Text(values::supplementary_groups(frame, process)),
             Self::TicsUserC => unsigned(print::user_ticks_with_children(task)),
             Self::UtilizationC => {
-                print::utilization_with_children(context, task).map_or(Value::Missing, Value::Real)
+                values::utilization_with_children(frame, task).map_or(Value::Missing, Value::Real)
             }
             // Linux shows `VmExe` in `status` to every user, so this key does
             // not apply the access check that hides the code size in `trs`.
@@ -394,10 +347,10 @@ impl Item {
                     .and_then(|usage| usage.resources.available())
                     .map(|resources| resources.wired_size >> 10),
             ),
-            Self::Cmdline => Value::Text(task.command_line(context.charset()).as_bytes().to_vec()),
+            Self::Cmdline => Value::Text(task.command_line(frame.charset).as_bytes().to_vec()),
             Self::Flags => Value::Unsigned(process.linux_flags()),
-            Self::FltMaj => unsigned(print::major_faults(task)),
-            Self::FltMin => unsigned(print::minor_faults(task)),
+            Self::FltMaj => unsigned(values::major_faults(task)),
+            Self::FltMin => unsigned(values::minor_faults(task)),
             Self::IdEgid | Self::IdFgid => Value::Unsigned(credentials.egid.as_raw().into()),
             Self::IdEuid | Self::IdFuid => Value::Unsigned(credentials.euid.as_raw().into()),
             Self::IdRgid => Value::Unsigned(credentials.rgid.as_raw().into()),
@@ -405,23 +358,19 @@ impl Item {
             Self::IdSgid => Value::Unsigned(credentials.svgid.as_raw().into()),
             Self::IdSuid => Value::Unsigned(credentials.svuid.as_raw().into()),
             Self::IdEuser | Self::IdFuser => {
-                Value::Text(context.names().user(credentials.euid.as_raw()).to_vec())
+                Value::Text(frame.names.user(credentials.euid.as_raw()).to_vec())
             }
-            Self::IdRuser => Value::Text(context.names().user(credentials.ruid.as_raw()).to_vec()),
-            Self::IdSuser => Value::Text(context.names().user(credentials.svuid.as_raw()).to_vec()),
+            Self::IdRuser => Value::Text(frame.names.user(credentials.ruid.as_raw()).to_vec()),
+            Self::IdSuser => Value::Text(frame.names.user(credentials.svuid.as_raw()).to_vec()),
             Self::IdEgroup | Self::IdFgroup => {
-                Value::Text(context.names().group(credentials.egid.as_raw()).to_vec())
+                Value::Text(frame.names.group(credentials.egid.as_raw()).to_vec())
             }
-            Self::IdRgroup => {
-                Value::Text(context.names().group(credentials.rgid.as_raw()).to_vec())
-            }
-            Self::IdSgroup => {
-                Value::Text(context.names().group(credentials.svgid.as_raw()).to_vec())
-            }
+            Self::IdRgroup => Value::Text(frame.names.group(credentials.rgid.as_raw()).to_vec()),
+            Self::IdSgroup => Value::Text(frame.names.group(credentials.svgid.as_raw()).to_vec()),
             Self::IdPgrp => Value::Signed(info.pgid.as_raw().into()),
             Self::IdPid => Value::Unsigned(task.id()),
             Self::IdPpid => Value::Signed(info.ppid.as_raw().into()),
-            Self::IdSession => linux::session(context.identities(), process)
+            Self::IdSession => linux::session(frame.identities, process)
                 .map_or(Value::Missing, |session| {
                     Value::Signed(session.as_raw().into())
                 }),
@@ -447,18 +396,18 @@ impl Item {
             Self::State => task.state_letter().map_or(Value::Missing, |letter| {
                 Value::Signed(u32::from(letter).into())
             }),
-            Self::TicsAll => unsigned(print::cpu_ticks(task)),
-            Self::TicsBegan => Value::Unsigned(context.clock().tick(info.start_time)),
-            Self::TicsUser => unsigned(print::user_ticks(task)),
+            Self::TicsAll => unsigned(values::cpu_ticks(task)),
+            Self::TicsBegan => Value::Unsigned(frame.clock.tick(info.start_time)),
+            Self::TicsUser => unsigned(values::user_ticks(task)),
             Self::TimeAll => print::cpu_seconds(task).map_or(Value::Missing, Value::Real),
-            Self::TimeElapsed => Value::Real(print::elapsed(context, process)),
-            Self::TtyName => Value::Version(print::terminal(process, false)),
+            Self::TimeElapsed => Value::Real(values::elapsed(frame, process)),
+            Self::TtyName => Value::Version(values::terminal(process, false)),
             Self::Utilization => {
-                print::utilization(context, task).map_or(Value::Missing, Value::Real)
+                values::utilization(frame, task).map_or(Value::Missing, Value::Real)
             }
-            Self::VmRss => unsigned(print::sizes(process).map(|(_, resident)| resident / 1024)),
-            Self::VmSize => unsigned(print::sizes(process).map(|(size, _)| size / 1024)),
-            Self::VsizeBytes => unsigned(print::sizes(process).map(|(size, _)| size)),
+            Self::VmRss => unsigned(values::sizes(process).map(|(_, resident)| resident / 1024)),
+            Self::VmSize => unsigned(values::sizes(process).map(|(size, _)| size / 1024)),
+            Self::VsizeBytes => unsigned(values::sizes(process).map(|(size, _)| size)),
             // Linux concepts that macOS lacks, and values that procps-ng
             // cannot print either. macOS has a limit on the resident size,
             // but no call reads it for another process. `ps` does not
@@ -535,8 +484,7 @@ pub(crate) fn sort_by_task<'a, T>(
             Order::Ignored => continue,
         };
         let item = key.specifier.sort;
-        // All non-missing observations for an item must use one comparator.
-        // Check this while gathering keys, not just for pairs the sort visits.
+        // The sort need not compare every pair of keys.
         let mut family = None;
         let mut valued: Vec<(Value, T)> = rows
             .drain(..)
@@ -566,15 +514,14 @@ pub(crate) fn sort_by_task<'a, T>(
 #[cfg(test)]
 mod tests {
     use std::{
-        cmp::Ordering,
         ffi::OsString,
         path::PathBuf,
         time::{Duration, SystemTime},
     };
 
     use darwin_proc::{
-        Gid, Pid, ProcessFlags, Protection, Region, ResourceCounters, ResourceUsage, RunState,
-        ShareMode, Status, TaskInfo, Terminal, Uid,
+        Gid, Pid, ProcessFlags, ResourceCounters, ResourceUsage, RunState, Status, TaskInfo,
+        Terminal, Uid,
     };
     use pretty_assertions::assert_eq;
     use procps_core::{
@@ -584,16 +531,19 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Value, sort_by_task};
-    use crate::ps::{
-        format::{Order, SortKey},
+    use super::sort_by_task;
+    use crate::{
         names::Names,
-        options::Modifiers,
-        print::{
-            Context, Settings,
-            tests::{TAKEN, resources, settings, snapshot, system, task},
+        ps::{
+            format::{Order, SortKey},
+            options::Modifiers,
+            print::{
+                Context, Settings,
+                tests::{TAKEN, resources, settings, snapshot, task},
+            },
+            specifier,
         },
-        specifier,
+        system::testing::system,
     };
 
     fn key(name: &str, order: Order) -> SortKey {
@@ -770,7 +720,7 @@ mod tests {
     struct Private {
         executable: &'static str,
         group: u32,
-        descriptors: i32,
+        descriptors: usize,
         read: u64,
         written: u64,
         unique: u64,
@@ -795,8 +745,7 @@ mod tests {
 
         process.executable = Field::Available(PathBuf::from(values.executable));
         process.info.credentials.groups = vec![Gid::from(values.group)];
-        process =
-            process.with_file_descriptors(Field::Available((0..values.descriptors).collect()));
+        process = process.with_file_descriptor_count(Field::Available(values.descriptors));
         process.usage = Some(Usage {
             task: Field::Available(TaskInfo {
                 resident_size: values.resident,
@@ -819,30 +768,13 @@ mod tests {
                 energy_nanojoules: 0,
             }),
         });
-        process.region_totals = Some(Field::Available(RegionTotals {
-            executable: values.code,
-            private_writable: 0,
-        }));
-        process.regions = Some(Field::Available(vec![Region {
-            address: 0,
-            size: values.unique,
-            protection: Protection::from(0x3),
-            max_protection: Protection::from(0x7),
-            share_mode: ShareMode::Private,
-            user_tag: 0,
-            resident: values.unique,
-            private_resident: values.unique,
-            shared_resident: 0,
-            shared_now_private: 0,
-            swapped_out: 0,
-            dirtied: 0,
-            reference_count: 1,
-            object_id: None,
-            is_submap: false,
-            is_shared: false,
-        }]));
-
-        process
+        process.with_region_totals(
+            Field::Available(RegionTotals {
+                executable: values.code,
+                private_writable: 0,
+            }),
+            Field::Available(values.unique),
+        )
     }
 
     /// Three processes whose private values put them in different orders.
@@ -1102,53 +1034,5 @@ mod tests {
         processes[0].usage = None;
         processes[2].usage = None;
         assert_eq!(sorted(processes, key("time", order)), expected);
-    }
-
-    #[test]
-    #[should_panic(expected = "mixed sort key families")]
-    fn different_key_families_cannot_compare_equal() {
-        let _ = Value::Text(Vec::new()).compare(&Value::Signed(0));
-    }
-
-    #[rstest]
-    #[case::signed(vec![Value::Signed(-1), Value::Signed(-1), Value::Signed(0)])]
-    #[case::unsigned(vec![Value::Unsigned(0), Value::Unsigned(1 << 63), Value::Unsigned(u64::MAX)])]
-    #[case::real(vec![Value::Real(-0.0), Value::Real(0.0), Value::Real(f64::INFINITY), Value::Real(f64::NAN)])]
-    #[case::text(vec![Value::Text(b"a".to_vec()), Value::Text(b"b".to_vec())])]
-    #[case::version(vec![Value::Version(b"tty2".to_vec()), Value::Version(b"tty10".to_vec())])]
-    #[case::same(vec![Value::Same, Value::Same])]
-    fn each_key_family_gives_a_total_order(#[case] mut values: Vec<Value>) {
-        values.insert(0, Value::Missing);
-        for a in &values {
-            for b in &values {
-                assert_eq!(a.compare(b), b.compare(a).reverse());
-                for c in &values {
-                    if a.compare(b).is_le() && b.compare(c).is_le() {
-                        assert!(a.compare(c).is_le());
-                    }
-                }
-            }
-        }
-    }
-
-    #[rstest]
-    #[case::missing_first(Value::Missing, Value::Signed(-5), Ordering::Less)]
-    #[case::both_missing(Value::Missing, Value::Missing, Ordering::Equal)]
-    #[case::signed(Value::Signed(-1), Value::Signed(1), Ordering::Less)]
-    #[case::unsigned(Value::Unsigned(10), Value::Unsigned(9), Ordering::Greater)]
-    #[case::real(Value::Real(0.5), Value::Real(0.25), Ordering::Greater)]
-    #[case::text(Value::Text(b"B".to_vec()), Value::Text(b"a".to_vec()), Ordering::Less)]
-    #[case::version(
-        Value::Version(b"ttys2".to_vec()),
-        Value::Version(b"ttys10".to_vec()),
-        Ordering::Less
-    )]
-    #[case::same(Value::Same, Value::Same, Ordering::Equal)]
-    fn values_compare_as_procps_ng_compares_them(
-        #[case] left: Value,
-        #[case] right: Value,
-        #[case] expected: Ordering,
-    ) {
-        assert_eq!(left.compare(&right), expected);
     }
 }

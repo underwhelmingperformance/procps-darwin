@@ -16,7 +16,7 @@ use darwin_proc::Pid;
 
 use crate::{
     c_number::{Base, strtol, whole_strtoul},
-    ps::system::System,
+    system::System,
     top::{
         error::{TopError, UsageError},
         fields::Field,
@@ -499,7 +499,7 @@ mod tests {
 
     use super::{Context, delay, parse};
     use crate::{
-        ps::system::testing::FakeSystem,
+        system::testing::FakeSystem,
         top::{
             error::{TopError, UsageError},
             fields::Field,

@@ -20,8 +20,8 @@ use crate::{
         help,
         options::{Command, Info, Options},
         specifier,
-        system::System,
     },
+    system::System,
 };
 
 /// What `--info` reports about `ps` itself, which `ps` reads from the
@@ -173,9 +173,11 @@ mod tests {
     use rstest::rstest;
 
     use super::{Itself, info_text};
-    use crate::ps::{
-        options::{Info, Screen},
-        personality::Personality,
+    use crate::{
+        ps::{
+            options::{Info, Screen},
+            personality::Personality,
+        },
         system::testing::FakeSystem,
     };
 

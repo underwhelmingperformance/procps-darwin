@@ -20,12 +20,9 @@ use procps_core::{
 
 use crate::{
     c_number::{Base, whole_strtol},
-    linux,
-    ps::{
-        names::Names,
-        print::{self, Context},
-        system::System,
-    },
+    linux::{self, Clock},
+    names::Names,
+    system::System,
     top::{
         fields::Field,
         options::{CpuMode, Options, Tasks, Width, Window, WindowFlags},
@@ -34,6 +31,7 @@ use crate::{
         summary::{Counts, Facts, Screen, Summary},
         window::{Columns, Scroll, TaskArea},
     },
+    values::Frame,
 };
 
 /// The columns of the `dumb` terminal, which procps-ng's batch mode asks
@@ -75,8 +73,6 @@ pub(crate) struct Invocation<'a> {
     pub(crate) egid: u32,
     /// The locale's character encoding.
     pub(crate) charset: Charset,
-    /// The size of a memory page.
-    pub(crate) page_size: u64,
     /// Breaks a time down in the local time zone.
     pub(crate) calendar: fn(i64) -> Option<CalendarTime>,
     /// The users, the environment and the terminal.
@@ -128,13 +124,16 @@ pub(crate) fn screen(width: Width, system: &dyn System) -> Screen {
 
 /// Inputs of a field, whether shown or used only for sorting.
 fn groups(field: Field, flags: WindowFlags) -> &'static [FieldGroup] {
-    use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, TaskMemory, Usage};
+    use FieldGroup::{
+        Arguments, Environment, FileDescriptorCount, RegionTotals, TaskMemory, Unique, Usage,
+    };
 
     match field {
         Field::Command if flags.contains(WindowFlags::SHOW_CMDLIN) => &[Arguments],
         Field::Environment => &[Environment],
-        Field::OpenFiles => &[FileDescriptors],
-        Field::Code | Field::Data | Field::Unique => &[Usage, Regions],
+        Field::OpenFiles => &[FileDescriptorCount],
+        Field::Code | Field::Data => &[RegionTotals],
+        Field::Unique => &[Usage, Unique],
         Field::Swap | Field::ResidentAnonymous | Field::ResidentFile => &[TaskMemory],
         Field::Used => &[Usage, TaskMemory],
         Field::Priority
@@ -323,17 +322,13 @@ impl Frames<'_> {
     /// mode: the summary area, the task area, and an empty line.
     fn frame(&mut self, sample: Sample<'_>, identities: &Snapshot) -> Vec<u8> {
         let invocation = self.invocation;
-        let settings = print::Settings {
+        let mut context = Frame {
+            identities,
             caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
+            clock: Clock::new(sample.snapshot),
             charset: invocation.charset,
-            modifiers: crate::ps::options::Modifiers::empty(),
-            date_format: None,
-            page_size: invocation.page_size,
-            calendar: invocation.calendar,
-            forest: None,
+            names: Names::new(invocation.system),
         };
-        let names = Names::new(invocation.system);
-        let mut context = Context::new(sample.snapshot, identities, settings, names);
         let tasks = sample.tasks;
         let mut counts = Counts::default();
 
@@ -495,9 +490,9 @@ mod tests {
 
     use super::{Invocation, Pause, cpu_maximum, finished, request, run, screen};
     use crate::{
-        ps::{
-            print::tests::system,
-            system::{WindowSize, testing::FakeSystem},
+        system::{
+            WindowSize,
+            testing::{FakeSystem, system},
         },
         top::{
             fields::Field,
@@ -528,7 +523,7 @@ mod tests {
             } else {
                 snapshots[0].clone()
             };
-            let mut source = FixtureSource::new(next.taken, next.uptime, next.processes);
+            let mut source = FixtureSource::new(next.taken, next.uptime, next.processes.into())?;
 
             if let Some(system) = next.system {
                 source = source.with_system(system);
@@ -565,7 +560,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -630,7 +624,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -688,7 +681,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -1000,7 +992,6 @@ mod tests {
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
-            page_size: 16_384,
             calendar: CalendarTime::utc,
             system: &system,
         };
@@ -1042,7 +1033,7 @@ mod tests {
                         FieldGroup::Arguments,
                         FieldGroup::Usage,
                         FieldGroup::Threads,
-                        FieldGroup::Regions
+                        FieldGroup::RegionTotals
                     ],
                     true,
                     Some(1)
@@ -1158,9 +1149,9 @@ mod tests {
                 vec![
                     FieldGroup::Usage,
                     FieldGroup::Threads,
-                    FieldGroup::Regions,
-                    FieldGroup::FileDescriptors,
                     FieldGroup::TaskMemory,
+                    FieldGroup::RegionTotals,
+                    FieldGroup::FileDescriptorCount,
                 ],
                 true,
                 Some(2)

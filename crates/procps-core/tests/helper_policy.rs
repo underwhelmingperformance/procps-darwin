@@ -44,7 +44,7 @@ fn process(
             .fold(SnapshotRequest::default(), SnapshotRequest::with)
             .for_processes([Pid::current()]),
     )?;
-    let [mut process] = <[Process; 1]>::try_from(snapshot.processes)
+    let [mut process] = <[Process; 1]>::try_from(Vec::from(snapshot.processes))
         .map_err(|processes| format!("expected one process, found {processes:?}"))?;
     let flags = process.info.flags.bits() & !P_SUGID;
 
@@ -70,13 +70,18 @@ fn process(
 #[test]
 fn every_user_reads_the_number_of_descriptors() -> Result<(), Box<dyn std::error::Error>> {
     let process = process([OWNER; 3], [GROUP; 3], false)?;
-    let count = process.file_descriptor_count;
+    let count = process.file_descriptors.count();
     let redacted =
         caller(OWNER + 1).redact(snapshot(vec![process.clone()]), &later(vec![process]))?;
     let fields: Vec<_> = redacted
         .processes
-        .into_iter()
-        .map(|process| (process.file_descriptors, process.file_descriptor_count))
+        .iter()
+        .map(|process| {
+            (
+                process.file_descriptors.details(),
+                process.file_descriptors.count(),
+            )
+        })
         .collect();
 
     assert_eq!(
@@ -86,25 +91,51 @@ fn every_user_reads_the_number_of_descriptors() -> Result<(), Box<dyn std::error
                 .as_ref()
                 .is_some_and(|count| count.available().is_some())
         ),
-        (vec![(Some(Field::Denied), count)], true)
+        (vec![(Some(&Field::Denied), count)], true)
     );
 
     Ok(())
 }
 
-/// `process` without the values that only its owner and root may read.
-fn withheld(process: Process) -> Process {
-    Process {
+/// Check the aggregates and private details separately, since the public
+/// constructors cannot supply independent totals and lists.
+fn check_projection(actual: &Snapshot, process: Process, visible: bool) {
+    if visible {
+        assert_eq!(actual, &snapshot(vec![process]));
+        return;
+    }
+    let read = &actual.processes[0];
+    assert_eq!(
+        (
+            read.regions.totals(),
+            read.regions.unique(),
+            read.regions.details()
+        ),
+        (
+            process.regions.totals(),
+            Some(Field::Denied),
+            Some(&Field::Denied)
+        )
+    );
+    assert_eq!(
+        (
+            read.file_descriptors.count(),
+            read.file_descriptors.details()
+        ),
+        (process.file_descriptors.count(), Some(&Field::Denied))
+    );
+    let expected = Process {
         environment: Some(Field::Denied),
         usage: process.usage.map(|usage| Usage {
             counters: Field::Denied,
             ..usage
         }),
-        regions: Some(Field::Denied),
-        file_descriptors: Some(Field::Denied),
+        regions: read.regions.clone(),
+        file_descriptors: read.file_descriptors.clone(),
         working_directory: Some(Field::Denied),
         ..process
-    }
+    };
+    assert_eq!(actual, &snapshot(vec![expected]));
 }
 
 /// A snapshot of `processes`.
@@ -112,7 +143,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::from_secs(1),
-        processes,
+        processes: processes.try_into().expect("ordered fixture records"),
         system: None,
     }
 }
@@ -121,6 +152,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
 /// identities.
 fn later(processes: Vec<Process>) -> FixtureSource {
     FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::from_secs(2), processes)
+        .expect("distinct fixture PIDs")
 }
 
 /// A caller with the user ID `uid` and the group ID [`GROUP`].
@@ -148,15 +180,13 @@ fn only_the_owner_and_root_read_private_values(
     #[case] visible: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let process = process(users, groups, changed_credentials)?;
-    let expected = if visible {
-        process.clone()
-    } else {
-        withheld(process.clone())
-    };
-
-    assert_eq!(
-        caller(uid).redact(snapshot(vec![process.clone()]), &later(vec![process]))?,
-        snapshot(vec![expected])
+    check_projection(
+        &caller(uid).redact(
+            snapshot(vec![process.clone()]),
+            &later(vec![process.clone()]),
+        )?,
+        process,
+        visible,
     );
 
     Ok(())
@@ -199,15 +229,10 @@ fn a_change_during_the_snapshot_withholds_private_values(
         Change::Exited => Vec::new(),
         Change::None | Change::SetuidProgram | Change::Replaced => vec![changed],
     });
-    let expected = if visible {
-        process.clone()
-    } else {
-        withheld(process.clone())
-    };
-
-    assert_eq!(
-        caller(OWNER).redact(snapshot(vec![process]), &later)?,
-        snapshot(vec![expected])
+    check_projection(
+        &caller(OWNER).redact(snapshot(vec![process.clone()]), &later)?,
+        process,
+        visible,
     );
 
     Ok(())
@@ -248,6 +273,54 @@ fn groups_that_the_request_left_out_stay_out() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[rstest]
+#[case::root(0, false, true)]
+#[case::owner(OWNER, false, true)]
+#[case::changed_credentials(OWNER, true, false)]
+#[case::another_user(OWNER + 1, false, false)]
+fn only_the_owner_and_root_read_uss_without_region_details(
+    #[case] uid: u32,
+    #[case] changed: bool,
+    #[case] visible: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let full = process([OWNER; 3], [GROUP; 3], false)?;
+    let sizes = full.linux_sizes();
+    let count = full.file_descriptors.count();
+    let mut after = full.clone();
+    if changed {
+        execute_setuid_root(&mut after.info);
+    }
+    let request = SnapshotRequest::default()
+        .with(FieldGroup::RegionTotals)
+        .with(FieldGroup::Unique)
+        .with(FieldGroup::FileDescriptorCount);
+    let read = later(vec![full]).snapshot(&request)?;
+    let redacted = caller(uid).redact(read, &later(vec![after]))?;
+    let projected = &redacted.processes[0];
+    assert_eq!(
+        (
+            projected.regions.details(),
+            projected.file_descriptors.details(),
+            projected.file_descriptors.count()
+        ),
+        (None, None, count)
+    );
+    let actual = projected.linux_sizes();
+    assert_eq!(
+        (actual.text, actual.data_and_stack, actual.unique),
+        (
+            sizes.text,
+            sizes.data_and_stack,
+            if visible {
+                sizes.unique
+            } else {
+                Some(Field::Denied)
+            }
+        )
+    );
+    Ok(())
+}
+
 struct NoReading;
 
 impl ProcessSource for NoReading {
@@ -261,14 +334,16 @@ fn a_second_read_requires_a_private_value_the_caller_might_receive()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut record = process([OWNER; 3], [GROUP; 3], false)?;
     let stranger = caller(OWNER + 1);
-    assert_eq!(
-        stranger.redact(snapshot(vec![record.clone()]), &NoReading)?,
-        snapshot(vec![withheld(record.clone())])
+    check_projection(
+        &stranger.redact(snapshot(vec![record.clone()]), &NoReading)?,
+        record.clone(),
+        false,
     );
     record.environment = Some(Field::Failed);
     record.working_directory = Some(Field::Unsupported);
-    record.file_descriptors = Some(Field::Denied);
-    record.regions = Some(Field::Denied);
+    record = record
+        .with_file_descriptors(Field::Denied)
+        .with_regions(Field::Denied);
     record.usage.as_mut().expect("usage requested").counters = Field::Failed;
     assert_eq!(
         caller(OWNER).redact(snapshot(vec![record.clone()]), &NoReading)?,
@@ -282,6 +357,7 @@ fn a_second_read_requires_a_private_value_the_caller_might_receive()
 #[case::directory(FieldGroup::WorkingDirectory)]
 #[case::descriptors(FieldGroup::FileDescriptors)]
 #[case::regions(FieldGroup::Regions)]
+#[case::uss(FieldGroup::Unique)]
 #[case::counters(FieldGroup::Usage)]
 fn each_private_value_requires_a_second_reading(
     #[case] group: FieldGroup,

@@ -7,14 +7,20 @@
 //! calls [`top::entry`].
 
 mod c_number;
+mod ctype;
 mod linux;
+mod names;
 pub mod observability;
 pub mod output;
 pub mod pgrep;
 mod program;
 pub mod ps;
 mod signal;
+mod sort_value;
 mod strerror;
+mod system;
 pub mod top;
+mod values;
+mod version_order;
 
 pub use program::program_name;

@@ -10,15 +10,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use darwin_proc::{Pid, ProcessorTicks};
-use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, LinuxTask, Process, Snapshot};
+use procps_core::{
+    LinuxCpu, LinuxMemory, LinuxSwap, LinuxTask, Process, ProcessIdentity, Snapshot,
+};
 
 use crate::{
-    ps::print::{cpu_ticks, major_faults, minor_faults},
     top::options::{CpuMode, Tasks},
+    values::{cpu_ticks, major_faults, minor_faults},
 };
 
 /// Linux's clock ticks per second (`Hertz`), as a `float`.
@@ -27,14 +29,6 @@ const HERTZ: f32 = 100.0;
 /// The seconds between two updates of the memory figures that the frames
 /// show. procps-ng reads `/proc/meminfo` only this often.
 const MEMORY_INTERVAL: i64 = 3;
-
-/// The unrounded Darwin start time distinguishes generations even within
-/// one Linux clock tick.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ProcessIdentity {
-    pid: Pid,
-    start_time: SystemTime,
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ThreadId(u64);
@@ -50,11 +44,7 @@ enum TaskKey {
 
 impl TaskKey {
     fn of(task: &LinuxTask<'_>) -> Self {
-        let info = &task.process().info;
-        let owner = ProcessIdentity {
-            pid: info.pid,
-            start_time: info.start_time,
-        };
+        let owner = ProcessIdentity::from(&task.process().info);
         match task.thread() {
             Some(thread) => Self::Thread {
                 owner,
@@ -167,15 +157,8 @@ impl Selection<'_> {
     /// pid.
     fn processes<'a>(&self, snapshot: &'a Snapshot) -> Vec<&'a Process> {
         let processes = &snapshot.processes;
-        let find = |pid: &Pid| {
-            processes
-                .binary_search_by_key(pid, |process| process.info.pid)
-                .ok()
-                .map(|index| &processes[index])
-        };
-
         match self.pids {
-            Some(pids) => pids.iter().filter_map(find).collect(),
+            Some(pids) => pids.iter().filter_map(|&pid| processes.find(pid)).collect(),
             None => processes.iter().collect(),
         }
     }
@@ -469,7 +452,7 @@ pub(crate) mod tests {
         Snapshot {
             taken: SystemTime::UNIX_EPOCH + Duration::from_secs(BOOT) + uptime,
             uptime,
-            processes,
+            processes: procps_core::Processes::new(processes).expect("distinct fixture PIDs"),
             system: Some(system),
         }
     }

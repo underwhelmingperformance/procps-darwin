@@ -19,20 +19,18 @@ use procps_core::{Charset, LinuxTask, Process};
 
 use crate::{
     linux,
-    ps::{
-        print::{
-            self, Context, architecture, counters, cpu_ticks, cpu_ticks_with_children,
-            energy_millijoules, executable, major_faults, minor_faults, open_files, resources,
-            sizes, supplementary_gids, supplementary_groups, task_info, terminal, unique_size,
-            utilization, utilization_with_children,
-        },
-        sort::Value,
-    },
+    sort_value::Value,
     top::{
         fields::Field,
         options::{Scale, WindowFlags},
         sample::Delta,
         text::{self, TimeUnit},
+    },
+    values::{
+        self, Frame, architecture, counters, cpu_ticks, cpu_ticks_with_children,
+        energy_millijoules, executable, major_faults, minor_faults, open_files, resources, sizes,
+        supplementary_gids, supplementary_groups, task_info, terminal, unique_size, utilization,
+        utilization_with_children,
     },
 };
 
@@ -176,12 +174,12 @@ impl CommandLines {
 /// The command name or command line of `row`, with the forest view's
 /// indentation (`forest_display`). Only the unindented line is shared.
 fn command(
-    context: &Context<'_>,
+    context: &Frame<'_>,
     row: &Row<'_>,
     flags: WindowFlags,
     lines: &mut CommandLines,
 ) -> Rc<OsString> {
-    let charset = context.charset();
+    let charset = context.charset;
     let which = if flags.contains(WindowFlags::SHOW_CMDLIN) {
         lines.for_cell(&row.task, charset)
     } else {
@@ -250,7 +248,7 @@ pub(crate) fn cell(
     field: Field,
     row: &Row<'_>,
     width: usize,
-    context: &mut Context<'_>,
+    context: &mut Frame<'_>,
     settings: &Settings,
     lines: &mut CommandLines,
 ) -> Vec<u8> {
@@ -329,8 +327,7 @@ pub(crate) fn cell(
         Field::Pgrp => text::number(i64::from(info.pgid.as_raw()), width, numbers),
         Field::Tgid => text::number(i64::from(info.pid.as_raw()), width, numbers),
         Field::Sid => number(
-            linux::session(context.identities(), process)
-                .map(|session| i64::from(session.as_raw())),
+            linux::session(context.identities, process).map(|session| i64::from(session.as_raw())),
         ),
         Field::Tpgid => text::number(
             i64::from(
@@ -451,17 +448,14 @@ pub(crate) fn cell(
         Field::TimeHundredths | Field::Time => {
             time(shown_ticks(task, settings.flags), TimeUnit::Seconds)
         }
-        Field::Started => time(
-            Some(context.clock().tick(info.start_time)),
-            TimeUnit::Minutes,
-        ),
+        Field::Started => time(Some(context.clock.tick(info.start_time)), TimeUnit::Minutes),
         Field::Elapsed => {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
                 reason = "procps-ng converts the ticks to an unsigned long long"
             )]
-            let ticks = (print::elapsed(context, process) * 100.0) as u64;
+            let ticks = (values::elapsed(context, process) * 100.0) as u64;
 
             time(Some(ticks), TimeUnit::Hours)
         }
@@ -469,27 +463,27 @@ pub(crate) fn cell(
         Field::Tty => text::text(&terminal(process, false), width, strings),
         Field::Architecture => text::text(architecture(process), width, strings),
         Field::Euser => {
-            let name = context.names().user(credentials.euid.as_raw()).to_vec();
+            let name = context.names.user(credentials.euid.as_raw()).to_vec();
 
             text::wide_text(&name, width, strings)
         }
         Field::Ruser => {
-            let name = context.names().user(credentials.ruid.as_raw()).to_vec();
+            let name = context.names.user(credentials.ruid.as_raw()).to_vec();
 
             text::wide_text(&name, width, strings)
         }
         Field::Suser => {
-            let name = context.names().user(credentials.svuid.as_raw()).to_vec();
+            let name = context.names.user(credentials.svuid.as_raw()).to_vec();
 
             text::wide_text(&name, width, strings)
         }
         Field::Egroup => {
-            let name = context.names().group(credentials.egid.as_raw()).to_vec();
+            let name = context.names.group(credentials.egid.as_raw()).to_vec();
 
             text::wide_text(&name, width, strings)
         }
         Field::Environment => text::wide_text(
-            process.linux_environment_line(context.charset()).as_bytes(),
+            process.linux_environment_line(context.charset).as_bytes(),
             width,
             strings,
         ),
@@ -548,7 +542,7 @@ pub(crate) fn cell(
 pub(crate) fn sort_value(
     field: Field,
     row: &Row<'_>,
-    context: &mut Context<'_>,
+    context: &mut Frame<'_>,
     flags: WindowFlags,
 ) -> Value {
     let task = &row.task;
@@ -565,8 +559,7 @@ pub(crate) fn sort_value(
         Field::Pgrp => Value::Signed(i64::from(info.pgid.as_raw())),
         Field::Tgid => Value::Signed(i64::from(info.pid.as_raw())),
         Field::Sid => signed(
-            linux::session(context.identities(), process)
-                .map(|session| i64::from(session.as_raw())),
+            linux::session(context.identities, process).map(|session| i64::from(session.as_raw())),
         ),
         Field::Tpgid => Value::Signed(i64::from(
             info.terminal
@@ -584,10 +577,10 @@ pub(crate) fn sort_value(
         Field::Ruid => Value::Unsigned(u64::from(credentials.ruid.as_raw())),
         Field::Suid => Value::Unsigned(u64::from(credentials.svuid.as_raw())),
         Field::Egid => Value::Unsigned(u64::from(credentials.egid.as_raw())),
-        Field::Euser => name(context.names().user(credentials.euid.as_raw())),
-        Field::Ruser => name(context.names().user(credentials.ruid.as_raw())),
-        Field::Suser => name(context.names().user(credentials.svuid.as_raw())),
-        Field::Egroup => name(context.names().group(credentials.egid.as_raw())),
+        Field::Euser => name(context.names.user(credentials.euid.as_raw())),
+        Field::Ruser => name(context.names.user(credentials.ruid.as_raw())),
+        Field::Suser => name(context.names.user(credentials.svuid.as_raw())),
+        Field::Egroup => name(context.names.group(credentials.egid.as_raw())),
         Field::Tty => Value::Version(terminal(process, false)),
         Field::Cpu => unsigned(row.delta.ticks.map(u64::from)),
         Field::Time | Field::TimeHundredths => unsigned(shown_ticks(task, flags)),
@@ -628,18 +621,18 @@ pub(crate) fn sort_value(
         Field::Energy => unsigned(energy_millijoules(process)),
         Field::Flags => Value::Unsigned(process.linux_flags()),
         // `window` sorts full command lines by their shared strings.
-        Field::Command => Value::Text(task.command(context.charset()).into_vec()),
+        Field::Command => Value::Text(task.command(context.charset).into_vec()),
         Field::Environment => Value::Text(
             process
-                .linux_environment_line(context.charset())
+                .linux_environment_line(context.charset)
                 .as_bytes()
                 .to_vec(),
         ),
         Field::Executable => Value::Text(executable(context, process)),
         Field::SupplementaryGids => Value::Text(supplementary_gids(process)),
         Field::SupplementaryGroups => Value::Text(supplementary_groups(context, process)),
-        Field::Started => Value::Unsigned(context.clock().tick(info.start_time)),
-        Field::Elapsed => Value::Real(print::elapsed(context, process)),
+        Field::Started => Value::Unsigned(context.clock.tick(info.start_time)),
+        Field::Elapsed => Value::Real(values::elapsed(context, process)),
         Field::Utilization => utilization(context, task).map_or(Value::Missing, Value::Real),
         Field::UtilizationWithChildren => {
             utilization_with_children(context, task).map_or(Value::Missing, Value::Real)
@@ -688,15 +681,8 @@ mod tests {
 
     use super::{CommandLines, Row, Settings, command, sort_value};
     use crate::{
-        ps::{
-            names::Names,
-            options::Modifiers,
-            print::{
-                Context,
-                tests::{settings, system},
-            },
-            sort::Value,
-        },
+        sort_value::Value,
+        system::testing::system,
         top::{
             fields::{Field, PID_WIDTH, Width},
             options::{Scale, WindowFlags},
@@ -705,6 +691,7 @@ mod tests {
                 tests::{busy, snapshot, system as host},
             },
         },
+        values::{Frame, tests::frame},
     };
 
     /// One isolated cell, with no other rows sharing its command line.
@@ -712,7 +699,7 @@ mod tests {
         field: Field,
         row: &Row<'_>,
         width: usize,
-        context: &mut Context<'_>,
+        context: &mut Frame<'_>,
         settings: &Settings,
     ) -> Vec<u8> {
         super::cell(
@@ -774,12 +761,7 @@ mod tests {
     fn a_field_shows_procps_ng_s_text(#[case] field: Field, #[case] expected: &str) {
         let snapshot = snapshot(1.0, vec![busy(10, 50, 100, 10)], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
@@ -827,12 +809,7 @@ mod tests {
 
         let snapshot = snapshot(1.0, vec![process], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags,
             scale: Scale::Mebibytes,
@@ -873,19 +850,14 @@ mod tests {
         process.arguments = Some(procps_core::Field::Available(vec!["example".into()]));
         let snapshot = snapshot(1.0, vec![process], host(&[]));
         let system = system();
-        let context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let context = frame(&snapshot, &system);
         let row = Row {
             task: snapshot.processes[0].linux_task(),
             delta: Delta::default(),
             level: 0,
         };
         let mut lines = CommandLines::default();
-        let sorted = lines.get(&row.task, context.charset());
+        let sorted = lines.get(&row.task, context.charset);
         let shown = command(&context, &row, WindowFlags::DEFAULT, &mut lines);
         assert!(std::rc::Rc::ptr_eq(&sorted, &shown));
         assert!(lines.0.is_empty());
@@ -921,12 +893,7 @@ mod tests {
     ) {
         let snapshot = snapshot(1.0, vec![busy(10, 0, 0, 0)], host(&[]));
         let system = system();
-        let context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let context = frame(&snapshot, &system);
         let flags = WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN;
         let row = Row {
             task: snapshot.processes[0].linux_task(),
@@ -953,12 +920,7 @@ mod tests {
     ) {
         let snapshot = snapshot(1.0, vec![threaded(false)], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
@@ -1002,12 +964,7 @@ mod tests {
     fn a_zombie_has_no_memory_of_any_kind(#[case] field: Field, #[case] expected: &str) {
         let snapshot = snapshot(1.0, vec![threaded(true)], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
@@ -1041,12 +998,7 @@ mod tests {
     ) {
         let snapshot = snapshot(1.0, vec![threaded(false)], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let task = if thread {
             snapshot.processes[0].linux_tasks()[0]
         } else {
@@ -1082,12 +1034,7 @@ mod tests {
 
         let snapshot = snapshot(1.0, vec![process], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
@@ -1138,12 +1085,7 @@ mod tests {
         ]));
         let snapshot = snapshot(1.0, vec![process], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
@@ -1182,12 +1124,7 @@ mod tests {
     ) {
         let snapshot = snapshot(1.0, vec![busy(10, 0, 0, 0)], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,

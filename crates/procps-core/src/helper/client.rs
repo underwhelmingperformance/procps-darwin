@@ -21,8 +21,7 @@ use rustix::{
 };
 
 use crate::{
-    Field, FieldGroup, Process, ProcessSource, RegionTotals, Snapshot, SnapshotRequest,
-    SourceError,
+    Field, FieldGroup, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError,
     helper::{Deadline, ProtocolError, ReadMessage, Refusal, Request, Response, WriteMessage},
 };
 
@@ -309,12 +308,17 @@ impl HelperSource {
             Err(error) => return Err(error.into()),
         }
 
-        match connection.read_message::<Response>()? {
-            Response::Snapshot(snapshot) => {
+        match connection.read_message::<Response>() {
+            Ok(Response::Snapshot(snapshot)) => {
                 validate(&snapshot, request)?;
                 Ok(*snapshot)
             }
-            Response::Refused(refusal) => Err(HelperError::Refused(refusal)),
+            Ok(Response::Refused(refusal)) => Err(HelperError::Refused(refusal)),
+            // A domain invariant failed while decoding the snapshot.
+            Err(ProtocolError::Encoding(postcard::Error::SerdeDeCustom)) => {
+                Err(HelperError::InvalidSnapshot)
+            }
+            Err(error) => Err(error.into()),
         }
     }
 }
@@ -326,18 +330,13 @@ fn validate(snapshot: &Snapshot, request: &SnapshotRequest) -> Result<(), Helper
         return Err(HelperError::InvalidSnapshot);
     }
 
-    let mut previous = None;
     for process in &snapshot.processes {
-        let pid = process.info.pid;
-        if pid.as_raw() < 0
-            || previous.is_some_and(|last| pid <= last)
-            || !request.selects(pid)
+        if !request.selects(process.info.pid)
             || !has_requested_groups(process, request)
-            || !consistent_summaries(process)
+            || !regions_fit_address_space(process)
         {
             return Err(HelperError::InvalidSnapshot);
         }
-        previous = Some(pid);
     }
     Ok(())
 }
@@ -351,41 +350,27 @@ fn has_requested_groups(process: &Process, request: &SnapshotRequest) -> bool {
             FieldGroup::Environment => process.environment.is_some() == wanted,
             FieldGroup::Usage => process.usage.is_some() == wanted,
             FieldGroup::Threads => process.threads.is_some() == wanted,
-            FieldGroup::Regions => {
-                process.regions.is_some() == wanted && process.region_totals.is_some() == wanted
-            }
-            FieldGroup::FileDescriptors => {
-                process.file_descriptors.is_some() == wanted
-                    && process.file_descriptor_count.is_some() == wanted
-            }
+            FieldGroup::RegionTotals => process.regions.totals().is_some() == wanted,
+            FieldGroup::Unique => process.regions.unique().is_some() == wanted,
+            FieldGroup::Regions => process.regions.details().is_some() == wanted,
+            FieldGroup::FileDescriptorCount => process.file_descriptors.count().is_some() == wanted,
+            FieldGroup::FileDescriptors => process.file_descriptors.details().is_some() == wanted,
             FieldGroup::WorkingDirectory => process.working_directory.is_some() == wanted,
             FieldGroup::TaskMemory => process.task_memory.is_some() == wanted,
         }
     })
 }
 
-/// The helper may withhold the details but still send their public summaries.
-fn consistent_summaries(process: &Process) -> bool {
-    if let Some(Field::Available(descriptors)) = &process.file_descriptors
-        && process.file_descriptor_count != Some(Field::Available(descriptors.len()))
-    {
-        return false;
-    }
-
-    if let Some(Field::Available(regions)) = &process.regions {
-        // Bound both sums before applying the normal region accounting to
-        // sizes from the wire. A process's regions fit in one address space.
-        if regions
-            .iter()
-            .try_fold(0_u64, |size, region| size.checked_add(region.size))
-            .is_none()
-        {
-            return false;
-        }
-        let totals = RegionTotals::from(regions.as_slice());
-        return process.region_totals == Some(Field::Available(totals));
-    }
-    true
+/// Decoding already checked the aggregates against any available details.
+/// The regions of one process must also fit in a single address space.
+fn regions_fit_address_space(process: &Process) -> bool {
+    let Some(Field::Available(regions)) = process.regions.details() else {
+        return true;
+    };
+    regions
+        .iter()
+        .try_fold(0_u64, |size, region| size.checked_add(region.size))
+        .is_some()
 }
 
 impl ProcessSource for HelperSource {

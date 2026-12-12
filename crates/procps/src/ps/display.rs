@@ -12,21 +12,23 @@ use std::{collections::BTreeSet, io::Write};
 
 use darwin_proc::{CalendarTime, Gid, Pid, Status, Uid};
 use procps_core::{
-    Charset, FieldGroup, LinuxTask, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError,
-    helper::Caller,
+    Charset, FieldGroup, LinuxTask, Process, ProcessIdentity, ProcessSource, Snapshot,
+    SnapshotRequest, SourceError, helper::Caller,
 };
 
-use crate::ps::{
-    error::PsError,
-    forest::{self, Branch},
-    format::{Content, Order},
-    layout::{self, Layout},
+use crate::{
     names::Names,
-    options::{DisplayMode, Options},
-    print::{self, Cell, Context},
-    selection::Myself,
-    sort,
-    specifier::Print,
+    ps::{
+        error::PsError,
+        forest::{self, Branch},
+        format::{Content, Order},
+        layout::{self, Layout},
+        options::{DisplayMode, Options},
+        print::{self, Cell, Context},
+        selection::Myself,
+        sort,
+        specifier::Print,
+    },
     system::System,
 };
 
@@ -196,15 +198,6 @@ impl Listing {
     }
 }
 
-/// The index of the process `pid` in `snapshot`, whose processes are in
-/// ascending order of pid.
-fn find(snapshot: &Snapshot, pid: Pid) -> Option<usize> {
-    snapshot
-        .processes
-        .binary_search_by_key(&pid, |process| process.info.pid)
-        .ok()
-}
-
 /// Reads the processes that `options` may select from `source`. The first
 /// snapshot has the identity of every process. If the columns, the sort
 /// keys, the selection or the rows need more than the identity, a second
@@ -243,14 +236,16 @@ fn read(
     let identities = source.snapshot(&first)?;
     let myself = Myself {
         euid: invocation.euid,
-        terminal: find(&identities, invocation.myself)
-            .and_then(|index| identities.processes[index].info.terminal)
+        terminal: identities
+            .processes
+            .find(invocation.myself)
+            .and_then(|process| process.info.terminal)
             .map(|terminal| terminal.device),
     };
     let candidates: Vec<usize> = match selection.direct_pids() {
         Some(pids) => pids
             .iter()
-            .filter_map(|&pid| find(&identities, Pid::from(pid)))
+            .filter_map(|&pid| identities.processes.position(Pid::from(pid)))
             .collect(),
         None => (0..identities.processes.len())
             .filter(|&index| identities.processes[index].info.pid.as_raw() != 0)
@@ -292,22 +287,26 @@ fn read(
                 .map(|&index| identities.processes[index].info.pid),
         ),
     )?;
+    // Reconcile each record once, even if the caller requested it repeatedly.
+    let mut records = Vec::from(data.processes);
+    records.retain_mut(|process| {
+        let Some(before) = identities.processes.find(process.info.pid) else {
+            return false;
+        };
+        if ProcessIdentity::from(&process.info) != ProcessIdentity::from(&before.info) {
+            return false;
+        }
+        if per_thread && process.info.status != Status::Zombie {
+            process.threads.clone_from(&before.threads);
+        }
+        true
+    });
+    data.processes = records.try_into()?;
     let candidates = candidates
         .into_iter()
         .filter_map(|index| {
-            let identity = &identities.processes[index];
-            let row = find(&data, identity.info.pid)?;
-            let process = &mut data.processes[row];
-
-            if process.info.start_time != identity.info.start_time {
-                return None;
-            }
-
-            if per_thread && process.info.status != Status::Zombie {
-                process.threads.clone_from(&identity.threads);
-            }
-
-            Some(row)
+            data.processes
+                .position(identities.processes[index].info.pid)
         })
         .collect();
 
@@ -469,11 +468,14 @@ mod tests {
     use rstest::rstest;
 
     use super::{Invocation, data_request, list, read, select};
-    use crate::ps::{
-        error::PsError,
-        options::{Command, Modifiers, Options},
-        parser,
-        print::tests::{TAKEN, UPTIME, resources, snapshot, system, task},
+    use crate::{
+        ps::{
+            error::PsError,
+            options::{Command, Modifiers, Options},
+            parser,
+            print::tests::{TAKEN, UPTIME, resources, snapshot, task},
+        },
+        system::testing::system,
     };
 
     /// The pid of `ps` itself in the fixtures.
@@ -587,6 +589,7 @@ mod tests {
                     Duration::from_secs(UPTIME),
                     processes,
                 )
+                .expect("distinct fixture PIDs")
                 .with_system(snapshot(Vec::new()).system.expect("a system")),
                 requests: RefCell::new(Vec::new()),
             }
@@ -1098,8 +1101,8 @@ mod tests {
             let mut snapshots = self.snapshots.borrow_mut();
 
             if *snapshots > 0 {
-                for process in snapshot
-                    .processes
+                let mut records = Vec::from(snapshot.processes);
+                for process in records
                     .iter_mut()
                     .filter(|process| process.info.pid == Pid::from(400))
                 {
@@ -1111,6 +1114,7 @@ mod tests {
                         .wants(FieldGroup::Threads)
                         .then_some(Field::Unsupported);
                 }
+                snapshot.processes = records.try_into()?;
             }
 
             *snapshots += 1;
@@ -1357,8 +1361,8 @@ mod tests {
         &["-o", "%mem"],
         SnapshotRequest::default().with(FieldGroup::Usage).with_system()
     )]
-    #[case::regions(&["-o", "trs"], usage().with(FieldGroup::Regions))]
-    #[case::data_and_stack(&["-o", "size"], usage().with(FieldGroup::Regions))]
+    #[case::regions(&["-o", "trs"], usage().with(FieldGroup::RegionTotals))]
+    #[case::data_and_stack(&["-o", "size"], usage().with(FieldGroup::RegionTotals))]
     #[case::sort_key(&["-o", "pid", "--sort", "cmd"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::running(&["r", "-o", "pid"], threads_and(&[FieldGroup::Usage]))]
     #[case::sort_by_state(&["-o", "pid", "--sort=state"], threads_and(&[FieldGroup::Usage]))]
@@ -1373,11 +1377,11 @@ mod tests {
     #[case::environment_without_a_command(&["e", "-o", "pid"], SnapshotRequest::default())]
     #[case::descriptors(
         &["-o", "fds"],
-        SnapshotRequest::default().with(FieldGroup::FileDescriptors)
+        SnapshotRequest::default().with(FieldGroup::FileDescriptorCount)
     )]
     #[case::unique(
         &["-o", "uss"],
-        usage().with(FieldGroup::Regions)
+        usage().with(FieldGroup::Unique)
     )]
     #[case::identity_values(&["-o", "exe,supgid,supgrp,lim"], SnapshotRequest::default())]
     #[case::read_bytes(&["-o", "rbytes"], SnapshotRequest::default().with(FieldGroup::Usage))]
@@ -1385,15 +1389,15 @@ mod tests {
     #[case::cpu_use_with_children(&["-o", "cuc"], SnapshotRequest::default().with(FieldGroup::Usage))]
     #[case::sort_by_descriptors(
         &["-o", "pid", "--sort", "fds"],
-        SnapshotRequest::default().with(FieldGroup::FileDescriptors)
+        SnapshotRequest::default().with(FieldGroup::FileDescriptorCount)
     )]
     #[case::sort_by_unique(
         &["-o", "pid", "--sort", "uss"],
-        usage().with(FieldGroup::Regions)
+        usage().with(FieldGroup::Unique)
     )]
     #[case::sort_by_code(
         &["-o", "pid", "--sort", "vm_exe"],
-        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions)
+        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals)
     )]
     #[case::sort_by_read_bytes(&["-o", "pid", "--sort", "rbytes"], usage())]
     #[case::sort_by_written_bytes(&["-o", "pid", "--sort", "wbytes"], usage())]
@@ -1432,7 +1436,7 @@ mod tests {
     #[case::regions_of_the_selected_processes(
         &["--ppid", "50", "-o", "pid,trs"],
         vec![for_pids(
-            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions),
+            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals),
             &[60, 61, 100, 300]
         )]
     )]
@@ -1447,7 +1451,7 @@ mod tests {
     #[case::command_name_without_thread_rows(
         &["-C", "sleep", "-o", "pid,trs"],
         vec![for_pids(
-            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions),
+            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals),
             &[60]
         )]
     )]
@@ -1499,22 +1503,22 @@ mod tests {
     #[rstest]
     #[case::thread_name(
         &["-L", "-C", "io", "-o", "pid,lwp,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[400])]
     )]
     #[case::sorted_group(
         &["m", "--sort=pid", "-C", "io", "-o", "pid,lwp,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[400])]
     )]
     #[case::main_thread_name(
         &["H", "-C", "sleep,worker", "-o", "pid,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[60, 400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[60, 400])]
     )]
     #[case::negated(
         &["-L", "-N", "-C", "worker", "-o", "pid,trs"],
         vec![
             threads_and(&[]),
             for_pids(
-                only(&[FieldGroup::Usage, FieldGroup::Regions]),
+                only(&[FieldGroup::Usage, FieldGroup::RegionTotals]),
                 &[1, 50, 60, 61, 100, 200, 300, 400]
             )
         ]
@@ -1528,7 +1532,7 @@ mod tests {
         &["-L", "-o", "pid,lwp,trs"],
         vec![
             SnapshotRequest::default(),
-            for_pids(threads_and(&[FieldGroup::Usage, FieldGroup::Regions]), &[50, 60, 61, 100])
+            for_pids(threads_and(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[50, 60, 61, 100])
         ]
     )]
     fn a_selection_by_thread_name_reads_the_threads_first(
@@ -1556,11 +1560,12 @@ mod tests {
             let mut snapshot = self.source.snapshot(request)?;
 
             if request != &SnapshotRequest::default() {
-                snapshot
-                    .processes
+                let mut records = Vec::from(snapshot.processes);
+                records
                     .iter_mut()
                     .filter(|process| process.info.pid == self.pid)
                     .for_each(self.change);
+                snapshot.processes = records.try_into()?;
             }
 
             Ok(snapshot)
@@ -1580,11 +1585,11 @@ mod tests {
         selected_rows(&options(line), &source)
     }
 
-    #[test]
-    fn a_process_that_another_process_replaced_is_left_out() {
-        let pids = selected_after_change(&["--ppid", "50", "-o", "vsz"], 60, |process| {
-            process.info.start_time += Duration::from_secs(1);
-        });
+    #[rstest]
+    #[case::later_tick(|process: &mut Process| process.info.start_time += Duration::from_secs(1))]
+    #[case::same_tick(|process: &mut Process| process.info.start_time += Duration::from_micros(1))]
+    fn a_process_that_another_process_replaced_is_left_out(#[case] change: fn(&mut Process)) {
+        let pids = selected_after_change(&["--ppid", "50", "-o", "vsz"], 60, change);
 
         assert_eq!(pids, [61, 100, 300]);
     }

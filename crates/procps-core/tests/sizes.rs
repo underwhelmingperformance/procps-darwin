@@ -159,14 +159,13 @@ fn the_totals_leave_out_submaps_and_shared_regions() {
 #[test]
 fn the_totals_give_trs_drs_and_size_without_the_regions() -> Result<(), Box<dyn std::error::Error>>
 {
-    let process = Process {
-        region_totals: Some(Field::Available(RegionTotals {
+    let process = process(Some(Field::Available(task(10_000, 2000))), None)?.with_region_totals(
+        Field::Available(RegionTotals {
             executable: 1000,
             private_writable: 300,
-        })),
-        regions: Some(Field::Denied),
-        ..process(Some(Field::Available(task(10_000, 2000))), None)?
-    };
+        }),
+        Field::Denied,
+    );
 
     assert_eq!(
         process.linux_sizes(),
@@ -271,5 +270,35 @@ fn a_command_name_has_at_most_15_bytes(
 
     assert_eq!(process.linux_comm(), expected);
 
+    Ok(())
+}
+
+#[test]
+fn aggregate_sizes_match_the_detailed_walk() -> Result<(), Box<dyn std::error::Error>> {
+    use procps_core::{FieldGroup, FixtureSource, ProcessSource, SnapshotRequest};
+    let full = process(
+        Some(Field::Available(task(10_000, 2000))),
+        Some(Field::Available(vec![
+            region(1000, CODE, false, 600),
+            region(5000, CODE, true, 4500),
+            region(300, DATA, false, 200),
+            shared_region(4000, DATA, false, 10, ShareMode::Shared),
+        ])),
+    )?;
+    let expected = full.linux_sizes();
+    let source = FixtureSource::new(
+        std::time::SystemTime::UNIX_EPOCH,
+        Duration::ZERO,
+        vec![full],
+    )?;
+    let request = SnapshotRequest::default()
+        .with(FieldGroup::Usage)
+        .with(FieldGroup::RegionTotals)
+        .with(FieldGroup::Unique);
+    assert_eq!(
+        source.snapshot(&request)?.processes[0].linux_sizes(),
+        expected
+    );
+    assert_eq!(expected.unique, Some(Field::Available(810)));
     Ok(())
 }
