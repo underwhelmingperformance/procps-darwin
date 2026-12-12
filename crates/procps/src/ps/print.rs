@@ -447,7 +447,9 @@ impl Printer {
         reason = "the table must explicitly cover identity-only and unsupported printers"
     )]
     pub(crate) fn groups(self, modifiers: Modifiers) -> &'static [FieldGroup] {
-        use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, Usage};
+        use FieldGroup::{
+            Arguments, Environment, FileDescriptorCount, RegionTotals, Unique, Usage,
+        };
 
         let command = |command_line| -> &'static [FieldGroup] {
             match (command_line, modifiers.contains(Modifiers::ENVIRONMENT)) {
@@ -462,7 +464,7 @@ impl Printer {
             Self::Args => command(!modifiers.contains(Modifiers::COMMAND_NAMES)),
             Self::Comm => command(modifiers.contains(Modifiers::FULL)),
             Self::Environ => &[Environment],
-            Self::Fds => &[FileDescriptors],
+            Self::Fds => &[FileDescriptorCount],
             Self::Stat | Self::S | Self::SgiP => FieldGroup::STATE,
             Self::Bsdtime
             | Self::C
@@ -501,9 +503,10 @@ impl Printer {
             | Self::Instructions
             | Self::MaxFootprint
             | Self::Wired => &[Usage],
-            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Swapable | Self::Uss => {
-                &[Usage, Regions]
+            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Swapable => {
+                &[Usage, RegionTotals]
             }
+            Self::Uss => &[Usage, Unique],
             Self::Agid
             | Self::Agnice
             | Self::Architecture
@@ -1344,9 +1347,9 @@ pub(crate) mod tests {
     };
 
     use darwin_proc::{
-        AccountingFlags, CalendarTime, Gid, LoadAverage, Memory, Pid, ProcessFlags, Protection,
-        Region, ResourceCounters, ResourceUsage, RunState, SchedulingPolicy, ShareMode, SignalSet,
-        Status, Swap, TaskInfo, TaskTotals, Terminal, Uid,
+        AccountingFlags, CalendarTime, Gid, LoadAverage, Memory, Pid, ProcessFlags,
+        ResourceCounters, ResourceUsage, RunState, SchedulingPolicy, SignalSet, Status, Swap,
+        TaskInfo, TaskTotals, Terminal, Uid,
     };
     use pretty_assertions::assert_eq;
     use procps_core::{
@@ -1843,12 +1846,13 @@ pub(crate) mod tests {
 
         [credentials.ruid, credentials.euid, credentials.svuid] = [Uid::from(uid); 3];
         [credentials.rgid, credentials.egid, credentials.svgid] = [Gid::from(gid); 3];
-        process.region_totals = Some(Field::Available(RegionTotals {
-            executable: 64 << 10,
-            private_writable: 1 << 20,
-        }));
-
-        process
+        process.with_region_totals(
+            Field::Available(RegionTotals {
+                executable: 64 << 10,
+                private_writable: 1 << 20,
+            }),
+            Field::Available(64 << 10),
+        )
     }
 
     // Linux shows the bounds of a process's code only to a caller that passes
@@ -1886,7 +1890,7 @@ pub(crate) mod tests {
             OsString::from("TERM=vt100"),
         ]));
         process.info.credentials.groups = [20, 0, 30].map(Gid::from).to_vec();
-        process = process.with_file_descriptors(Field::Available(vec![0, 1, 2, 5]));
+        process = process.with_file_descriptor_count(Field::Available(4));
         process.usage = Some(Usage {
             task: Field::Available(task()),
             resources: Field::Available(ResourceUsage {
@@ -1904,35 +1908,7 @@ pub(crate) mod tests {
                 energy_nanojoules: 0,
             }),
         });
-        process.regions = Some(Field::Available(vec![
-            region(48 << 10, 0),
-            region(16 << 10, 1),
-        ]));
-
         process
-    }
-
-    /// A region with `private_resident` bytes that only its process uses,
-    /// and `shared_resident` bytes that other processes may use too.
-    fn region(private_resident: u64, shared_resident: u64) -> Region {
-        Region {
-            address: 0,
-            size: 1 << 20,
-            protection: Protection::from(0x3),
-            max_protection: Protection::from(0x7),
-            share_mode: ShareMode::Private,
-            user_tag: 0,
-            resident: private_resident + shared_resident,
-            private_resident,
-            shared_resident,
-            shared_now_private: 0,
-            swapped_out: 0,
-            dirtied: 0,
-            reference_count: 1,
-            object_id: None,
-            is_submap: false,
-            is_shared: false,
-        }
     }
 
     #[rstest]
@@ -1968,8 +1944,8 @@ pub(crate) mod tests {
     fn a_private_value_is_a_dash_for_another_user() {
         let mut process = with_private_values();
         process.environment = Some(Field::Denied);
-        process.file_descriptors = Some(Field::Denied);
-        process.regions = Some(Field::Denied);
+        let totals = process.regions.totals().expect("public region totals");
+        process = process.with_region_totals(totals, Field::Denied);
         process.usage = Some(Usage {
             counters: Field::Denied,
             ..process.usage.expect("the usage")
@@ -2204,8 +2180,9 @@ pub(crate) mod tests {
         let mut process = with_private_values();
         process.info.status = Status::Zombie;
         process.executable = Field::Unsupported;
-        process = process.with_file_descriptors(Field::Unsupported);
-        process.regions = Some(Field::Unsupported);
+        process = process
+            .with_file_descriptor_count(Field::Unsupported)
+            .with_region_totals(Field::Unsupported, Field::Unsupported);
         process.usage = Some(Usage {
             task: Field::Unsupported,
             ..process.usage.expect("the usage")
@@ -2230,8 +2207,7 @@ pub(crate) mod tests {
         });
         process.threads = Some(Field::Failed);
         process.arguments = Some(Field::Unsupported);
-        process.region_totals = Some(Field::Failed);
-        process.regions = Some(Field::Failed);
+        process = process.with_region_totals(Field::Failed, Field::Failed);
 
         let names = [
             "vsz", "rss", "sz", "%mem", "trs", "drs", "tsiz", "dsiz", "size", "nlwp", "class",

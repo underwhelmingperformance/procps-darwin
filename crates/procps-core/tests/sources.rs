@@ -17,7 +17,7 @@ use darwin_proc::{Pid, ProcessInfo};
 use pretty_assertions::assert_eq;
 use procps_core::{
     Budget, Field, FieldGroup, FixtureSource, HelperOrLocal, LocalSource, Process, ProcessSource,
-    RegionTotals, Snapshot, SnapshotRequest, Source, SourceError, Usage, helper::HelperSource,
+    Snapshot, SnapshotRequest, Source, SourceError, Usage, helper::HelperSource,
 };
 use rstest::rstest;
 
@@ -33,10 +33,8 @@ const fn outcome<T>(field: &Field<T>) -> &'static str {
 
 /// The outcome of each optional group of `process`, in [`FieldGroup::ALL`]
 /// order: `None` for a group that the source did not read. The usage group
-/// has the outcomes of its three fields, the regions group the outcomes of
-/// the totals and the regions, and the descriptors group the outcomes of the
-/// count and the descriptors, separated by slashes.
-fn outcomes(process: &Process) -> [Option<String>; 8] {
+/// has the outcomes of its three fields, separated by slashes.
+fn outcomes(process: &Process) -> [Option<String>; FieldGroup::ALL.len()] {
     fn one<T>(field: Option<&Field<T>>) -> Option<String> {
         field.map(|field| outcome(field).to_owned())
     }
@@ -53,31 +51,20 @@ fn outcomes(process: &Process) -> [Option<String>; 8] {
             )
         }),
         one(process.threads.as_ref()),
-        match (&process.region_totals, &process.regions) {
-            (Some(totals), Some(regions)) => {
-                Some(format!("{}/{}", outcome(totals), outcome(regions)))
-            }
-            (None, None) => None,
-            (totals, regions) => Some(format!("{totals:?} with {regions:?}")),
-        },
-        match (&process.file_descriptor_count, &process.file_descriptors) {
-            (Some(count), Some(descriptors)) => {
-                Some(format!("{}/{}", outcome(count), outcome(descriptors)))
-            }
-            (None, None) => None,
-            (count, descriptors) => Some(format!("{count:?} with {descriptors:?}")),
-        },
+        one(process.regions.details()),
+        one(process.file_descriptors.details()),
         one(process.working_directory.as_ref()),
         one(process.task_memory.as_ref()),
+        one(process.regions.totals().as_ref()),
+        one(process.regions.unique().as_ref()),
+        one(process.file_descriptors.count().as_ref()),
     ]
 }
 
 /// `outcomes` for a process in which every group has the outcome `kind`.
-fn every_group(kind: &str) -> [Option<String>; 8] {
-    let mut groups = [(); 8].map(|()| Some(kind.to_owned()));
+fn every_group(kind: &str) -> [Option<String>; FieldGroup::ALL.len()] {
+    let mut groups = [(); FieldGroup::ALL.len()].map(|()| Some(kind.to_owned()));
     groups[2] = Some(format!("{kind}/{kind}/{kind}"));
-    groups[4] = Some(format!("{kind}/{kind}"));
-    groups[5] = Some(format!("{kind}/{kind}"));
     groups
 }
 
@@ -159,9 +146,12 @@ fn a_fixture_leaves_out_the_groups_that_the_request_did_not_ask_for()
             None,
             None,
             None,
-            Some("unsupported/unsupported".to_owned()),
+            Some("unsupported".to_owned()),
             None,
             None,
+            None,
+            Some("unsupported".to_owned()),
+            Some("unsupported".to_owned()),
             None,
         ]]
     );
@@ -169,57 +159,97 @@ fn a_fixture_leaves_out_the_groups_that_the_request_did_not_ask_for()
     Ok(())
 }
 
-#[test]
-fn a_fixture_counts_descriptors_that_have_no_count() -> Result<(), Box<dyn std::error::Error>> {
-    let process = Process {
-        file_descriptors: Some(Field::Available(vec![0, 1, 2, 7])),
-        ..Process::from_identity(
-            Pid::current().info()?,
-            Field::Unsupported,
-            Field::Unsupported,
-        )
-    };
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
-    let request = SnapshotRequest::default().with(FieldGroup::FileDescriptors);
-    let counts: Vec<_> = source
-        .snapshot(&request)?
-        .processes
-        .into_iter()
-        .map(|process| process.file_descriptor_count)
-        .collect();
-
-    assert_eq!(counts, vec![Some(Field::Available(4))]);
-
+#[rstest]
+#[case::available(Field::Available(vec![]), Field::Available(vec![0, 1, 2, 7]))]
+#[case::denied(Field::Denied, Field::Denied)]
+#[case::unsupported(Field::Unsupported, Field::Unsupported)]
+#[case::failed(Field::Failed, Field::Failed)]
+fn a_fixture_projects_aggregates_without_the_lists(
+    #[case] regions: Field<Vec<darwin_proc::Region>>,
+    #[case] descriptors: Field<Vec<i32>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let expected_count = descriptors.as_ref().map(Vec::len);
+    let full = procps_core::testing::process(10, "sleep")
+        .with_regions(regions)
+        .with_file_descriptors(descriptors);
+    let totals = full.regions.totals();
+    let unique = full.regions.unique();
+    let count = Some(expected_count);
+    assert_eq!(full.file_descriptors.count(), count);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![full.clone()]);
+    let aggregates = SnapshotRequest::default()
+        .with(FieldGroup::RegionTotals)
+        .with(FieldGroup::Unique)
+        .with(FieldGroup::FileDescriptorCount);
+    for (request, expected) in [
+        (
+            SnapshotRequest::default().with(FieldGroup::RegionTotals),
+            (totals, None, None),
+        ),
+        (
+            SnapshotRequest::default().with(FieldGroup::Unique),
+            (None, unique, None),
+        ),
+        (
+            SnapshotRequest::default().with(FieldGroup::FileDescriptorCount),
+            (None, None, count),
+        ),
+        (aggregates.clone(), (totals, unique, count)),
+    ] {
+        let snapshot = source.snapshot(&request)?;
+        let process = &snapshot.processes[0];
+        assert_eq!(
+            (
+                process.regions.totals(),
+                process.regions.unique(),
+                process.file_descriptors.count()
+            ),
+            expected
+        );
+        assert_eq!(
+            (
+                process.regions.details(),
+                process.file_descriptors.details()
+            ),
+            (None, None)
+        );
+    }
+    for request in [SnapshotRequest::default(), aggregates] {
+        let request = request
+            .with(FieldGroup::Regions)
+            .with(FieldGroup::FileDescriptors);
+        assert_eq!(source.snapshot(&request)?.processes, vec![full.clone()]);
+    }
     Ok(())
 }
 
 #[test]
-fn a_fixture_totals_regions_that_have_no_totals() -> Result<(), Box<dyn std::error::Error>> {
-    let regions = Pid::current().regions()?;
-    let process = Process {
-        regions: Some(Field::Available(regions.clone())),
-        ..Process::from_identity(
-            Pid::current().info()?,
-            Field::Unsupported,
-            Field::Unsupported,
+fn a_fixture_with_only_aggregates_keeps_them_when_details_are_unsupported()
+-> Result<(), Box<dyn std::error::Error>> {
+    let process = procps_core::testing::process(10, "sleep")
+        .with_region_totals(
+            Field::Available(procps_core::RegionTotals::default()),
+            Field::Denied,
         )
-    };
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
-    let request = SnapshotRequest::default().with(FieldGroup::Regions);
-    let totals: Vec<_> = source
-        .snapshot(&request)?
-        .processes
-        .into_iter()
-        .map(|process| process.region_totals)
-        .collect();
-
-    assert_eq!(
-        totals,
-        vec![Some(Field::Available(RegionTotals::from(
-            regions.as_slice()
-        )))]
+        .with_file_descriptor_count(Field::Available(4));
+    let source = FixtureSource::new(
+        SystemTime::UNIX_EPOCH,
+        Duration::ZERO,
+        vec![process.clone()],
     );
-
+    let request = SnapshotRequest::default()
+        .with(FieldGroup::Regions)
+        .with(FieldGroup::FileDescriptors);
+    let snapshot = source.snapshot(&request)?;
+    let read = &snapshot.processes[0];
+    assert_eq!(
+        (read.linux_sizes(), read.file_descriptors.count()),
+        (process.linux_sizes(), Some(Field::Available(4)))
+    );
+    assert_eq!(
+        (read.regions.details(), read.file_descriptors.details()),
+        (Some(&Field::Unsupported), Some(&Field::Unsupported))
+    );
     Ok(())
 }
 
@@ -296,7 +326,7 @@ fn a_default_snapshot_lists_every_process_with_only_its_identity()
 
     assert_eq!(
         (this_process, ascending, snapshot.system.is_some()),
-        (Some([const { None }; 8]), true, false)
+        (Some([const { None }; FieldGroup::ALL.len()]), true, false)
     );
 
     Ok(())
@@ -481,6 +511,9 @@ fn a_fixture_reports_a_requested_group_that_it_lacks_as_unsupported()
             None,
             None,
             None,
+            None,
+            None,
+            None,
         ]]
     );
 
@@ -552,6 +585,63 @@ fn a_source_that_reads_locally_applies_the_budget(#[case] source: Source) {
     assert_matches!(result, Err(SourceError::TooLarge { limit: 1 }));
 }
 
+#[test]
+fn a_local_aggregate_request_does_not_retain_or_charge_lists()
+-> Result<(), Box<dyn std::error::Error>> {
+    let request = SnapshotRequest::default()
+        .for_processes([Pid::current()])
+        .with(FieldGroup::RegionTotals)
+        .with(FieldGroup::Unique)
+        .with(FieldGroup::FileDescriptorCount);
+    let budget = Budget::UNLIMITED.bytes(4096);
+    let snapshot = LocalSource.snapshot_within(&request, budget)?;
+    let process = &snapshot.processes[0];
+    assert_matches!(process.linux_sizes().unique, Some(Field::Available(_)));
+    assert_matches!(process.regions.totals(), Some(Field::Available(_)));
+    assert_matches!(process.file_descriptors.count(), Some(Field::Available(_)));
+    assert_eq!(
+        (
+            process.regions.details(),
+            process.file_descriptors.details()
+        ),
+        (None, None)
+    );
+    assert_matches!(
+        LocalSource.snapshot_within(&request.with(FieldGroup::Regions), budget),
+        Err(SourceError::TooLarge { limit: 4096 })
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::neither(false, false)]
+#[case::arguments(true, false)]
+#[case::environment(false, true)]
+#[case::both(true, true)]
+fn local_arguments_and_environment_are_independently_requested(
+    #[case] arguments: bool,
+    #[case] environment: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut request = SnapshotRequest::default().for_processes([Pid::current()]);
+    if arguments {
+        request = request.with(FieldGroup::Arguments);
+    }
+    if environment {
+        request = request.with(FieldGroup::Environment);
+    }
+    let read = Pid::current().arguments()?;
+    let snapshot = LocalSource.snapshot(&request)?;
+    let process = &snapshot.processes[0];
+    assert_eq!(
+        (&process.arguments, &process.environment),
+        (
+            &arguments.then_some(Field::Available(read.arguments)),
+            &environment.then_some(Field::Available(read.environment))
+        )
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::empty(SnapshotRequest::default().for_processes([]))]
 #[case::system_only(SnapshotRequest::default().for_processes([]).with_system())]
@@ -608,5 +698,31 @@ fn each_supplementary_group_counts_towards_the_budget() -> Result<(), SourceErro
         .groups
         .push(darwin_proc::Gid::from(42));
     assert_matches!(source(process).snapshot_within(&request, budget), Err(SourceError::TooLarge {limit}) if limit == bytes);
+    Ok(())
+}
+
+#[test]
+fn only_retained_descriptors_count_towards_the_budget() -> Result<(), SourceError> {
+    let process = procps_core::testing::process(10, "worker")
+        .with_file_descriptors(Field::Available(vec![0, 1, 2]));
+    let bytes = size_of::<Process>()
+        + process.info.comm.len()
+        + size_of_val(process.info.credentials.groups.as_slice());
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![process]);
+    let count = SnapshotRequest::default().with(FieldGroup::FileDescriptorCount);
+    let details = SnapshotRequest::default().with(FieldGroup::FileDescriptors);
+    assert_eq!(
+        source.snapshot_within(&count, Budget::UNLIMITED.bytes(bytes))?,
+        source.snapshot(&count)?
+    );
+    let total = bytes + 3 * size_of::<std::os::fd::RawFd>();
+    assert_matches!(
+        source.snapshot_within(&details, Budget::UNLIMITED.bytes(total - 1)),
+        Err(SourceError::TooLarge { limit }) if limit == total - 1
+    );
+    assert_eq!(
+        source.snapshot_within(&details, Budget::UNLIMITED.bytes(total))?,
+        source.snapshot(&details)?
+    );
     Ok(())
 }

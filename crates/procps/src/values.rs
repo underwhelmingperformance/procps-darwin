@@ -267,7 +267,7 @@ pub(crate) fn unique_size(process: &Process) -> Option<u64> {
 /// The number of open file descriptors of `process` (`OPEN_FILES`). A zombie
 /// has closed its descriptors, and Darwin does not list them.
 pub(crate) fn open_files(process: &Process) -> Option<usize> {
-    match process.file_descriptor_count {
+    match process.file_descriptors.count() {
         Some(Field::Available(count)) => Some(count),
         Some(Field::Unsupported) if process.info.status == Status::Zombie => Some(0),
         _ => None,

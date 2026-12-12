@@ -124,13 +124,16 @@ pub(crate) fn screen(width: Width, system: &dyn System) -> Screen {
 
 /// Inputs of a field, whether shown or used only for sorting.
 fn groups(field: Field, flags: WindowFlags) -> &'static [FieldGroup] {
-    use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, TaskMemory, Usage};
+    use FieldGroup::{
+        Arguments, Environment, FileDescriptorCount, RegionTotals, TaskMemory, Unique, Usage,
+    };
 
     match field {
         Field::Command if flags.contains(WindowFlags::SHOW_CMDLIN) => &[Arguments],
         Field::Environment => &[Environment],
-        Field::OpenFiles => &[FileDescriptors],
-        Field::Code | Field::Data | Field::Unique => &[Usage, Regions],
+        Field::OpenFiles => &[FileDescriptorCount],
+        Field::Code | Field::Data => &[RegionTotals],
+        Field::Unique => &[Usage, Unique],
         Field::Swap | Field::ResidentAnonymous | Field::ResidentFile => &[TaskMemory],
         Field::Used => &[Usage, TaskMemory],
         Field::Priority
@@ -1030,7 +1033,7 @@ mod tests {
                         FieldGroup::Arguments,
                         FieldGroup::Usage,
                         FieldGroup::Threads,
-                        FieldGroup::Regions
+                        FieldGroup::RegionTotals
                     ],
                     true,
                     Some(1)
@@ -1146,9 +1149,9 @@ mod tests {
                 vec![
                     FieldGroup::Usage,
                     FieldGroup::Threads,
-                    FieldGroup::Regions,
-                    FieldGroup::FileDescriptors,
                     FieldGroup::TaskMemory,
+                    FieldGroup::RegionTotals,
+                    FieldGroup::FileDescriptorCount,
                 ],
                 true,
                 Some(2)

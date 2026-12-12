@@ -484,7 +484,7 @@ impl Process {
     #[must_use]
     pub fn linux_sizes(&self) -> LinuxSizes {
         let task = self.usage.as_ref().map(|usage| usage.task);
-        let totals = self.region_totals;
+        let totals = self.regions.totals();
         let text = totals.map(|totals| totals.map(|totals| totals.executable));
         let data = match (task, text) {
             (Some(task), Some(text)) => Some(match (task, text) {
@@ -503,15 +503,7 @@ impl Process {
             text,
             data,
             data_and_stack: totals.map(|totals| totals.map(|totals| totals.private_writable)),
-            unique: self.regions.as_ref().map(|regions| {
-                regions.as_ref().map(|regions| {
-                    regions
-                        .iter()
-                        .filter(|region| !region.is_submap)
-                        .map(|region| region.private_resident)
-                        .sum()
-                })
-            }),
+            unique: self.regions.unique(),
             proportional: totals.map(|_| Field::Unsupported),
         }
     }

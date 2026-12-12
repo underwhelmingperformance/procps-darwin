@@ -150,13 +150,14 @@ impl Item {
         reason = "the table must explicitly cover identity-only and unsupported sort items"
     )]
     pub(crate) const fn groups(self) -> &'static [FieldGroup] {
-        use FieldGroup::{FileDescriptors, Regions, Usage};
+        use FieldGroup::{FileDescriptorCount, RegionTotals, Unique, Usage};
 
         match self {
             Self::Cmdline => &[FieldGroup::Arguments],
             Self::State => FieldGroup::STATE,
-            Self::OpenFiles => &[FileDescriptors],
-            Self::SmapPrvTotal | Self::VmExe => &[Usage, Regions],
+            Self::OpenFiles => &[FileDescriptorCount],
+            Self::SmapPrvTotal => &[Usage, Unique],
+            Self::VmExe => &[Usage, RegionTotals],
             Self::AddrStackStart
             | Self::FltMaj
             | Self::FltMin
@@ -519,8 +520,8 @@ mod tests {
     };
 
     use darwin_proc::{
-        Gid, Pid, ProcessFlags, Protection, Region, ResourceCounters, ResourceUsage, RunState,
-        ShareMode, Status, TaskInfo, Terminal, Uid,
+        Gid, Pid, ProcessFlags, ResourceCounters, ResourceUsage, RunState, Status, TaskInfo,
+        Terminal, Uid,
     };
     use pretty_assertions::assert_eq;
     use procps_core::{
@@ -719,7 +720,7 @@ mod tests {
     struct Private {
         executable: &'static str,
         group: u32,
-        descriptors: i32,
+        descriptors: usize,
         read: u64,
         written: u64,
         unique: u64,
@@ -744,8 +745,7 @@ mod tests {
 
         process.executable = Field::Available(PathBuf::from(values.executable));
         process.info.credentials.groups = vec![Gid::from(values.group)];
-        process =
-            process.with_file_descriptors(Field::Available((0..values.descriptors).collect()));
+        process = process.with_file_descriptor_count(Field::Available(values.descriptors));
         process.usage = Some(Usage {
             task: Field::Available(TaskInfo {
                 resident_size: values.resident,
@@ -768,30 +768,13 @@ mod tests {
                 energy_nanojoules: 0,
             }),
         });
-        process.region_totals = Some(Field::Available(RegionTotals {
-            executable: values.code,
-            private_writable: 0,
-        }));
-        process.regions = Some(Field::Available(vec![Region {
-            address: 0,
-            size: values.unique,
-            protection: Protection::from(0x3),
-            max_protection: Protection::from(0x7),
-            share_mode: ShareMode::Private,
-            user_tag: 0,
-            resident: values.unique,
-            private_resident: values.unique,
-            shared_resident: 0,
-            shared_now_private: 0,
-            swapped_out: 0,
-            dirtied: 0,
-            reference_count: 1,
-            object_id: None,
-            is_submap: false,
-            is_shared: false,
-        }]));
-
-        process
+        process.with_region_totals(
+            Field::Available(RegionTotals {
+                executable: values.code,
+                private_writable: 0,
+            }),
+            Field::Available(values.unique),
+        )
     }
 
     /// Three processes whose private values put them in different orders.
