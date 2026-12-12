@@ -7,8 +7,12 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    num::NonZeroU32,
     os::unix::ffi::OsStrExt,
+    time::Duration,
 };
+
+use darwin_proc::Pid;
 
 use crate::{
     c_number::{Base, strtol, whole_strtoul},
@@ -19,7 +23,7 @@ use crate::{
         getopt::{Found, Getopt, HasArgument, LongOption},
         number::make_float,
         options::{
-            Command, Mode, Options, Scale, Tasks, UserFilter, UserMatch, Width, WindowFlags,
+            Command, Filter, Mode, Options, Scale, Tasks, UserFilter, UserMatch, Width, WindowFlags,
         },
     },
 };
@@ -105,7 +109,7 @@ fn scale(argument: &[u8], units: &[u8]) -> Option<Scale> {
 /// Adds the pids of the list `argument` to `pids`, as procps-ng's `-p`
 /// reads them. A pid of 0 is `myself`, and a pid that is already in `pids`
 /// is left out.
-fn add_pids(pids: &mut Vec<i32>, argument: &[u8], myself: i32) -> Result<(), UsageError> {
+fn add_pids(pids: &mut Vec<Pid>, argument: &[u8], myself: i32) -> Result<(), UsageError> {
     let mut rest = argument;
 
     loop {
@@ -128,7 +132,7 @@ fn add_pids(pids: &mut Vec<i32>, argument: &[u8], myself: i32) -> Result<(), Usa
             return Err(bad());
         }
 
-        let pid = if pid == 0 { myself } else { pid };
+        let pid = Pid::from(if pid == 0 { myself } else { pid });
 
         if !pids.contains(&pid) {
             pids.push(pid);
@@ -325,18 +329,21 @@ impl Parser<'_, '_> {
                 )]
                 let count = count as u32;
 
-                options.iterations = Some(count);
+                options.iterations =
+                    Some(NonZeroU32::new(count).ok_or_else(|| UsageError::Iterations(owned()))?);
             }
             b'o' => self.sort(text)?,
             b'p' => {
-                if options.user.is_some() {
-                    return Err(UsageError::SelectionClash.into());
+                if options.filter == Filter::All {
+                    options.filter = Filter::Pids(Vec::new());
                 }
-
-                add_pids(&mut options.pids, text, self.context.myself)?;
+                let Filter::Pids(pids) = &mut options.filter else {
+                    return Err(UsageError::SelectionClash.into());
+                };
+                add_pids(pids, text, self.context.myself)?;
             }
             b'U' | b'u' => {
-                if !options.pids.is_empty() || options.user.is_some() {
+                if options.filter != Filter::All {
                     return Err(UsageError::SelectionClash.into());
                 }
 
@@ -346,7 +353,7 @@ impl Parser<'_, '_> {
                     UserMatch::Effective
                 };
 
-                options.user = Some(user_filter(text, matching, self.context.system)?);
+                options.filter = Filter::User(user_filter(text, matching, self.context.system)?);
             }
             b'w' => options.width = width(value)?,
             _ => return Err(TopError::Getopt(Vec::new())),
@@ -378,6 +385,28 @@ impl Parser<'_, '_> {
 
         Ok(())
     }
+}
+
+/// The wait between frames for `seconds`, as procps-ng converts its `float`
+/// into a `struct timespec`.
+fn delay(seconds: f32) -> Duration {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "procps-ng converts the non-negative float to whole seconds and nanoseconds"
+    )]
+    let (whole, nanoseconds) = {
+        let whole = seconds as u64;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "procps-ng subtracts the int from the float"
+        )]
+        let fraction = seconds - whole as f32;
+
+        (whole, (fraction * 1_000_000_000.0) as u32)
+    };
+
+    Duration::new(whole, nanoseconds)
 }
 
 /// `-w`: without a number, the width of `COLUMNS` and the rows of `LINES`,
@@ -453,7 +482,7 @@ pub(crate) fn parse(arguments: Vec<OsString>, context: &Context<'_>) -> Result<C
             return Err(UsageError::SecureDelay.into());
         }
 
-        options.delay = seconds;
+        options.delay = delay(seconds);
     }
 
     Ok(Command::Run(options))
@@ -461,20 +490,22 @@ pub(crate) fn parse(arguments: Vec<OsString>, context: &Context<'_>) -> Result<C
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, ffi::OsString};
+    use std::{collections::HashMap, ffi::OsString, num::NonZeroU32, time::Duration};
 
     use assert_matches::assert_matches;
+    use darwin_proc::Pid;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{Context, parse};
+    use super::{Context, delay, parse};
     use crate::{
         ps::system::testing::FakeSystem,
         top::{
             error::{TopError, UsageError},
             fields::Field,
             options::{
-                Command, Mode, Options, Scale, Tasks, UserFilter, UserMatch, Width, WindowFlags,
+                Command, Filter, Mode, Options, Scale, Tasks, UserFilter, UserMatch, Width,
+                WindowFlags,
             },
         },
     };
@@ -511,25 +542,27 @@ mod tests {
     #[case::none(&[], run(|_| {}))]
     #[case::batch(&["-b", "-n", "2"], run(|options| {
         options.mode = Mode::Batch;
-        options.iterations = Some(2);
+        options.iterations = NonZeroU32::new(2);
     }))]
     #[case::clustered(&["-bn1"], run(|options| {
         options.mode = Mode::Batch;
-        options.iterations = Some(1);
+        options.iterations = NonZeroU32::new(1);
     }))]
     #[case::value_with_equals(&["-n=3", "-d=0.5"], run(|options| {
-        options.iterations = Some(3);
-        options.delay = 0.5;
+        options.iterations = NonZeroU32::new(3);
+        options.delay = Duration::from_millis(500);
     }))]
     #[case::long_options(&["--batch-mode", "--iterations", "4", "--delay=2"], run(|options| {
         options.mode = Mode::Batch;
-        options.iterations = Some(4);
-        options.delay = 2.0;
+        options.iterations = NonZeroU32::new(4);
+        options.delay = Duration::from_secs(2);
     }))]
-    #[case::abbreviated(&["--it", "4"], run(|options| options.iterations = Some(4)))]
-    #[case::comma_for_point(&["-d", "1,25"], run(|options| options.delay = 1.25))]
+    #[case::abbreviated(&["--it", "4"], run(|options| options.iterations = NonZeroU32::new(4)))]
+    #[case::float_rounding(&["-d", "0.1"], run(|options| options.delay = Duration::from_millis(100)))]
+    #[case::zero_delay(&["-d", "0"], run(|options| options.delay = Duration::ZERO))]
+    #[case::comma_for_point(&["-d", "1,25"], run(|options| options.delay = Duration::from_millis(1_250)))]
     #[case::pids(&["-p", "10,20", "-p10", "-p", "0"], run(|options| {
-        options.pids = vec![10, 20, MYSELF];
+        options.filter = Filter::Pids(vec![Pid::from(10), Pid::from(20), Pid::from(MYSELF)]);
     }))]
     #[case::sort(&["-o", "-PID"], run(|options| {
         options.window.flags.remove(WindowFlags::QSRT_NORMAL | WindowFlags::SHOW_FOREST);
@@ -556,13 +589,13 @@ mod tests {
     #[case::width_separate(&["-w", "100"], run(|options| options.width = Width::Columns(100)))]
     #[case::width_long(&["--width=40"], run(|options| options.width = Width::Columns(40)))]
     #[case::user_id(&["-u", "0x10"], run(|options| {
-        options.user = Some(UserFilter { uid: 16, matching: UserMatch::Effective, include: true });
+        options.filter = Filter::User(UserFilter { uid: 16, matching: UserMatch::Effective, include: true });
     }))]
     #[case::excluded_user(&["-U", "!root"], run(|options| {
-        options.user = Some(UserFilter { uid: 0, matching: UserMatch::Any, include: false });
+        options.filter = Filter::User(UserFilter { uid: 0, matching: UserMatch::Any, include: false });
     }))]
     #[case::exclude_without_name(&["-u", "!"], run(|options| {
-        options.user = Some(UserFilter { uid: 0, matching: UserMatch::Effective, include: false });
+        options.filter = Filter::User(UserFilter { uid: 0, matching: UserMatch::Effective, include: false });
     }))]
     #[case::help(&["-h", "-x"], Command::Help)]
     #[case::version(&["-V"], Command::Version)]
@@ -606,6 +639,7 @@ mod tests {
     #[case::field(&["-o", "+FOO"], usage(UsageError::UnknownField("FOO".into())))]
     #[case::clash(&["-p", "1", "-u", "root"], usage(UsageError::SelectionClash))]
     #[case::clash_reversed(&["-u", "root", "-p", "1"], usage(UsageError::SelectionClash))]
+    #[case::two_users(&["-u", "root", "-U", "root"], usage(UsageError::SelectionClash))]
     #[case::unknown_user(&["-u", "nosuchuser"], usage(UsageError::InvalidUser))]
     #[case::bad_pid(&["-p", "1,abc"], usage(UsageError::Pid("abc".into())))]
     #[case::signed_pid(&["-p", "5,-6"], usage(UsageError::Pid("5,-6".into())))]
@@ -640,6 +674,17 @@ mod tests {
         assert_matches!(
             parsed_with(&["extra", "-b"], &system),
             Err(TopError::Usage(UsageError::UnknownOption(extra))) if extra == "extra"
+        );
+    }
+    #[test]
+    fn the_delay_is_split_into_seconds_and_nanoseconds() {
+        assert_eq!(
+            (delay(1.5), delay(0.0), delay(2.25)),
+            (
+                Duration::new(1, 500_000_000),
+                Duration::ZERO,
+                Duration::new(2, 250_000_000)
+            )
         );
     }
 }

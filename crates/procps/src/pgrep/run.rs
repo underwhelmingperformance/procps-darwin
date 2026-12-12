@@ -23,26 +23,26 @@ use procps_core::{Charset, LinuxTask, ProcessSource, SourceChoice};
 
 use crate::{
     pgrep::{
-        Command, Mode, Options, PgrepError,
-        options::{Listing, Report},
+        Command, Options, PgrepError,
+        options::{Action, Listing, Operation, Output, Report, Settings},
         quote::shell_quote,
-        select::{self, Invocation, Selected, Selection, is_long_match},
+        select::{self, Invocation, is_long_match},
         usage,
     },
+    signal::ActionSignal,
     strerror::strerror,
 };
 
-/// Runs `command` for the tool that `mode` selects, invoked as `program`, and
-/// returns the exit status.
+/// Runs the validated `command`, invoked as `program`, and returns its exit
+/// status.
 ///
 /// ```
 /// use std::process::ExitCode;
 ///
-/// use procps::pgrep::{Command, Mode};
+/// use procps::pgrep::Command;
 ///
 /// let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
 /// let status = procps::pgrep::main(
-///     Mode::Pgrep,
 ///     "pgrep".as_ref(),
 ///     &Command::Version,
 ///     &mut stdout,
@@ -62,7 +62,6 @@ use crate::{
 /// # Ok::<(), std::string::FromUtf8Error>(())
 /// ```
 pub fn main(
-    mode: Mode,
     program: &OsStr,
     command: &Command,
     stdout: &mut impl Write,
@@ -71,23 +70,19 @@ pub fn main(
     // A failed write is reported when the tool closes its output, as
     // procps-ng's `close_stdout` reports it.
     let _ = match command {
-        Command::Help => stdout.write_all(&usage::usage(mode, program)),
+        Command::Help(mode) => stdout.write_all(&usage::usage(*mode, program)),
         Command::Version => stdout.write_all(&crate::program::version(program)),
         Command::Run(options) => {
             let locale = Locale::current();
-            let selection = match Selection::new(options) {
-                Ok(selection) => selection,
-                Err(error) => return error.report(mode, program, stderr),
-            };
+            let mode = options.settings().operation.mode();
             let invocation = Invocation {
-                mode,
                 program,
                 myself: Pid::current(),
                 charset: Charset::from_codeset(locale.codeset()),
             };
 
             return match SourceChoice::current().choose() {
-                Ok(source) => run(&invocation, &selection, &source, &Kernel, stdout, stderr),
+                Ok(source) => run(&invocation, options, &source, &Kernel, stdout, stderr),
                 Err(error) => PgrepError::from(error).report(mode, program, stderr),
             };
         }
@@ -96,26 +91,37 @@ pub fn main(
     ExitCode::SUCCESS
 }
 
+/// `kill(2)` interprets zero and negative values as group or broadcast
+/// targets. Only a checked process PID may cross the signaller boundary.
+#[derive(Clone, Copy, Debug)]
+struct Target(Pid);
+
+impl Target {
+    fn new(pid: Pid) -> Option<Self> {
+        (pid.as_raw() > 0).then_some(Self(pid))
+    }
+}
+
 /// The kernel calls that `pkill` makes for each selected process: reading
 /// its start time and sending it a signal. Tests replace the kernel's calls.
-pub(crate) trait Signaller {
-    /// The start time of the process that has `pid` now.
-    fn start_time(&self, pid: Pid) -> Result<SystemTime, darwin_proc::Error>;
+trait Signaller {
+    /// The current start time for `target`.
+    fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error>;
 
-    /// Sends the signal numbered `signal` to the process `pid`.
-    fn send(&self, pid: Pid, signal: libc::c_int) -> Result<(), darwin_proc::Error>;
+    /// Sends `signal` to `target`, or checks access for signal zero.
+    fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error>;
 }
 
 /// The kernel, which signals processes with `kill(2)` as the invoking user.
-pub(crate) struct Kernel;
+struct Kernel;
 
 impl Signaller for Kernel {
-    fn start_time(&self, pid: Pid) -> Result<SystemTime, darwin_proc::Error> {
-        Ok(pid.info()?.start_time)
+    fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error> {
+        Ok(target.0.info()?.start_time)
     }
 
-    fn send(&self, pid: Pid, signal: libc::c_int) -> Result<(), darwin_proc::Error> {
-        pid.send_signal(signal)
+    fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error> {
+        target.0.send_signal(signal.number())
     }
 }
 
@@ -124,33 +130,42 @@ impl Signaller for Kernel {
 /// through `signaller`, as procps-ng does. Returns the exit status: an
 /// error's status if the snapshot fails, 0 if `pgrep` selects a process or
 /// `pkill` signals one, and 1 otherwise.
-pub(crate) fn run(
+fn run(
     invocation: &Invocation<'_>,
-    selection: &Selection<'_>,
+    selection: &Options,
     source: &impl ProcessSource,
     signaller: &impl Signaller,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ExitCode {
-    let Invocation { mode, program, .. } = *invocation;
-    let options = selection.options();
+    let program = invocation.program;
+    let options = selection.settings();
+    let mode = options.operation.mode();
 
     let snapshot = match source.snapshot(&select::request(options)) {
         Ok(snapshot) => snapshot,
         Err(error) => return PgrepError::from(error).report(mode, program, stderr),
     };
-    let selected = selection.select(&snapshot, invocation);
+    let selected = select::select(selection, &snapshot, invocation);
 
     // A failed write must not stop the output: the stream records the
     // failure, and the tool reports it when it closes its output, as
     // procps-ng does.
     let _ = warn(invocation, options, &selected, stderr);
 
-    if mode == Mode::Pkill {
-        return signal(invocation, options, &selected, signaller, stdout, stderr);
+    if let Operation::Action(action) = options.operation {
+        return signal(
+            invocation,
+            action,
+            &options.output,
+            &selected,
+            signaller,
+            stdout,
+            stderr,
+        );
     }
 
-    report(invocation, options, &selected, stdout);
+    report(invocation, &options.output, &selected, stdout);
 
     if selected.is_empty() {
         return ExitCode::from(1);
@@ -169,13 +184,12 @@ pub(crate) fn run(
 /// again just before it sends the signal. If the process has exited, or a
 /// different start time shows that another process has the pid, the function
 /// leaves the process out. If the read fails for another reason, the function
-/// reports the failure in the same form as a failed signal. With
-/// `--lightweight`, each thread's process receives the signal, because Darwin's
-/// thread IDs are not pids.
+/// reports the failure in the same form as a failed signal.
 fn signal(
     invocation: &Invocation<'_>,
-    options: &Options,
-    selected: &[Selected<'_>],
+    action: Action,
+    output: &Output,
+    selected: &[LinuxTask<'_>],
     signaller: &impl Signaller,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
@@ -198,10 +212,13 @@ fn signal(
         );
     };
 
-    for Selected { task, output } in selected {
+    for task in selected {
         let pid = task.process().info.pid;
+        let Some(target) = Target::new(pid) else {
+            continue;
+        };
 
-        match signaller.start_time(pid) {
+        match signaller.start_time(target) {
             Ok(start) if start == task.process().info.start_time => {}
             Ok(_) | Err(darwin_proc::Error::Exited { .. }) => {
                 tracing::debug!(%pid, "left out a process that has exited or whose start time changed");
@@ -213,13 +230,12 @@ fn signal(
             }
         }
 
-        match signaller.send(pid, options.signal) {
+        match signaller.send(target, action.signal) {
             Ok(()) => {
                 delivered += 1;
 
-                if options.output.echo {
-                    let text =
-                        output.map_or_default(|output| text(options, &output, invocation.charset));
+                if action.echo {
+                    let text = text(output, task, invocation.charset);
                     let echo =
                         [text, format!(" killed (pid {})\n", task.id()).into_bytes()].concat();
                     let _ = stdout.write_all(&echo);
@@ -230,7 +246,7 @@ fn signal(
         }
     }
 
-    if options.output.report == Report::Count {
+    if output.report == Report::Count {
         let _ = stdout.write_all(format!("{}\n", selected.len()).as_bytes());
     }
 
@@ -261,8 +277,8 @@ fn description(error: &darwin_proc::Error) -> String {
 /// pattern.
 fn warn(
     invocation: &Invocation<'_>,
-    options: &Options,
-    selected: &[Selected<'_>],
+    options: &Settings,
+    selected: &[LinuxTask<'_>],
     stderr: &mut impl Write,
 ) -> io::Result<()> {
     let program = invocation.program.as_bytes();
@@ -295,11 +311,11 @@ fn warn(
 /// and the tool reports it when it closes its output.
 fn report(
     invocation: &Invocation<'_>,
-    options: &Options,
-    selected: &[Selected<'_>],
+    output: &Output,
+    selected: &[LinuxTask<'_>],
     stdout: &mut impl Write,
 ) {
-    match options.output.report {
+    match output.report {
         Report::Count => {
             let _ = stdout.write_all(format!("{}\n", selected.len()).as_bytes());
             return;
@@ -308,19 +324,19 @@ fn report(
         Report::List => {}
     }
 
-    let listed = options.output.listing != Listing::Ids;
+    let listed = output.listing != Listing::Ids;
 
-    for (index, Selected { task, .. }) in selected.iter().enumerate() {
+    for (index, task) in selected.iter().enumerate() {
         let delimiter = if index + 1 == selected.len() {
             b"\n"
         } else {
-            options.output.delimiter.as_bytes()
+            output.delimiter.as_bytes()
         };
         let mut line = task.id().to_string().into_bytes();
 
         if listed {
             line.push(b' ');
-            line.extend_from_slice(&text(options, task, invocation.charset));
+            line.extend_from_slice(&text(output, task, invocation.charset));
         }
 
         line.extend_from_slice(delimiter);
@@ -340,8 +356,8 @@ const TEXT_LENGTH: usize = 128 * 1024 - 1;
 /// The text that procps-ng prints after a task's ID, cut to the length of
 /// procps-ng's buffer. Quoting can make the text longer than the buffer, and
 /// procps-ng cuts it after byte 131071, even inside a multi-byte character.
-fn text(options: &Options, task: &LinuxTask<'_>, charset: Charset) -> Vec<u8> {
-    let mut text = full_text(options, task, charset);
+fn text(output: &Output, task: &LinuxTask<'_>, charset: Charset) -> Vec<u8> {
+    let mut text = full_text(output, task, charset);
     text.truncate(TEXT_LENGTH);
 
     text
@@ -349,10 +365,10 @@ fn text(options: &Options, task: &LinuxTask<'_>, charset: Charset) -> Vec<u8> {
 
 /// The command line for `-a`, or the name otherwise, quoted for the shell
 /// with `-Q`.
-fn full_text(options: &Options, task: &LinuxTask<'_>, charset: Charset) -> Vec<u8> {
-    let command_line = options.output.listing == Listing::CommandLines;
+fn full_text(output: &Output, task: &LinuxTask<'_>, charset: Charset) -> Vec<u8> {
+    let command_line = output.listing == Listing::CommandLines;
 
-    match (options.output.shell_quote, command_line) {
+    match (output.shell_quote, command_line) {
         (true, true) => shell_quote(
             task.process()
                 .linux_command_line_vector(charset)
@@ -378,17 +394,14 @@ mod tests {
     use darwin_proc::{Call, Pid, RunState};
     use pretty_assertions::assert_eq;
     use procps_core::{
-        Charset, Field, FixtureSource, Process, ProcessSource, Snapshot, SnapshotRequest,
-        SourceError,
+        Charset, Field, FieldGroup, FixtureSource, Process, ProcessSource, Snapshot,
+        SnapshotRequest, SourceError, Usage,
         testing::{process, thread},
     };
     use rstest::rstest;
 
-    use super::{Signaller, report, run};
-    use crate::pgrep::{
-        Command, Mode, Options,
-        select::{Invocation, Selected, Selection},
-    };
+    use super::{ActionSignal, Signaller, Target, report, run};
+    use crate::pgrep::{Command, Mode, Options, select::Invocation};
 
     /// A writer whose writes fail, as standard error does when it is open
     /// only for reading.
@@ -402,6 +415,67 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    struct Recording {
+        fixture: FixtureSource,
+        requests: RefCell<Vec<SnapshotRequest>>,
+    }
+
+    impl ProcessSource for Recording {
+        fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+            self.requests.borrow_mut().push(request.clone());
+            self.fixture.snapshot(request)
+        }
+    }
+
+    #[rstest]
+    #[case::running("R", 10)]
+    #[case::sleeping("S", 20)]
+    fn runstates_fall_back_to_task_information(
+        #[case] state: &str,
+        #[case] pid: i32,
+        #[values(Mode::Pgrep, Mode::Pkill)] mode: Mode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let processes = [(10, 1), (20, 0)].map(|(pid, running)| {
+            let mut process = process(pid, "sleep");
+            process.threads = Some(Field::Failed);
+            let mut task = crate::ps::print::tests::task();
+            task.running_threads = running;
+            process.usage = Some(Usage {
+                task: Field::Available(task),
+                resources: Field::Unsupported,
+                counters: Field::Unsupported,
+            });
+            process
+        });
+        let source = Recording {
+            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes.into()),
+            requests: RefCell::default(),
+        };
+        let signaller = FakeSignaller::default();
+        let mut stderr = Vec::new();
+        let result = run_tool(
+            &source,
+            &[mode.name(), "-r", state],
+            &signaller,
+            &mut stderr,
+        )?;
+        let (stdout, sent) = match mode {
+            Mode::Pgrep => (format!("{pid}\n"), vec![]),
+            Mode::Pkill => (String::new(), vec![(Pid::from(pid), libc::SIGTERM)]),
+        };
+        assert_eq!(
+            (result, stderr, signaller.sent.take()),
+            ((stdout, ExitCode::SUCCESS), vec![], sent)
+        );
+        assert_eq!(
+            source.requests.take(),
+            [SnapshotRequest::default()
+                .with(FieldGroup::Threads)
+                .with(FieldGroup::Usage)]
+        );
+        Ok(())
     }
 
     /// A source whose every snapshot fails.
@@ -558,7 +632,8 @@ mod tests {
     }
 
     impl Signaller for FakeSignaller {
-        fn start_time(&self, pid: Pid) -> Result<SystemTime, darwin_proc::Error> {
+        fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error> {
+            let pid = target.0;
             let reread = self
                 .rereads
                 .iter()
@@ -573,13 +648,14 @@ mod tests {
             }
         }
 
-        fn send(&self, pid: Pid, signal: libc::c_int) -> Result<(), darwin_proc::Error> {
+        fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error> {
+            let pid = target.0;
             if let Some(&(_, failure)) = self.failures.iter().find(|&&(failing, _)| failing == pid)
             {
                 return Err(failure.error(pid, Call::Signal));
             }
 
-            self.sent.borrow_mut().push((pid, signal));
+            self.sent.borrow_mut().push((pid, signal.number()));
 
             Ok(())
         }
@@ -602,45 +678,40 @@ mod tests {
         arguments: &[&str],
         stderr: &mut impl Write,
     ) -> Result<(String, ExitCode), Box<dyn std::error::Error>> {
-        run_tool(
-            Mode::Pgrep,
-            source,
-            arguments,
-            &FakeSignaller::default(),
-            stderr,
-        )
+        run_tool(source, arguments, &FakeSignaller::default(), stderr)
     }
 
-    /// The standard output and exit status of the tool in `mode` with
-    /// `arguments`, for the processes in `source`, with `signaller` in place
-    /// of the kernel.
+    /// Use the same basename and argument bytes as the CLI. Only a run can
+    /// access the fixture source and fake signaller.
     fn run_tool(
-        mode: Mode,
         source: &impl ProcessSource,
         arguments: &[&str],
         signaller: &FakeSignaller,
         stderr: &mut impl Write,
     ) -> Result<(String, ExitCode), Box<dyn std::error::Error>> {
-        let Command::Run(options) = Options::parse(mode, arguments.iter().map(OsString::from))?
-        else {
-            return Err("expected options".into());
-        };
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        let program = crate::program_name(&arguments, "pgrep");
+        let mode = Mode::from_program(&program);
         let invocation = Invocation {
-            mode,
-            program: OsStr::new(mode.name()),
+            program: &program,
             myself: Pid::from(1),
             charset: Charset::Utf8,
         };
-        let selection = Selection::new(&options)?;
         let mut stdout = Vec::new();
-        let status = run(
-            &invocation,
-            &selection,
-            source,
-            signaller,
-            &mut stdout,
-            stderr,
-        );
+        let status = match Options::parse(mode, arguments) {
+            Ok(Command::Run(options)) => run(
+                &invocation,
+                &options,
+                source,
+                signaller,
+                &mut stdout,
+                stderr,
+            ),
+            Ok(command @ (Command::Help(_) | Command::Version)) => {
+                super::main(&program, &command, &mut stdout, stderr)
+            }
+            Err(error) => error.report(mode, &program, stderr),
+        };
 
         Ok((String::from_utf8(stdout)?, status))
     }
@@ -745,22 +816,20 @@ mod tests {
             process(20, "sleep"),
             process(30, "sleep"),
         ];
-        let selected: Vec<_> = processes
-            .iter()
-            .map(|process| Selected {
-                task: process.linux_task(),
-                output: Some(process.linux_task()),
-            })
-            .collect();
+        let selected: Vec<_> = processes.iter().map(Process::linux_task).collect();
         let invocation = Invocation {
-            mode: Mode::Pgrep,
             program: OsStr::new("pgrep"),
             myself: Pid::from(1),
             charset: Charset::Utf8,
         };
         let mut stdout = FailingOnce::default();
 
-        report(&invocation, &options, &selected, &mut stdout);
+        report(
+            &invocation,
+            &options.settings().output,
+            &selected,
+            &mut stdout,
+        );
 
         assert_eq!(stdout.writes, [b"20, ".to_vec(), b"30\n".to_vec()]);
 
@@ -778,6 +847,7 @@ mod tests {
     )]
     #[case::quoted_pids(&["pgrep", "-Q", "."], "10\n20\n")]
     #[case::delimiter(&["pgrep", "-l", "-d", ", ", "."], "10 sleep, 20 it's\n")]
+    #[case::threads_long(&["pgrep-ng", "--lightweight", "-l", "."], "900 sleep\n901 worker\n20 it's\n")]
     #[case::threads(&["pgrep", "-w", "-l", "."], "900 sleep\n901 worker\n20 it's\n")]
     #[case::thread_names(&["pgrep", "-w", "work"], "901\n")]
     #[case::main_thread(&["pgrep", "-w", "^sleep$"], "900\n")]
@@ -822,7 +892,7 @@ mod tests {
     ) -> Result<PkillRun, Box<dyn std::error::Error>> {
         let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes);
         let mut stderr = Vec::new();
-        let (stdout, status) = run_tool(Mode::Pkill, &source, arguments, signaller, &mut stderr)?;
+        let (stdout, status) = run_tool(&source, arguments, signaller, &mut stderr)?;
 
         Ok((
             stdout,
@@ -833,6 +903,9 @@ mod tests {
     }
 
     #[rstest]
+    #[case::alias(&["/opt/bin/pkill-ng", "sleep", "-0"], "", vec![(Pid::from(10), 0), (Pid::from(20), 0)])]
+    #[case::cluster(&["pkill", "-cp10", "-31"], "1\n", vec![(Pid::from(10), 31)])]
+    #[case::abbreviated(&["pkill", "--sig=0", "--older=0", "-p10"], "", vec![(Pid::from(10), 0)])]
     #[case::default_signal(&["pkill", "sleep"], "", vec![(Pid::from(10), libc::SIGTERM), (Pid::from(20), libc::SIGTERM)])]
     #[case::named_signal(&["pkill", "-HUP", "sleep"], "", vec![(Pid::from(10), libc::SIGHUP), (Pid::from(20), libc::SIGHUP)])]
     #[case::echo(
@@ -855,19 +928,15 @@ mod tests {
         Ok(())
     }
 
-    // procps-ng's `-e` prints its `cmdoutput` buffer. Without `--list-name`,
-    // `--list-full` or `-Q`, it refreshes the buffer only for a task that
-    // passes the filters when the command line has a pattern. The buffer starts
-    // empty, as `Selected::output` explains.
     #[rstest]
     #[case::no_pattern(
         &["pkill", "-0", "-e", "-p", "10,20"],
-        " killed (pid 10)\n killed (pid 20)\n",
+        "sleep killed (pid 10)\ncat killed (pid 20)\n",
         &[10, 20]
     )]
     #[case::inverse(
         &["pkill", "-0", "-e", "--inverse", "-p", "10", "^sleep$"],
-        "sleep killed (pid 20)\nsleep killed (pid 30)\n",
+        "cat killed (pid 20)\nsleep killed (pid 30)\n",
         &[20, 30]
     )]
     #[case::count_after_echo(
@@ -891,7 +960,7 @@ mod tests {
         "cat killed (pid 20)\n",
         &[20]
     )]
-    fn pkill_echoes_procps_ng_s_output_buffer(
+    fn pkill_echoes_the_successful_target(
         #[case] arguments: &[&str],
         #[case] stdout: &str,
         #[case] signalled: &[libc::pid_t],
@@ -963,30 +1032,195 @@ mod tests {
     }
 
     #[test]
-    fn lightweight_signals_each_thread_s_process() -> Result<(), Box<dyn std::error::Error>> {
-        let mut threaded = process(10, "sleep");
-        threaded.threads = Some(Field::Available(vec![
-            thread(900, b"main", RunState::Waiting),
-            thread(901, b"worker", RunState::Waiting),
-        ]));
-
+    fn handler_and_session_criteria_use_the_action_and_a_readable_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = process(10, "cat");
+        target.info.caught_signals = darwin_proc::SignalSet::from(1 << (libc::SIGHUP - 1));
+        let mut peer = process(20, "sleep");
+        peer.info.pgid = target.info.pgid;
+        peer.session = Field::Available(Pid::from(30));
         assert_eq!(
             pkill_in(
-                vec![threaded],
-                &["pkill", "--lightweight", "-e", "."],
+                vec![target, peer],
+                &["pkill", "-H", "-s30", "-HUP"],
                 &FakeSignaller::default()
             )?,
             (
-                "sleep killed (pid 900)\nworker killed (pid 901)\n".to_owned(),
+                String::new(),
                 String::new(),
                 ExitCode::SUCCESS,
-                vec![
-                    (Pid::from(10), libc::SIGTERM),
-                    (Pid::from(10), libc::SIGTERM)
-                ]
+                vec![(Pid::from(10), libc::SIGHUP)]
             )
         );
+        Ok(())
+    }
 
+    #[test]
+    fn a_target_is_always_a_positive_pid() {
+        let inputs = [i32::MIN, -1, 0, 1, i32::MAX];
+        assert_eq!(
+            inputs.map(|pid| Target::new(Pid::from(pid)).map(|target| target.0.as_raw())),
+            [None, None, None, Some(1), Some(i32::MAX)]
+        );
+    }
+
+    #[rstest]
+    #[case::list_full_without_echo(&["pkill", "-c", "--list-full", "-p10"], false, "1\n")]
+    #[case::no_pattern(&["pkill", "-ef", "-p10"], false, "cat killed (pid 10)\n")]
+    #[case::quoted_with_count(&["pkill", "-ecQ", "--list-full", "-p10"], true, "cat 'a b' killed (pid 10)\n1\n")]
+    #[case::full_pattern(&["pkill", "-cf", "a b"], true, "1\n")]
+    fn pkill_reads_arguments_only_to_match_or_echo(
+        #[case] arguments: &[&str],
+        #[case] reads_arguments: bool,
+        #[case] expected: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = process(10, "cat");
+        target.arguments = Some(Field::Available(vec!["cat".into(), "a b".into()]));
+        let source = Recording {
+            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![target]),
+            requests: RefCell::default(),
+        };
+        let signaller = FakeSignaller::default();
+        let mut stderr = Vec::new();
+        let result = run_tool(&source, arguments, &signaller, &mut stderr)?;
+        let mut request = SnapshotRequest::default();
+        if reads_arguments {
+            request = request.with(FieldGroup::Arguments);
+        }
+        assert_eq!(
+            (
+                result,
+                stderr,
+                source.requests.take(),
+                signaller.sent.take()
+            ),
+            (
+                (expected.to_owned(), ExitCode::SUCCESS),
+                vec![],
+                vec![request],
+                vec![(Pid::from(10), libc::SIGTERM)]
+            )
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::help(&["/bin/pkill-ng", "-h", "--signal=9x"], crate::pgrep::usage::usage(Mode::Pkill, OsStr::new("pkill-ng")))]
+    #[case::version(&["/bin/pgrep-ng", "--version"], crate::program::version(OsStr::new("pgrep-ng")))]
+    fn help_and_version_do_not_dispatch_a_run(
+        #[case] args: &[&str],
+        #[case] expected: Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let signaller = FakeSignaller::default();
+        let mut stderr = Vec::new();
+        let (stdout, status) = run_tool(&TimingOut, args, &signaller, &mut stderr)?;
+        assert_eq!(
+            (stdout.into_bytes(), status, stderr, signaller.sent.take()),
+            (expected, ExitCode::SUCCESS, vec![], vec![])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::namespace(&["pkill", "--ns", "0", "sleep"])]
+    #[case::repeated_namespace(&["pkill", "--ns", "1", "--ns=S", "sleep"])]
+    #[case::nslist(&["pkill", "--nslist", "net", "sleep"])]
+    #[case::invalid_nslist(&["pkill", "--nslist", "bogus", "sleep"])]
+    #[case::cgroup(&["pkill", "--cgroup", "x", "sleep"])]
+    #[case::mrelease(&["pkill", "-m", "sleep"])]
+    #[case::queue(&["pkill", "-q1", "sleep"])]
+    #[case::linux_signal(&["pkill", "-PWR", "sleep"])]
+    #[case::realtime(&["pkill", "-32", "sleep"])]
+    #[case::lightweight(&["pkill", "--lightweight", "sleep"])]
+    #[case::abbreviated(&["pkill", "--light", "sleep"])]
+    #[case::short(&["pkill", "-w", "sleep"])]
+    #[case::invalid_age(&["pkill", "-O7x", "sleep"])]
+    #[case::negative_age(&["pkill", "--older=-1", "sleep"])]
+    #[case::overflow_age(&["pkill", "-O", "4294967296", "sleep"])]
+    #[case::empty_age(&["pkill", "--older=", "sleep"])]
+    #[case::unset_age(&["pkill", "-O", "sleep"])]
+    #[case::trailing_numeric_junk(&["pkill", "--signal=40abc", "sleep"])]
+    #[case::empty_signal(&["pkill", "--signal=", "sleep"])]
+    #[case::old_probe_value(&["pkill", "-p", "-0", "10"])]
+    #[case::old_probe_operand(&["pkill", "-p10", "--", "-0"])]
+    #[case::required_value(&["pkill", "-p", "-9", "10"])]
+    #[case::pattern_before_value(&["pkill", "sleep", "--pid", "-0", "10"])]
+    #[case::signal_looks_like_a_value(&["pkill", "-s", "0", "--signal", "-9", "harness-alpha"])]
+    #[case::cluster(&["pkill", "-cep", "-9", "10"])]
+    #[case::abbreviated_value(&["pkill", "--pare", "-9", "1"])]
+    #[case::signal_value(&["pkill", "--signal", "-0", "TERM", "sleep"])]
+    #[case::operand(&["pkill", "-p10", "--", "-9"])]
+    #[case::conflict(&["pkill", "-0", "--signal", "TERM", "sleep"])]
+    #[case::short_conflict(&["pkill", "-0", "-TERM", "sleep"])]
+    #[case::long_conflict(&["pkill", "--sig=9", "--signal=0", "sleep"])]
+    #[case::unsupported_conflict(&["pkill", "-PWR", "--signal=TERM", "sleep"])]
+    #[case::junk(&["pkill", "--signal=9x", "sleep"])]
+    #[case::overflow(&["pkill", "--signal=4294967305", "sleep"])]
+    #[case::negative(&["pkill", "--signal=-1", "sleep"])]
+    #[case::out_of_range(&["pkill", "-65", "sleep"])]
+    #[case::malformed_short(&["pkill", "-9x", "sleep"])]
+    fn rejected_actions_never_reach_the_source_or_signaller(
+        #[case] arguments: &[&str],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let signaller = FakeSignaller::default();
+        let source = Recording {
+            fixture: FixtureSource::new(
+                SystemTime::UNIX_EPOCH,
+                Duration::ZERO,
+                vec![process(10, "sleep")],
+            ),
+            requests: RefCell::default(),
+        };
+        let mut stderr = Vec::new();
+        let result = run_tool(&source, arguments, &signaller, &mut stderr)?;
+        assert_eq!(
+            (result, source.requests.take(), signaller.sent.take()),
+            ((String::new(), ExitCode::from(2)), vec![], vec![])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::environment(&["--env", "A"], false)]
+    #[case::state(&["-r", "R"], false)]
+    #[case::session(&["-s", "20"], false)]
+    #[case::all_unknown(&["-r", "R", "--env", "A", "-s", "20"], false)]
+    #[case::known_false(&["--env", "A", "-p", "20"], true)]
+    #[case::pattern_false(&["--env", "A", "cat"], true)]
+    #[case::pattern_true(&["--env", "A", "sleep"], false)]
+    #[case::known_command_fallback(&["-f", "cat"], true)]
+    fn inverse_requires_a_definite_non_match_only_for_actions(
+        #[case] filters: &[&str],
+        #[case] send: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = process(10, "sleep");
+        target.arguments = Some(Field::Denied);
+        target.threads = Some(Field::Failed);
+        target.environment = Some(Field::Denied);
+        let processes = vec![process(0, "kernel_task"), process(1, "self"), target];
+        assert_eq!(
+            pgrep_output(
+                processes.clone(),
+                &[&["pgrep", "--inverse"][..], filters].concat()
+            )?,
+            ("10\n".to_owned(), String::new(), ExitCode::SUCCESS)
+        );
+        let result = pkill_in(
+            processes,
+            &[&["pkill", "--inverse", "-c"][..], filters].concat(),
+            &FakeSignaller::default(),
+        )?;
+        let expected = if send {
+            (
+                "1\n".to_owned(),
+                String::new(),
+                ExitCode::SUCCESS,
+                vec![(Pid::from(10), libc::SIGTERM)],
+            )
+        } else {
+            ("0\n".to_owned(), String::new(), ExitCode::from(1), vec![])
+        };
+        assert_eq!(result, expected);
         Ok(())
     }
 

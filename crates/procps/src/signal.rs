@@ -82,6 +82,36 @@ pub(crate) enum Lookup {
     Unknown,
 }
 
+/// A validated `pkill` action. Signal zero checks access without delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ActionSignal {
+    Probe,
+    Deliver(DarwinSignal),
+}
+
+/// A non-zero signal number in Darwin's supported range.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DarwinSignal(libc::c_int);
+
+impl ActionSignal {
+    pub(crate) const TERM: Self = Self::Deliver(DarwinSignal(libc::SIGTERM));
+
+    pub(crate) const fn new(number: libc::c_int) -> Option<Self> {
+        match number {
+            0 => Some(Self::Probe),
+            1..=31 => Some(Self::Deliver(DarwinSignal(number))),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn number(self) -> libc::c_int {
+        match self {
+            Self::Probe => 0,
+            Self::Deliver(signal) => signal.0,
+        }
+    }
+}
+
 /// The difference between glibc's `SIGRTMAX` and `SIGRTMIN`, which limits
 /// the `n` of `RTMIN+n` and `RTMAX-n`.
 const REAL_TIME_SIGNALS: i64 = 64 - 34;

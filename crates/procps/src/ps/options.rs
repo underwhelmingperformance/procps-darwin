@@ -28,14 +28,6 @@ bitflags::bitflags! {
         const U_T = 0x0008;
         /// UNIX's `-L`.
         const U_L = 0x0010;
-        /// Show a row for each process.
-        const SHOW_PROCESS = 0x0100;
-        /// Show a row for each thread.
-        const SHOW_TASK = 0x0200;
-        /// Show rows for processes and their threads, with different columns.
-        const SHOW_BOTH = 0x0400;
-        /// Let sorting separate a process's threads.
-        const LOOSE_TASKS = 0x0800;
         /// The thread options make sense only with an `LWP` or `SPID` column.
         const MUST_USE = 0x4000;
     }
@@ -134,6 +126,29 @@ pub(crate) enum Forest {
     Gnu,
 }
 
+/// The row structure after checking thread and forest conflicts. The parser
+/// has already applied the distinct format changes for `-L`, `-T` and `H`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayMode {
+    Processes,
+    Forest(Forest),
+    Threads,
+    Grouped,
+}
+
+impl DisplayMode {
+    pub(crate) const fn forest(self) -> Option<Forest> {
+        match self {
+            Self::Forest(forest) => Some(forest),
+            Self::Processes | Self::Threads | Self::Grouped => None,
+        }
+    }
+
+    pub(crate) const fn needs_threads(self) -> bool {
+        matches!(self, Self::Threads | Self::Grouped)
+    }
+}
+
 /// The screen size that `ps` lays its output out for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Screen {
@@ -164,10 +179,8 @@ pub(crate) struct Options {
     /// The sort keys, in the order that procps-ng applies them. Each key
     /// sorts the whole list again, so the last key is the most significant.
     pub(crate) sort: Vec<SortKey>,
-    /// How `ps` lists threads.
-    pub(crate) threads: ThreadFlags,
-    /// The process tree, if one is shown.
-    pub(crate) forest: Option<Forest>,
+    /// How `ps` lists processes and their threads.
+    pub(crate) display: DisplayMode,
     /// Where the header line is printed.
     pub(crate) header: Header,
     /// The options that change how columns show their values.

@@ -6,7 +6,8 @@
 //! compares each result with the golden file that procps-ng produced.
 //!
 //! Each scenario is a separate test. The expected result is the contents of
-//! the golden file. `ADDITIONS` lists the lines that this port appends to
+//! the golden file unless `differences` specifies both outcomes. `ADDITIONS`
+//! lists the lines that this port appends to
 //! procps-ng's standard output in some scenarios, and the test appends them to
 //! the expected result.
 //!
@@ -14,11 +15,11 @@
 //! procps-ng does. Its test passes while the result differs, and fails once
 //! the result matches, so that the mark is removed when the tool is ready.
 
-use std::{io::Write, path::Path, process::ExitCode, sync::Arc};
+use std::{collections::BTreeMap, io::Write, path::Path, process::ExitCode, sync::Arc};
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use pretty_assertions::Comparison;
-use procps_harness::{Outcome, Runner, ScenarioFile};
+use procps_harness::{FixtureEnd, Outcome, Runner, ScenarioFile};
 
 #[derive(Debug, thiserror::Error)]
 enum ReferenceError {
@@ -26,6 +27,8 @@ enum ReferenceError {
     Harness(#[from] procps_harness::Error),
     #[error("cannot find this test's executable: {0}")]
     CurrentExe(std::io::Error),
+    #[error("no reference scenario for the approved difference in {0}")]
+    Unused(&'static str),
 }
 
 fn main() -> ExitCode {
@@ -51,6 +54,7 @@ fn trials() -> Result<Vec<Trial>, ReferenceError> {
     let runner = Arc::new(Runner::new(tools, host));
     let golden = harness.join("golden");
 
+    let mut exceptions = differences(&golden)?;
     let trials = ScenarioFile::discover(&harness.join("scenarios"))?
         .into_iter()
         .map(|file| {
@@ -62,12 +66,18 @@ fn trials() -> Result<Vec<Trial>, ReferenceError> {
                 ""
             };
 
-            Trial::test(format!("{}/{}", file.tool, file.name), move || {
-                compare(&runner, &file, &path)
+            let key = format!("{}/{}", file.tool, file.name);
+            let difference = exceptions.remove(key.as_str());
+            Trial::test(key, move || {
+                compare(&runner, &file, &path, difference.as_ref())
             })
             .with_kind(kind)
         })
         .collect();
+
+    if let Some((key, _)) = exceptions.pop_first() {
+        return Err(ReferenceError::Unused(key));
+    }
 
     Ok(trials)
 }
@@ -98,8 +108,136 @@ const ADDITIONS: [(&str, &str, &str); 2] = [
     ),
 ];
 
-fn compare(runner: &Runner, file: &ScenarioFile, golden: &Path) -> Result<(), Failed> {
+struct Difference {
+    linux: Outcome,
+    darwin: Outcome,
+}
+
+fn running(fixtures: &[&str], stdout: &str) -> Outcome {
+    Outcome {
+        stdout: stdout.to_owned(),
+        fixtures: fixtures
+            .iter()
+            .map(|id| ((*id).to_owned(), FixtureEnd::Running))
+            .collect(),
+        ..Outcome::default()
+    }
+}
+
+fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, ReferenceError> {
+    let one = |text: &str| running(&["a1"], text);
+    let both = |text: &str| running(&["a1", "b1"], text);
+    let header = "  PID COMMAND\n";
+    let alpha = "{a1} harness-alpha\n";
+    let beta = "{b1} harness-beta\n";
+    let thread = "    - -\n";
+    let group = format!("{alpha}{}", thread.repeat(3));
+    let usage = Outcome::read(&golden.join("pkill/help.toml"))?.stdout;
+    let unknown = |signal: &str| Outcome {
+        status: 2,
+        stderr: format!("Unknown signal \"{signal}\".{usage}"),
+        ..Outcome::default()
+    };
+
+    Ok(BTreeMap::from([
+        (
+            "ps/threads-quick-pid-repeated",
+            Difference {
+                linux: both(&format!(
+                    "{header}{}{beta}{}",
+                    alpha.repeat(3),
+                    alpha.repeat(3)
+                )),
+                darwin: both(&format!(
+                    "{header}{}{beta}{}",
+                    alpha.repeat(6),
+                    alpha.repeat(3)
+                )),
+            },
+        ),
+        (
+            "ps/threads-bsd-m-quick-pid-repeated",
+            Difference {
+                linux: both(&format!(
+                    "{header}{alpha}{}{beta}{thread}",
+                    thread.repeat(6)
+                )),
+                darwin: both(&format!("{header}{group}{group}{beta}{thread}{group}")),
+            },
+        ),
+        (
+            "ps/threads-sorted",
+            Difference {
+                linux: both(
+                    "  PID NLWP COMMAND\n{b1}    1 harness-beta\n{a1}    3 harness-alpha\n",
+                ),
+                darwin: both(
+                    &[
+                        "  PID NLWP COMMAND\n{b1}    1 harness-beta\n",
+                        &"{a1}    3 harness-alpha\n".repeat(3),
+                    ]
+                    .concat(),
+                ),
+            },
+        ),
+        (
+            "ps/threads-bsd-m-sorted",
+            Difference {
+                linux: one("  PID STAT COMMAND\n{a1} -    harness-alpha\n"),
+                darwin: one(&[
+                    "  PID STAT COMMAND\n{a1} -    harness-alpha\n",
+                    &"    - Sl   -\n".repeat(3),
+                ]
+                .concat()),
+            },
+        ),
+        (
+            "ps/signal-names-with-thread-rows",
+            Difference {
+                linux: Outcome {
+                    status: 1,
+                    stderr: "ps:src/ps/display.c:252: please report this bug\n".to_owned(),
+                    ..one("")
+                },
+                darwin: one("  PID CAUGHT\n{a1} -\n    - HUP,BUS,SEGV,TERM\n"),
+            },
+        ),
+        (
+            "pkill/echo-without-pattern",
+            Difference {
+                linux: both(" killed (pid {session})\n killed (pid {a1})\n killed (pid {b1})\n"),
+                darwin: both(
+                    "session-leader killed (pid {session})\nharness-alpha killed (pid {a1})\nharness-beta killed (pid {b1})\n",
+                ),
+            },
+        ),
+        (
+            "pkill/signal-option-before-signal-value",
+            Difference {
+                linux: unknown("harness-alpha"),
+                darwin: unknown("-9"),
+            },
+        ),
+    ]))
+}
+
+fn compare(
+    runner: &Runner,
+    file: &ScenarioFile,
+    golden: &Path,
+    difference: Option<&Difference>,
+) -> Result<(), Failed> {
     let mut expected = Outcome::read(golden)?;
+
+    if let Some(difference) = difference {
+        if file.scenario.is_pending() || difference.linux == difference.darwin {
+            return Err("a permanent difference must be distinct and not pending".into());
+        }
+        if expected != difference.linux {
+            return Err(Comparison::new(&difference.linux, &expected).into());
+        }
+        expected.clone_from(&difference.darwin);
+    }
 
     for (_, _, lines) in ADDITIONS
         .iter()

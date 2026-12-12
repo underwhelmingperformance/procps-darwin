@@ -653,26 +653,28 @@ const fn whole(seconds: f64) -> u64 {
 
 impl Printer {
     /// The field groups that the value comes from, with `modifiers`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the table must explicitly cover identity-only and unsupported printers"
+    )]
     pub(crate) fn groups(self, modifiers: Modifiers) -> &'static [FieldGroup] {
-        use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, Threads, Usage};
+        use FieldGroup::{Arguments, Environment, FileDescriptors, Regions, Usage};
 
-        let command_line = match self {
-            Self::Args => !modifiers.contains(Modifiers::COMMAND_NAMES),
-            Self::Comm => modifiers.contains(Modifiers::FULL),
-            _ => false,
-        };
-        let environment = modifiers.contains(Modifiers::ENVIRONMENT);
-
-        match self {
-            Self::Args | Self::Comm => match (command_line, environment) {
+        let command = |command_line| -> &'static [FieldGroup] {
+            match (command_line, modifiers.contains(Modifiers::ENVIRONMENT)) {
                 (true, true) => &[Arguments, Environment],
                 (true, false) => &[Arguments],
                 (false, true) => &[Environment],
                 (false, false) => &[],
-            },
+            }
+        };
+
+        match self {
+            Self::Args => command(!modifiers.contains(Modifiers::COMMAND_NAMES)),
+            Self::Comm => command(modifiers.contains(Modifiers::FULL)),
             Self::Environ => &[Environment],
             Self::Fds => &[FileDescriptors],
-            Self::Stat | Self::S | Self::SgiP => &[Threads],
+            Self::Stat | Self::S | Self::SgiP => FieldGroup::STATE,
             Self::Bsdtime
             | Self::C
             | Self::Class
@@ -695,6 +697,7 @@ impl Printer {
             | Self::Rtprio
             | Self::Sched
             | Self::Size
+            | Self::Stackp
             | Self::Sz
             | Self::Time
             | Self::Times
@@ -709,9 +712,98 @@ impl Printer {
             | Self::Instructions
             | Self::MaxFootprint
             | Self::Wired => &[Usage],
-            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Uss => &[Usage, Regions],
-            Self::Swapable => &[Regions],
-            _ => &[],
+            Self::Drs | Self::Dsiz | Self::Trs | Self::Tsiz | Self::Swapable | Self::Uss => {
+                &[Usage, Regions]
+            }
+            Self::Agid
+            | Self::Agnice
+            | Self::Architecture
+            | Self::Bsdstart
+            | Self::Cgname
+            | Self::Cgroup
+            | Self::Cgroupns
+            | Self::Context
+            | Self::Docker
+            | Self::Egid
+            | Self::Egroup
+            | Self::Eip
+            | Self::Esp
+            | Self::Etime
+            | Self::Etimes
+            | Self::Euid
+            | Self::Euser
+            | Self::Exe
+            | Self::Fgid
+            | Self::Fgroup
+            | Self::Flag
+            | Self::Fname
+            | Self::Fuid
+            | Self::Fuser
+            | Self::Hugetblprv
+            | Self::Hugetblshr
+            | Self::Ipcns
+            | Self::Lim
+            | Self::Lstart
+            | Self::Luid
+            | Self::Lxcname
+            | Self::Mntns
+            | Self::Netns
+            | Self::Nop
+            | Self::Numa
+            | Self::Oom
+            | Self::OomAdj
+            | Self::Pcap
+            | Self::Pcaps
+            | Self::Pgid
+            | Self::Pidns
+            | Self::Ppid
+            | Self::Procs
+            | Self::Psr
+            | Self::Pss
+            | Self::Rchars
+            | Self::Rgid
+            | Self::Rgroup
+            | Self::Rops
+            | Self::Ruid
+            | Self::Ruser
+            | Self::SdMachine
+            | Self::SdOuid
+            | Self::SdSeat
+            | Self::SdSession
+            | Self::SdSlice
+            | Self::SdUnit
+            | Self::SdUunit
+            | Self::Sess
+            | Self::Sgid
+            | Self::Sgroup
+            | Self::Sig
+            | Self::Sigcatch
+            | Self::Sigignore
+            | Self::Sigmask
+            | Self::Start
+            | Self::Stime
+            | Self::Suid
+            | Self::Supgid
+            | Self::Supgrp
+            | Self::Suser
+            | Self::TLeft
+            | Self::TLeft2
+            | Self::TRight
+            | Self::TRight2
+            | Self::TUnlimited
+            | Self::TUnlimited2
+            | Self::Tasks
+            | Self::Timens
+            | Self::Tpgid
+            | Self::Tsig
+            | Self::Tty4
+            | Self::Tty8
+            | Self::Userns
+            | Self::Utsns
+            | Self::Wcbytes
+            | Self::Wchan
+            | Self::Wchars
+            | Self::Wops => &[],
         }
     }
 
