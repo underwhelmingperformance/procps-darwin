@@ -56,6 +56,11 @@
         description = "Pre-built Cargo dependencies for the release package";
       };
 
+      testSrc = lib.mkOption {
+        type = t.raw;
+        description = "Source for the tests, which also has the golden files and the scenarios";
+      };
+
       checkArgs = lib.mkOption {
         type = t.attrsOf t.raw;
         description = "Crane build arguments for the checks";
@@ -107,19 +112,35 @@
 
     # Crane installs every binary that Cargo builds.
     programs = tools ++ ["procps-helperd"];
+
+    root = ../.;
+
+    # darwin-proc's build script compiles C files, which Crane's file sets
+    # leave out.
+    sourceFiles = lib.fileset.unions [
+      (craneLib.fileset.cargoTomlAndLock root)
+      (craneLib.fileset.rust root)
+      (lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h") root)
+      (root + "/clippy.toml")
+    ];
+
+    # The tests read the golden files and the scenarios through
+    # `CARGO_MANIFEST_DIR`, and the licence test reads `REUSE.toml`. Neither
+    # the build nor clippy reads them.
+    testFiles = lib.fileset.unions [
+      sourceFiles
+      (root + "/REUSE.toml")
+      (root + "/crates/procps-harness/golden")
+      (root + "/crates/procps-harness/scenarios")
+    ];
   in {
     procps-darwin = {
       inherit craneLib programs rustfmtNightly rustToolchain tools;
 
       commonArgs = {
-        # darwin-proc's build script compiles C files, and Crane's filter drops
-        # `.c` and `.h` files.
-        src = lib.cleanSourceWith {
-          src = inputs.self;
-          name = "source";
-          filter = path: type:
-            craneLib.filterCargoSources path type
-            || builtins.match ".*\\.[ch]" path != null;
+        src = lib.fileset.toSource {
+          inherit root;
+          fileset = sourceFiles;
         };
         strictDeps = true;
         cargoExtraArgs = "--locked --workspace";
@@ -141,6 +162,11 @@
           doCheck = false;
           buildPhaseCargoCommand = "cargoWithProfile build ${config.procps-darwin.releaseArgs.cargoExtraArgs}";
         });
+
+      testSrc = lib.fileset.toSource {
+        inherit root;
+        fileset = testFiles;
+      };
 
       # The checks build in the dev profile, as `cargo test` does, so the tests
       # run with debug assertions and overflow checks. Sharing the release
