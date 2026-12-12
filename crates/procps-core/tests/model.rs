@@ -96,3 +96,24 @@ fn processes_selected_twice_are_selected_together() {
         [true, true, false]
     );
 }
+
+#[rstest]
+#[case::full_regions(FieldGroup::Regions, [true, true, true, false, false])]
+#[case::public_sizes(FieldGroup::RegionTotals, [false, true, false, false, false])]
+#[case::uss(FieldGroup::Unique, [false, false, true, false, false])]
+#[case::full_descriptors(FieldGroup::FileDescriptors, [false, false, false, true, true])]
+#[case::count(FieldGroup::FileDescriptorCount, [false, false, false, false, true])]
+fn details_include_their_aggregates_but_not_the_reverse(
+    #[case] requested: FieldGroup,
+    #[case] expected: [bool; 5],
+) {
+    let request = SnapshotRequest::default().with(requested);
+    let groups = [
+        FieldGroup::Regions,
+        FieldGroup::RegionTotals,
+        FieldGroup::Unique,
+        FieldGroup::FileDescriptors,
+        FieldGroup::FileDescriptorCount,
+    ];
+    assert_eq!(groups.map(|group| request.wants(group)), expected);
+}

@@ -1362,8 +1362,8 @@ mod tests {
         &["-o", "%mem"],
         SnapshotRequest::default().with(FieldGroup::Usage).with_system()
     )]
-    #[case::regions(&["-o", "trs"], usage().with(FieldGroup::Regions))]
-    #[case::data_and_stack(&["-o", "size"], usage().with(FieldGroup::Regions))]
+    #[case::regions(&["-o", "trs"], usage().with(FieldGroup::RegionTotals))]
+    #[case::data_and_stack(&["-o", "size"], usage().with(FieldGroup::RegionTotals))]
     #[case::sort_key(&["-o", "pid", "--sort", "cmd"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::running(&["r", "-o", "pid"], threads_and(&[FieldGroup::Usage]))]
     #[case::sort_by_state(&["-o", "pid", "--sort=state"], threads_and(&[FieldGroup::Usage]))]
@@ -1378,11 +1378,11 @@ mod tests {
     #[case::environment_without_a_command(&["e", "-o", "pid"], SnapshotRequest::default())]
     #[case::descriptors(
         &["-o", "fds"],
-        SnapshotRequest::default().with(FieldGroup::FileDescriptors)
+        SnapshotRequest::default().with(FieldGroup::FileDescriptorCount)
     )]
     #[case::unique(
         &["-o", "uss"],
-        usage().with(FieldGroup::Regions)
+        usage().with(FieldGroup::Unique)
     )]
     #[case::identity_values(&["-o", "exe,supgid,supgrp,lim"], SnapshotRequest::default())]
     #[case::read_bytes(&["-o", "rbytes"], SnapshotRequest::default().with(FieldGroup::Usage))]
@@ -1390,15 +1390,15 @@ mod tests {
     #[case::cpu_use_with_children(&["-o", "cuc"], SnapshotRequest::default().with(FieldGroup::Usage))]
     #[case::sort_by_descriptors(
         &["-o", "pid", "--sort", "fds"],
-        SnapshotRequest::default().with(FieldGroup::FileDescriptors)
+        SnapshotRequest::default().with(FieldGroup::FileDescriptorCount)
     )]
     #[case::sort_by_unique(
         &["-o", "pid", "--sort", "uss"],
-        usage().with(FieldGroup::Regions)
+        usage().with(FieldGroup::Unique)
     )]
     #[case::sort_by_code(
         &["-o", "pid", "--sort", "vm_exe"],
-        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions)
+        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals)
     )]
     #[case::sort_by_read_bytes(&["-o", "pid", "--sort", "rbytes"], usage())]
     #[case::sort_by_written_bytes(&["-o", "pid", "--sort", "wbytes"], usage())]
@@ -1437,7 +1437,7 @@ mod tests {
     #[case::regions_of_the_selected_processes(
         &["--ppid", "50", "-o", "pid,trs"],
         vec![for_pids(
-            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions),
+            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals),
             &[60, 61, 100, 300]
         )]
     )]
@@ -1452,7 +1452,7 @@ mod tests {
     #[case::command_name_without_thread_rows(
         &["-C", "sleep", "-o", "pid,trs"],
         vec![for_pids(
-            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions),
+            SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::RegionTotals),
             &[60]
         )]
     )]
@@ -1504,22 +1504,22 @@ mod tests {
     #[rstest]
     #[case::thread_name(
         &["-L", "-C", "io", "-o", "pid,lwp,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[400])]
     )]
     #[case::sorted_group(
         &["m", "--sort=pid", "-C", "io", "-o", "pid,lwp,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[400])]
     )]
     #[case::main_thread_name(
         &["H", "-C", "sleep,worker", "-o", "pid,trs"],
-        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[60, 400])]
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[60, 400])]
     )]
     #[case::negated(
         &["-L", "-N", "-C", "worker", "-o", "pid,trs"],
         vec![
             threads_and(&[]),
             for_pids(
-                only(&[FieldGroup::Usage, FieldGroup::Regions]),
+                only(&[FieldGroup::Usage, FieldGroup::RegionTotals]),
                 &[1, 50, 60, 61, 100, 200, 300, 400]
             )
         ]
@@ -1533,7 +1533,7 @@ mod tests {
         &["-L", "-o", "pid,lwp,trs"],
         vec![
             SnapshotRequest::default(),
-            for_pids(threads_and(&[FieldGroup::Usage, FieldGroup::Regions]), &[50, 60, 61, 100])
+            for_pids(threads_and(&[FieldGroup::Usage, FieldGroup::RegionTotals]), &[50, 60, 61, 100])
         ]
     )]
     fn a_selection_by_thread_name_reads_the_threads_first(

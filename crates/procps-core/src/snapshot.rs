@@ -58,20 +58,10 @@ pub struct Process {
     pub task_memory: Option<Field<TaskMemory>>,
     /// The threads.
     pub threads: Option<Field<Vec<ThreadInfo>>>,
-    /// The region totals. The helper sends them to every user.
-    pub region_totals: Option<Field<RegionTotals>>,
-    /// The memory regions, in address order. The helper sends them only to the
-    /// process's owner and to root. [`Process::with_regions`] sets them
-    /// together with their totals.
-    pub regions: Option<Field<Vec<Region>>>,
-    /// The open file descriptors, in ascending order. The helper sends them
-    /// only to the process's owner and to root.
-    /// [`Process::with_file_descriptors`] sets them together with their
-    /// number.
-    pub file_descriptors: Option<Field<Vec<RawFd>>>,
-    /// The number of open file descriptors. The helper sends it to every
-    /// user, as Linux shows every user the size of `/proc/<pid>/fd`.
-    pub file_descriptor_count: Option<Field<usize>>,
+    /// The requested sizes and details from one region walk.
+    pub regions: RegionRead,
+    /// The requested count and details from one descriptor list.
+    pub file_descriptors: DescriptorRead,
     /// The working directory.
     #[serde(with = "path_field::optional")]
     pub working_directory: Option<Field<PathBuf>>,
@@ -106,10 +96,15 @@ impl Process {
             usage: None,
             task_memory: None,
             threads: None,
-            region_totals: None,
-            regions: None,
-            file_descriptors: None,
-            file_descriptor_count: None,
+            regions: RegionRead(RegionFields {
+                totals: None,
+                unique: None,
+                details: None,
+            }),
+            file_descriptors: DescriptorRead(DescriptorFields {
+                count: None,
+                details: None,
+            }),
             working_directory: None,
         }
     }
@@ -117,27 +112,10 @@ impl Process {
 
 impl Process {
     /// This process with exactly the groups that `request` asks for. A
-    /// requested group that the process lacks is unsupported. A process with
-    /// regions but no region totals gets the totals of its regions, and one
-    /// with descriptors but no count gets the number of its descriptors.
-    pub(crate) fn limited_to(self, request: &SnapshotRequest) -> Self {
-        fn group<T>(value: Option<T>, wanted: bool, missing: T) -> Option<T> {
-            wanted.then(|| value.unwrap_or(missing))
-        }
-
+    /// requested group that the process lacks is unsupported. Only clone
+    /// the requested data, particularly when the fixture has full lists.
+    pub(crate) fn limited_to(&self, request: &SnapshotRequest) -> Self {
         let wants = |group| request.wants(group);
-        let region_totals = self.region_totals.or_else(|| {
-            self.regions.as_ref().map(|regions| {
-                regions
-                    .as_ref()
-                    .map(|regions| RegionTotals::from(regions.as_slice()))
-            })
-        });
-        let file_descriptor_count = self.file_descriptor_count.or_else(|| {
-            self.file_descriptors
-                .as_ref()
-                .map(|descriptors| descriptors.as_ref().map(Vec::len))
-        });
         let unsupported = Usage {
             task: Field::Unsupported,
             resources: Field::Unsupported,
@@ -145,47 +123,42 @@ impl Process {
         };
 
         Self {
-            arguments: group(
-                self.arguments,
-                wants(FieldGroup::Arguments),
-                Field::Unsupported,
-            ),
-            environment: group(
-                self.environment,
-                wants(FieldGroup::Environment),
-                Field::Unsupported,
-            ),
-            usage: group(self.usage, wants(FieldGroup::Usage), unsupported),
-            task_memory: group(
-                self.task_memory,
-                wants(FieldGroup::TaskMemory),
-                Field::Unsupported,
-            ),
-            threads: group(self.threads, wants(FieldGroup::Threads), Field::Unsupported),
-            region_totals: group(
-                region_totals,
-                wants(FieldGroup::Regions),
-                Field::Unsupported,
-            ),
-            regions: group(self.regions, wants(FieldGroup::Regions), Field::Unsupported),
-            file_descriptors: group(
-                self.file_descriptors,
-                wants(FieldGroup::FileDescriptors),
-                Field::Unsupported,
-            ),
-            file_descriptor_count: group(
-                file_descriptor_count,
-                wants(FieldGroup::FileDescriptors),
-                Field::Unsupported,
-            ),
-            working_directory: group(
-                self.working_directory,
+            info: self.info.clone(),
+            executable: self.executable.clone(),
+            session: self.session,
+            arguments: requested(self.arguments.as_ref(), wants(FieldGroup::Arguments)),
+            environment: requested(self.environment.as_ref(), wants(FieldGroup::Environment)),
+            usage: wants(FieldGroup::Usage).then_some(self.usage.unwrap_or(unsupported)),
+            task_memory: requested(self.task_memory.as_ref(), wants(FieldGroup::TaskMemory)),
+            threads: requested(self.threads.as_ref(), wants(FieldGroup::Threads)),
+            regions: RegionRead(RegionFields {
+                totals: requested(
+                    self.regions.totals().as_ref(),
+                    wants(FieldGroup::RegionTotals),
+                ),
+                unique: requested(self.regions.unique().as_ref(), wants(FieldGroup::Unique)),
+                details: requested(self.regions.details(), wants(FieldGroup::Regions)),
+            }),
+            file_descriptors: DescriptorRead(DescriptorFields {
+                count: requested(
+                    self.file_descriptors.count().as_ref(),
+                    wants(FieldGroup::FileDescriptorCount),
+                ),
+                details: requested(
+                    self.file_descriptors.details(),
+                    wants(FieldGroup::FileDescriptors),
+                ),
+            }),
+            working_directory: requested(
+                self.working_directory.as_ref(),
                 wants(FieldGroup::WorkingDirectory),
-                Field::Unsupported,
             ),
-            ..self
         }
     }
+}
+
+fn requested<T: Clone>(field: Option<&Field<T>>, wanted: bool) -> Option<Field<T>> {
+    wanted.then(|| field.cloned().unwrap_or(Field::Unsupported))
 }
 
 impl Process {
@@ -200,7 +173,7 @@ impl Process {
     ///     .with_regions(Field::Available(Vec::new()));
     ///
     /// assert_eq!(
-    ///     process.region_totals,
+    ///     process.regions.totals(),
     ///     Some(Field::Available(RegionTotals {
     ///         executable: 0,
     ///         private_writable: 0
@@ -210,13 +183,39 @@ impl Process {
     /// ```
     #[must_use]
     pub fn with_regions(self, regions: Field<Vec<Region>>) -> Self {
+        let summary = regions
+            .as_ref()
+            .map(|regions| RegionCollection::summarise(regions));
         Self {
-            region_totals: Some(
-                regions
-                    .as_ref()
-                    .map(|regions| RegionTotals::from(regions.as_slice())),
-            ),
-            regions: Some(regions),
+            regions: RegionRead(RegionFields {
+                totals: Some(summary.as_ref().map(|walk| walk.totals)),
+                unique: Some(summary.map(|walk| walk.unique)),
+                details: Some(regions),
+            }),
+            ..self
+        }
+    }
+
+    /// This process with the public sizes and private resident bytes, without
+    /// details.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    ///
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_region_totals(Field::Unsupported, Field::Denied);
+    /// assert_eq!(process.regions.details(), None);
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_region_totals(self, totals: Field<RegionTotals>, unique: Field<u64>) -> Self {
+        Self {
+            regions: RegionRead(RegionFields {
+                totals: Some(totals),
+                unique: Some(unique),
+                details: None,
+            }),
             ..self
         }
     }
@@ -231,14 +230,39 @@ impl Process {
     /// let process = Process::from_identity(info, Field::Unsupported, Field::Unsupported)
     ///     .with_file_descriptors(Field::Available(vec![0, 1, 2]));
     ///
-    /// assert_eq!(process.file_descriptor_count, Some(Field::Available(3)));
+    /// assert_eq!(process.file_descriptors.count(), Some(Field::Available(3)));
     /// # Ok::<(), darwin_proc::Error>(())
     /// ```
     #[must_use]
     pub fn with_file_descriptors(self, descriptors: Field<Vec<RawFd>>) -> Self {
         Self {
-            file_descriptor_count: Some(descriptors.as_ref().map(Vec::len)),
-            file_descriptors: Some(descriptors),
+            file_descriptors: DescriptorRead(DescriptorFields {
+                count: Some(descriptors.as_ref().map(Vec::len)),
+                details: Some(descriptors),
+            }),
+            ..self
+        }
+    }
+
+    /// This process with the number of open file descriptors, without their
+    /// list.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    ///
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_file_descriptor_count(Field::Available(4));
+    /// assert_eq!(process.file_descriptors.details(), None);
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_file_descriptor_count(self, count: Field<usize>) -> Self {
+        Self {
+            file_descriptors: DescriptorRead(DescriptorFields {
+                count: Some(count),
+                details: None,
+            }),
             ..self
         }
     }
@@ -282,8 +306,8 @@ impl Process {
             + strings(self.environment.as_ref())
             + list(self.threads.as_ref())
             + thread_names
-            + list(self.regions.as_ref())
-            + list(self.file_descriptors.as_ref())
+            + list(self.regions.details())
+            + list(self.file_descriptors.details())
             + path(self.working_directory.as_ref())
     }
 }
@@ -302,7 +326,7 @@ impl Process {
 /// assert!(totals.executable > 0);
 /// # Ok::<(), darwin_proc::Error>(())
 /// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RegionTotals {
     /// The size of the executable regions, which contain code.
     pub executable: u64,
@@ -315,25 +339,235 @@ pub struct RegionTotals {
 
 impl From<&[Region]> for RegionTotals {
     fn from(regions: &[Region]) -> Self {
-        let outside_submaps = regions.iter().filter(|region| !region.is_submap);
-        let shared = |region: &Region| {
-            matches!(
-                region.share_mode,
-                ShareMode::Shared | ShareMode::TrueShared | ShareMode::SharedAliased
-            )
-        };
+        RegionCollection::summarise(regions).totals
+    }
+}
 
+/// The sums from one walk. An aggregate-only walk never allocates the list.
+#[derive(Debug, Default)]
+pub(crate) struct RegionCollection {
+    totals: RegionTotals,
+    unique: u64,
+    details: Option<Vec<Region>>,
+}
+
+impl RegionCollection {
+    pub(crate) fn new(detailed: bool) -> Self {
         Self {
-            executable: outside_submaps
-                .clone()
-                .filter(|region| region.protection.is_executable())
-                .map(|region| region.size)
-                .sum(),
-            private_writable: outside_submaps
-                .filter(|region| region.protection.is_writable() && !shared(region))
-                .map(|region| region.size)
-                .sum(),
+            details: detailed.then(Vec::new),
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn push(&mut self, region: Region) {
+        self.include(&region);
+        if let Some(details) = &mut self.details {
+            details.push(region);
+        }
+    }
+
+    fn include(&mut self, region: &Region) {
+        if region.is_submap {
+            return;
+        }
+        if region.protection.is_executable() {
+            self.totals.executable = self.totals.executable.saturating_add(region.size);
+        }
+        let shared = matches!(
+            region.share_mode,
+            ShareMode::Shared | ShareMode::TrueShared | ShareMode::SharedAliased
+        );
+        if region.protection.is_writable() && !shared {
+            self.totals.private_writable = self.totals.private_writable.saturating_add(region.size);
+        }
+        self.unique = self.unique.saturating_add(region.private_resident);
+    }
+
+    fn summarise(regions: &[Region]) -> Self {
+        let mut summary = Self::default();
+        for region in regions {
+            summary.include(region);
+        }
+        summary
+    }
+}
+
+/// The requested public sizes, private resident bytes and region list from a
+/// single walk. [`Process::with_regions`] computes both aggregates from the
+/// list.
+///
+/// ```compile_fail
+/// use procps_core::{Field, RegionRead};
+/// fn replace_uss(read: &mut RegionRead) {
+///     read.0.unique = Some(Field::Available(1));
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RegionFields")]
+pub struct RegionRead(RegionFields);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct RegionFields {
+    totals: Option<Field<RegionTotals>>,
+    unique: Option<Field<u64>>,
+    details: Option<Field<Vec<Region>>>,
+}
+
+impl TryFrom<RegionFields> for RegionRead {
+    type Error = &'static str;
+
+    fn try_from(fields: RegionFields) -> Result<Self, Self::Error> {
+        if let Some(Field::Available(regions)) = &fields.details {
+            let summary = RegionCollection::summarise(regions);
+            if fields.totals != Some(Field::Available(summary.totals))
+                || fields.unique != Some(Field::Available(summary.unique))
+            {
+                return Err("the region totals do not match the regions");
+            }
+        }
+        Ok(Self(fields))
+    }
+}
+
+impl RegionRead {
+    pub(crate) fn from_walk(read: Field<RegionCollection>, request: &SnapshotRequest) -> Self {
+        let totals = request
+            .wants(FieldGroup::RegionTotals)
+            .then(|| read.as_ref().map(|walk| walk.totals));
+        let unique = request
+            .wants(FieldGroup::Unique)
+            .then(|| read.as_ref().map(|walk| walk.unique));
+        let detailed = request.wants(FieldGroup::Regions);
+        let details = match read {
+            Field::Available(walk) => walk.details.map(Field::Available),
+            Field::Denied => detailed.then_some(Field::Denied),
+            Field::Unsupported => detailed.then_some(Field::Unsupported),
+            Field::Failed => detailed.then_some(Field::Failed),
+        };
+        Self(RegionFields {
+            totals,
+            unique,
+            details,
+        })
+    }
+
+    pub(crate) fn withhold(&mut self) {
+        *self = Self(RegionFields {
+            totals: self.0.totals,
+            unique: self.0.unique.map(|_| Field::Denied),
+            details: self.0.details.as_ref().map(|_| Field::Denied),
+        });
+    }
+
+    /// The executable and private writable sizes, visible to every user.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process, RegionTotals};
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_regions(Field::Available(vec![]));
+    /// assert_eq!(
+    ///     process.regions.totals(),
+    ///     Some(Field::Available(RegionTotals::default()))
+    /// );
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn totals(&self) -> Option<Field<RegionTotals>> {
+        self.0.totals
+    }
+
+    /// The private resident bytes (USS), visible only to the owner and root.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_regions(Field::Available(vec![]));
+    /// assert_eq!(process.regions.unique(), Some(Field::Available(0)));
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn unique(&self) -> Option<Field<u64>> {
+        self.0.unique
+    }
+
+    /// The regions in address order, visible only to the owner and root.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_regions(Field::Denied);
+    /// assert_eq!(process.regions.details(), Some(&Field::Denied));
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn details(&self) -> Option<&Field<Vec<Region>>> {
+        self.0.details.as_ref()
+    }
+}
+
+/// The count and optional list of open file descriptors from one read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "DescriptorFields")]
+pub struct DescriptorRead(DescriptorFields);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct DescriptorFields {
+    count: Option<Field<usize>>,
+    details: Option<Field<Vec<RawFd>>>,
+}
+
+impl TryFrom<DescriptorFields> for DescriptorRead {
+    type Error = &'static str;
+
+    fn try_from(fields: DescriptorFields) -> Result<Self, Self::Error> {
+        if let Some(Field::Available(descriptors)) = &fields.details
+            && fields.count != Some(Field::Available(descriptors.len()))
+        {
+            return Err("the descriptor count does not match the descriptors");
+        }
+        Ok(Self(fields))
+    }
+}
+
+impl DescriptorRead {
+    pub(crate) fn withhold(&mut self) {
+        *self = Self(DescriptorFields {
+            count: self.0.count,
+            details: self.0.details.as_ref().map(|_| Field::Denied),
+        });
+    }
+
+    /// The number of open descriptors, visible to every user.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_file_descriptors(Field::Available(vec![0, 1, 7]));
+    /// assert_eq!(process.file_descriptors.count(), Some(Field::Available(3)));
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn count(&self) -> Option<Field<usize>> {
+        self.0.count
+    }
+
+    /// The descriptors in ascending order, visible only to the owner and root.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied)
+    ///     .with_file_descriptors(Field::Denied);
+    /// assert_eq!(process.file_descriptors.details(), Some(&Field::Denied));
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub const fn details(&self) -> Option<&Field<Vec<RawFd>>> {
+        self.0.details.as_ref()
     }
 }
 
