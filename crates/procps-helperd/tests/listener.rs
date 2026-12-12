@@ -32,7 +32,7 @@ fn empty_snapshot() -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::ZERO,
-        processes: Vec::new(),
+        processes: procps_core::Processes::default(),
         system: None,
     }
 }
@@ -46,7 +46,8 @@ fn listener(
     total: usize,
     per_user: usize,
 ) -> Listener<FixtureSource> {
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+        .expect("empty fixture");
     let limits = TimeLimits {
         request,
         ..TimeLimits::default()
@@ -221,7 +222,7 @@ impl BoundedSource for Slow {
     fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         thread::sleep(self.delay);
 
-        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())?
             .snapshot_within(request, budget)
     }
 }

@@ -44,7 +44,7 @@ const fn limits(milliseconds: u64) -> TimeLimits {
 
 /// An empty fixture.
 fn empty() -> FixtureSource {
-    FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+    FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new()).expect("empty fixture")
 }
 
 /// Sends `request` to `server` over a socket pair and returns the response.
@@ -96,7 +96,7 @@ fn a_snapshot_withholds_other_users_private_values() -> Result<(), Box<dyn std::
     let taken = SystemTime::UNIX_EPOCH;
     let uptime = Duration::from_secs(1);
     let server = Server::new(
-        FixtureSource::new(taken, uptime, vec![mine.clone(), theirs.clone()]),
+        FixtureSource::new(taken, uptime, vec![mine.clone(), theirs.clone()])?,
         TimeLimits::default(),
     );
     let request = SnapshotRequest::default().with(FieldGroup::Environment);
@@ -112,7 +112,8 @@ fn a_snapshot_withholds_other_users_private_values() -> Result<(), Box<dyn std::
                     environment: Some(Field::Denied),
                     ..theirs
                 },
-            ],
+            ]
+            .try_into()?,
             system: None,
         }))
     );
@@ -283,7 +284,7 @@ fn a_client_that_does_not_read_the_response_is_dropped() -> Result<(), Box<dyn s
     let processes = (1..5000)
         .map(|pid| process(pid, 0))
         .collect::<Result<Vec<_>, _>>()?;
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes)?;
     let limits = TimeLimits {
         response: Duration::from_millis(100),
         ..TimeLimits::default()
@@ -387,7 +388,7 @@ fn empty_snapshot() -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::ZERO,
-        processes: Vec::new(),
+        processes: procps_core::Processes::default(),
         system: None,
     }
 }
@@ -428,7 +429,7 @@ fn a_timeout_during_revalidation_refuses_the_whole_snapshot()
             SystemTime::UNIX_EPOCH,
             Duration::ZERO,
             vec![process(10, me)?, process(20, me + 1)?],
-        ),
+        )?,
         budgets,
     };
     let limits = TimeLimits {

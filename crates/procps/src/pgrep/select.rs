@@ -301,11 +301,7 @@ fn ancestors(snapshot: &Snapshot, myself: Pid) -> BTreeSet<Pid> {
     let mut ancestors = BTreeSet::new();
     let mut search = myself;
 
-    while let Some(process) = snapshot
-        .processes
-        .iter()
-        .find(|process| process.info.pid == search)
-    {
+    while let Some(process) = snapshot.processes.find(search) {
         search = process.info.ppid;
 
         if !ancestors.insert(search) {
@@ -489,16 +485,19 @@ mod tests {
         process
     }
 
-    fn snapshot() -> Result<Snapshot, Box<dyn std::error::Error>> {
+    fn fixtures() -> Result<Vec<Process>, Box<dyn std::error::Error>> {
         let null = null_device()?;
+        Ok(FIXTURES
+            .iter()
+            .map(|fixture| process(fixture, null))
+            .collect())
+    }
 
+    fn snapshot(processes: Vec<Process>) -> Result<Snapshot, procps_core::SourceError> {
         Ok(Snapshot {
             taken: SystemTime::UNIX_EPOCH + Duration::from_secs(100),
             uptime: Duration::from_secs(100),
-            processes: FIXTURES
-                .iter()
-                .map(|fixture| process(fixture, null))
-                .collect(),
+            processes: procps_core::Processes::new(processes)?,
             system: None,
         })
     }
@@ -522,7 +521,7 @@ mod tests {
         arguments: &[&str],
         charset: Charset,
     ) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
-        selected_from(&snapshot()?, arguments, charset)
+        selected_from(&snapshot(fixtures()?)?, arguments, charset)
     }
 
     fn selected_from(
@@ -621,21 +620,24 @@ mod tests {
     // The snapshot is taken 100 seconds after boot. 210 and 211 start in the
     // same tick, and 212 starts 49.9999 seconds before the snapshot, in a tick
     // that starts 50 seconds before it. 213 starts after 212 and comes after it
-    // in the snapshot. 215 and 214 start in the same tick, and 215 comes first.
+    // in the snapshot. 215 and 214 start together. The index orders them by
+    // PID, but their thread IDs still exercise a tie with the higher ID first.
     #[rstest]
     #[case::newest(&["pgrep", "-n", "ticker"], &[211])]
     #[case::oldest(&["pgrep", "-o", "ticker"], &[210])]
     #[case::older(&["pgrep", "-O", "50", "aged"], &[212])]
     #[case::oldest_before_a_younger_process(&["pgrep", "-o", "aged"], &[212])]
-    #[case::newest_with_the_higher_pid_first(&["pgrep", "-n", "twin"], &[215])]
-    #[case::oldest_with_the_higher_pid_first(&["pgrep", "-o", "twin"], &[214])]
+    #[case::newest_of_twins(&["pgrep", "-n", "twin"], &[215])]
+    #[case::oldest_of_twins(&["pgrep", "-o", "twin"], &[214])]
+    #[case::newest_with_the_higher_tid_first(&["pgrep", "-w", "-n", "twin"], &[214])]
+    #[case::oldest_with_the_higher_tid_first(&["pgrep", "-w", "-o", "twin"], &[215])]
     fn start_times_are_compared_in_clock_ticks(
         #[case] arguments: &[&str],
         #[case] expected: &[i32],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let null = null_device()?;
-        let mut snapshot = snapshot()?;
-        snapshot.processes.extend(
+        let mut processes = fixtures()?;
+        processes.extend(
             [
                 Fixture {
                     start: Duration::from_millis(80_009),
@@ -650,15 +652,18 @@ mod tests {
                     ..fixture(212, 1, "aged", 0, 501)
                 },
                 fixture(213, 1, "aged", 90, 501),
-                fixture(215, 1, "twin", 85, 501),
-                fixture(214, 1, "twin", 85, 501),
             ]
             .iter()
             .map(|fixture| process(fixture, null)),
         );
+        for (pid, tid) in [(215, 2140), (214, 2150)] {
+            let mut twin = process(&fixture(pid, 1, "twin", 85, 501), null);
+            twin.threads = Some(Field::Available(vec![thread(tid, b"", RunState::Waiting)]));
+            processes.push(twin);
+        }
 
         assert_eq!(
-            selected_from(&snapshot, arguments, Charset::Utf8)?,
+            selected_from(&snapshot(processes)?, arguments, Charset::Utf8)?,
             expected
         );
 
@@ -670,9 +675,9 @@ mod tests {
     /// 201 and 300. 200 and 201 started at the same time. The source could
     /// not read the arguments of 300, whose second thread has its own name.
     fn selected_tasks(arguments: &[&str]) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
-        let mut snapshot = snapshot()?;
+        let mut processes = fixtures()?;
 
-        for process in &mut snapshot.processes {
+        for process in &mut processes {
             let threads = match process.info.pid.as_raw() {
                 60 => vec![
                     thread(600, b"", RunState::Waiting),
@@ -700,6 +705,7 @@ mod tests {
             process.threads = Some(Field::Available(threads));
         }
 
+        let snapshot = snapshot(processes)?;
         let options = options(arguments)?;
         let selected = select(&options, &snapshot, &invocation(Charset::Utf8));
 

@@ -15,7 +15,7 @@ use darwin_proc::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Field, FieldGroup, SnapshotRequest, path_field};
+use crate::{Field, FieldGroup, SnapshotRequest, SourceError, path_field};
 
 /// The processes, and optionally the system statistics, that a source read in
 /// one pass.
@@ -29,9 +29,132 @@ pub struct Snapshot {
     pub uptime: Duration,
     /// The processes that the request selects, in ascending order of process
     /// ID. A process that exits before the source reads it is left out.
-    pub processes: Vec<Process>,
+    pub processes: Processes,
     /// The system statistics, if the request asked for them.
     pub system: Option<System>,
+}
+
+/// A read-only index of processes by PID. Decoding and `TryFrom` require
+/// strictly increasing, non-negative PIDs; [`Self::new`] sorts first.
+///
+/// ```compile_fail,E0594
+/// use darwin_proc::Pid;
+/// use procps_core::Snapshot;
+/// fn change_pid(snapshot: &mut Snapshot) {
+///     snapshot.processes[0].info.pid = Pid::from(1);
+/// }
+/// ```
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Process>")]
+pub struct Processes(Vec<Process>);
+
+impl TryFrom<Vec<Process>> for Processes {
+    type Error = SourceError;
+
+    fn try_from(records: Vec<Process>) -> Result<Self, Self::Error> {
+        let mut previous = None;
+        for record in &records {
+            let pid = record.info.pid;
+            if pid.as_raw() < 0 || previous.is_some_and(|last| pid <= last) {
+                return Err(SourceError::InvalidProcessIds);
+            }
+            previous = Some(pid);
+        }
+        Ok(Self(records))
+    }
+}
+
+impl Processes {
+    /// Indexes records supplied in any order.
+    ///
+    /// ```
+    /// use procps_core::Processes;
+    /// assert!(Processes::new(Vec::new())?.is_empty());
+    /// # Ok::<(), procps_core::SourceError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::InvalidProcessIds`] for negative or repeated
+    /// PIDs.
+    pub fn new(mut records: Vec<Process>) -> Result<Self, SourceError> {
+        records.sort_unstable_by_key(|record| record.info.pid);
+        Self::try_from(records)
+    }
+
+    /// The position of `pid` in the index, if present.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::Processes;
+    /// assert_eq!(Processes::default().position(Pid::from(1)), None);
+    /// ```
+    #[must_use]
+    pub fn position(&self, pid: Pid) -> Option<usize> {
+        self.0
+            .binary_search_by_key(&pid, |record| record.info.pid)
+            .ok()
+    }
+
+    /// The record for `pid`, if present.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::Processes;
+    /// assert_eq!(Processes::default().find(Pid::from(1)), None);
+    /// ```
+    #[must_use]
+    pub fn find(&self, pid: Pid) -> Option<&Process> {
+        self.position(pid).map(|index| &self.0[index])
+    }
+}
+
+impl std::ops::Deref for Processes {
+    type Target = [Process];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a Processes {
+    type Item = &'a Process;
+    type IntoIter = std::slice::Iter<'a, Process>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for Processes {
+    type Item = Process;
+    type IntoIter = std::vec::IntoIter<Process>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl From<Processes> for Vec<Process> {
+    fn from(processes: Processes) -> Self {
+        processes.0
+    }
+}
+
+/// A process generation, using Darwin's unrounded start time, not Linux ticks.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProcessIdentity {
+    pid: Pid,
+    start_time: SystemTime,
+}
+
+impl From<&ProcessInfo> for ProcessIdentity {
+    fn from(info: &ProcessInfo) -> Self {
+        Self {
+            pid: info.pid,
+            start_time: info.start_time,
+        }
+    }
 }
 
 /// What a source read about one process.

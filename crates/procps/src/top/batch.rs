@@ -523,7 +523,7 @@ mod tests {
             } else {
                 snapshots[0].clone()
             };
-            let mut source = FixtureSource::new(next.taken, next.uptime, next.processes);
+            let mut source = FixtureSource::new(next.taken, next.uptime, next.processes.into())?;
 
             if let Some(system) = next.system {
                 source = source.with_system(system);

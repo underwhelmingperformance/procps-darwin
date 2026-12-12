@@ -11,8 +11,9 @@ use std::{
 use darwin_proc::{Host, Pid, ProcessInfo, Region, Status};
 
 use crate::{
-    Budget, Field, FieldGroup, Process, RegionRead, Snapshot, SnapshotRequest, System, Usage,
-    budget::Spending, helper::HelperError, snapshot::RegionCollection,
+    Budget, Field, FieldGroup, Process, ProcessIdentity, Processes, RegionRead, Snapshot,
+    SnapshotRequest, System, Usage, budget::Spending, helper::HelperError,
+    snapshot::RegionCollection,
 };
 
 /// Takes snapshots of processes and the system.
@@ -27,14 +28,14 @@ pub trait ProcessSource {
     ///
     /// use procps_core::{FixtureSource, ProcessSource, Snapshot, SnapshotRequest};
     ///
-    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::from_secs(5), Vec::new());
+    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::from_secs(5), Vec::new())?;
     ///
     /// assert_eq!(
     ///     source.snapshot(&SnapshotRequest::default())?,
     ///     Snapshot {
     ///         taken: SystemTime::UNIX_EPOCH,
     ///         uptime: Duration::from_secs(5),
-    ///         processes: Vec::new(),
+    ///         processes: procps_core::Processes::default(),
     ///         system: None,
     ///     }
     /// );
@@ -87,6 +88,10 @@ pub enum SourceError {
     /// The source could not list the processes.
     #[error("cannot list processes")]
     ProcessTable(#[source] darwin_proc::Error),
+    /// The records do not form a strictly increasing index of non-negative
+    /// PIDs.
+    #[error("invalid process IDs in snapshot")]
+    InvalidProcessIds,
     /// The source could not read the time since boot.
     #[error("cannot read the time since boot")]
     Clock(#[source] darwin_proc::Error),
@@ -164,15 +169,10 @@ impl From<SourceError> for Stopped {
     }
 }
 
-/// Compare Darwin start times without rounding them to Linux clock ticks.
-pub(crate) fn same_process(before: &ProcessInfo, after: &ProcessInfo) -> bool {
-    before.pid == after.pid && before.start_time == after.start_time
-}
-
 /// A live record must not include fields collected after the process died.
 /// A process already observed as a zombie can still supply resource usage.
 fn consistent(before: &ProcessInfo, after: &ProcessInfo) -> bool {
-    same_process(before, after)
+    ProcessIdentity::from(before) == ProcessIdentity::from(after)
         && (before.status == Status::Zombie) == (after.status == Status::Zombie)
 }
 
@@ -426,8 +426,8 @@ impl ProcessSource for LocalSource {
                 }
                 keep
             });
-            processes.sort_by_key(|process| process.info.pid);
         }
+        let processes = Processes::new(processes)?;
 
         let system = if request.wants_system() {
             let system = Self::system(&spending)?;
@@ -468,11 +468,11 @@ impl ProcessSource for LocalSource {
 ///     SystemTime::UNIX_EPOCH,
 ///     Duration::ZERO,
 ///     vec![process.clone()],
-/// );
+/// )?;
 ///
 /// assert_eq!(
-///     source.snapshot(&SnapshotRequest::default())?.processes,
-///     vec![process]
+///     &*source.snapshot(&SnapshotRequest::default())?.processes,
+///     &[process]
 /// );
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -480,7 +480,7 @@ impl ProcessSource for LocalSource {
 pub struct FixtureSource {
     taken: SystemTime,
     uptime: Duration,
-    processes: Vec<Process>,
+    processes: Processes,
     system: Option<System>,
 }
 
@@ -493,7 +493,7 @@ impl FixtureSource {
     ///
     /// use procps_core::{FixtureSource, ProcessSource, SnapshotRequest};
     ///
-    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())?;
     ///
     /// assert_eq!(
     ///     source.snapshot(&SnapshotRequest::default())?.taken,
@@ -501,14 +501,22 @@ impl FixtureSource {
     /// );
     /// # Ok::<(), procps_core::SourceError>(())
     /// ```
-    #[must_use]
-    pub const fn new(taken: SystemTime, uptime: Duration, processes: Vec<Process>) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::InvalidProcessIds`] for negative or repeated
+    /// PIDs.
+    pub fn new(
+        taken: SystemTime,
+        uptime: Duration,
+        processes: Vec<Process>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self {
             taken,
             uptime,
-            processes,
+            processes: Processes::new(processes)?,
             system: None,
-        }
+        })
     }
 
     /// Adds `system` to the snapshots of requests that ask for the system
@@ -521,7 +529,7 @@ impl FixtureSource {
     ///
     /// let request = SnapshotRequest::default().for_processes([]).with_system();
     /// let system = LocalSource.snapshot(&request)?.system;
-    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new());
+    /// let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())?;
     /// let source = system
     ///     .clone()
     ///     .map_or(source.clone(), |system| source.with_system(system));
@@ -556,7 +564,6 @@ impl ProcessSource for FixtureSource {
                 processes.push(process);
             }
         }
-        processes.sort_by_key(|process| process.info.pid);
         let system = self.system.as_ref().filter(|_| request.wants_system());
         if let Some(system) = system {
             spending.spend_system(system)?;
@@ -564,7 +571,7 @@ impl ProcessSource for FixtureSource {
         let snapshot = Snapshot {
             taken: self.taken,
             uptime: self.uptime,
-            processes,
+            processes: processes.try_into()?,
             system: system.cloned(),
         };
         spending.check()?;

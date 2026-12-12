@@ -1397,7 +1397,7 @@ pub(crate) mod tests {
         Snapshot {
             taken: SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN),
             uptime: Duration::from_secs(UPTIME),
-            processes,
+            processes: procps_core::Processes::new(processes).expect("distinct fixture PIDs"),
             system: Some(System {
                 boot_time: SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN - UPTIME),
                 load_average: LoadAverage {
@@ -1526,7 +1526,8 @@ pub(crate) mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs(TAKEN),
             Duration::from_secs(UPTIME),
             vec![sleeper()],
-        );
+        )
+        .expect("the sleep fixture");
         let usage = SnapshotRequest::default().with(FieldGroup::Usage);
 
         for request in [usage.clone(), usage.with(FieldGroup::Threads)] {

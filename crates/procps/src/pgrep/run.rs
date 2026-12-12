@@ -15,11 +15,10 @@ use std::{
     io::{self, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     process::ExitCode,
-    time::SystemTime,
 };
 
 use darwin_proc::{Locale, Pid};
-use procps_core::{Charset, LinuxTask, ProcessSource, SourceChoice};
+use procps_core::{Charset, LinuxTask, ProcessIdentity, ProcessSource, SourceChoice};
 
 use crate::{
     pgrep::{
@@ -105,8 +104,8 @@ impl Target {
 /// The kernel calls that `pkill` makes for each selected process: reading
 /// its start time and sending it a signal. Tests replace the kernel's calls.
 trait Signaller {
-    /// The current start time for `target`.
-    fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error>;
+    /// The current identity of `target`.
+    fn identity(&self, target: Target) -> Result<ProcessIdentity, darwin_proc::Error>;
 
     /// Sends `signal` to `target`, or checks access for signal zero.
     fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error>;
@@ -116,8 +115,8 @@ trait Signaller {
 struct Kernel;
 
 impl Signaller for Kernel {
-    fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error> {
-        Ok(target.0.info()?.start_time)
+    fn identity(&self, target: Target) -> Result<ProcessIdentity, darwin_proc::Error> {
+        Ok(ProcessIdentity::from(&target.0.info()?))
     }
 
     fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error> {
@@ -218,8 +217,8 @@ fn signal(
             continue;
         };
 
-        match signaller.start_time(target) {
-            Ok(start) if start == task.process().info.start_time => {}
+        match signaller.identity(target) {
+            Ok(identity) if identity == ProcessIdentity::from(&task.process().info) => {}
             Ok(_) | Err(darwin_proc::Error::Exited { .. }) => {
                 tracing::debug!(%pid, "left out a process that has exited or whose start time changed");
                 continue;
@@ -394,8 +393,8 @@ mod tests {
     use darwin_proc::{Call, Pid, RunState};
     use pretty_assertions::assert_eq;
     use procps_core::{
-        Charset, Field, FieldGroup, FixtureSource, Process, ProcessSource, Snapshot,
-        SnapshotRequest, SourceError, Usage,
+        Charset, Field, FieldGroup, FixtureSource, Process, ProcessIdentity, ProcessSource,
+        Snapshot, SnapshotRequest, SourceError, Usage,
         testing::{process, thread},
     };
     use rstest::rstest;
@@ -450,7 +449,7 @@ mod tests {
             process
         });
         let source = Recording {
-            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes.into()),
+            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes.into())?,
             requests: RefCell::default(),
         };
         let signaller = FakeSignaller::default();
@@ -614,10 +613,11 @@ mod tests {
         }
     }
 
-    /// What a fake reads again for a process's start time.
+    /// What a fake reads again for a process's identity.
     #[derive(Clone, Copy, Debug)]
     enum Reread {
         Started(SystemTime),
+        DifferentPid(Pid),
         Failed(Failure),
     }
 
@@ -632,7 +632,7 @@ mod tests {
     }
 
     impl Signaller for FakeSignaller {
-        fn start_time(&self, target: Target) -> Result<SystemTime, darwin_proc::Error> {
+        fn identity(&self, target: Target) -> Result<ProcessIdentity, darwin_proc::Error> {
             let pid = target.0;
             let reread = self
                 .rereads
@@ -642,10 +642,13 @@ mod tests {
                     reread
                 });
 
+            let mut info = process(pid.as_raw(), "worker").info;
             match reread {
-                Reread::Started(start) => Ok(start),
-                Reread::Failed(failure) => Err(failure.error(pid, Call::ProcessTable)),
+                Reread::Started(start) => info.start_time = start,
+                Reread::DifferentPid(other) => info.pid = other,
+                Reread::Failed(failure) => return Err(failure.error(pid, Call::ProcessTable)),
             }
+            Ok(ProcessIdentity::from(&info))
         }
 
         fn send(&self, target: Target, signal: ActionSignal) -> Result<(), darwin_proc::Error> {
@@ -666,7 +669,7 @@ mod tests {
         arguments: &[&str],
         stderr: &mut impl Write,
     ) -> Result<(String, ExitCode), Box<dyn std::error::Error>> {
-        let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes);
+        let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes)?;
 
         pgrep_from(&source, arguments, stderr)
     }
@@ -890,7 +893,7 @@ mod tests {
         arguments: &[&str],
         signaller: &FakeSignaller,
     ) -> Result<PkillRun, Box<dyn std::error::Error>> {
-        let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes);
+        let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, processes)?;
         let mut stderr = Vec::new();
         let (stdout, status) = run_tool(&source, arguments, signaller, &mut stderr)?;
 
@@ -1077,7 +1080,7 @@ mod tests {
         let mut target = process(10, "cat");
         target.arguments = Some(Field::Available(vec!["cat".into(), "a b".into()]));
         let source = Recording {
-            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![target]),
+            fixture: FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![target])?,
             requests: RefCell::default(),
         };
         let signaller = FakeSignaller::default();
@@ -1168,7 +1171,7 @@ mod tests {
                 SystemTime::UNIX_EPOCH,
                 Duration::ZERO,
                 vec![process(10, "sleep")],
-            ),
+            )?,
             requests: RefCell::default(),
         };
         let mut stderr = Vec::new();
@@ -1290,6 +1293,8 @@ mod tests {
 
     #[rstest]
     #[case::exited(Reread::Failed(Failure::Exited), "")]
+    #[case::different_pid(Reread::DifferentPid(Pid::from(11)), "")]
+    #[case::pid_reused_within_a_tick(Reread::Started(SystemTime::UNIX_EPOCH + Duration::from_micros(1)), "")]
     #[case::pid_reused(Reread::Started(SystemTime::UNIX_EPOCH + Duration::from_secs(1)), "")]
     #[case::pid_reused_earlier(Reread::Started(SystemTime::UNIX_EPOCH - Duration::from_secs(1)), "")]
     #[case::unreadable(

@@ -49,7 +49,7 @@ fn snapshot(processes: Vec<Process>) -> Snapshot {
     Snapshot {
         taken: SystemTime::UNIX_EPOCH,
         uptime: Duration::from_secs(1),
-        processes,
+        processes: processes.try_into().expect("ordered helper records"),
         system: None,
     }
 }
@@ -167,14 +167,17 @@ fn client(path: &Path) -> Result<HelperSource, darwin_proc::Error> {
 
 /// Sends `request` to a forced helper that replies with `reply`.
 fn exchange(request: SnapshotRequest, reply: &Snapshot) -> Result<Snapshot, SourceError> {
+    exchange_with(
+        request,
+        Behaviour::Respond(Response::Snapshot(Box::new(reply.clone()))),
+    )
+}
+
+fn exchange_with(request: SnapshotRequest, behaviour: Behaviour) -> Result<Snapshot, SourceError> {
     let directory = tempfile::tempdir().expect("a directory for the socket");
     let path = directory.path().join("socket");
     let source = Source::Helper(client(&path).expect("the test's user ID"));
-    let helper = fake_helper(
-        &path,
-        Behaviour::Respond(Response::Snapshot(Box::new(reply.clone()))),
-    )
-    .expect("a fake helper on the socket");
+    let helper = fake_helper(&path, behaviour).expect("a fake helper on the socket");
 
     let result = source.snapshot(&request);
     let received = finish(helper).expect("the helper read the request and sent its reply");
@@ -202,9 +205,34 @@ fn the_helper_sends_system_statistics_only_on_request() -> Result<(), SourceErro
 }
 
 #[rstest]
-#[case::negative(vec![-7], SnapshotRequest::default())]
-#[case::descending(vec![3, 2], SnapshotRequest::default())]
-#[case::duplicate(vec![1, 1], SnapshotRequest::default())]
+#[case::negative(&[-7])]
+#[case::descending(&[3, 2])]
+#[case::duplicate(&[1, 1])]
+fn malformed_snapshot_ids_fail_at_decode_and_at_the_client(#[case] ids: &[i32]) {
+    // The wire fields of Response::Snapshot, without constructing an invalid
+    // index.
+    let records: Vec<_> = ids.iter().map(|&pid| process(pid, "worker")).collect();
+    let body = postcard::to_stdvec(&(
+        0_u8,
+        SystemTime::UNIX_EPOCH,
+        Duration::from_secs(1),
+        records,
+        None::<procps_core::System>,
+    ))
+    .expect("encode the raw response");
+    assert_matches!(
+        postcard::from_bytes::<Response>(&body),
+        Err(postcard::Error::SerdeDeCustom)
+    );
+    let mut wire = header(VERSION, u32::try_from(body.len()).expect("a small fixture"));
+    wire.extend(body);
+    assert_matches!(
+        exchange_with(SnapshotRequest::default(), Behaviour::Send(wire)),
+        Err(SourceError::Helper(HelperError::InvalidSnapshot))
+    );
+}
+
+#[rstest]
 #[case::unselected(vec![1, 2], SnapshotRequest::default().for_processes([Pid::from(1)]))]
 #[case::empty_selection(vec![0], SnapshotRequest::default().for_processes([]))]
 fn a_forced_helper_rejects_invalid_process_ids(
@@ -231,7 +259,7 @@ fn unavailable_groups_are_present_only_on_request() -> Result<(), SourceError> {
         SystemTime::UNIX_EPOCH,
         Duration::ZERO,
         vec![process(1, "worker")],
-    );
+    )?;
     let identity = SnapshotRequest::default();
     let bare = source.snapshot(&identity)?;
 
@@ -285,9 +313,7 @@ fn public_summaries_can_accompany_redacted_details() -> Result<(), SourceError> 
     let failed = process(3, "worker")
         .with_regions(Field::Failed)
         .with_file_descriptors(Field::Failed);
-    let mut reply = snapshot(vec![detailed(1)]);
-    reply.processes.extend(redacted.processes);
-    reply.processes.push(failed);
+    let reply = snapshot(vec![detailed(1), redacted.processes[0].clone(), failed]);
 
     assert_eq!(exchange(detail_request(), &reply)?, reply);
     Ok(())
@@ -295,7 +321,7 @@ fn public_summaries_can_accompany_redacted_details() -> Result<(), SourceError> 
 
 #[test]
 fn aggregate_requests_accept_only_the_requested_summaries() -> Result<(), SourceError> {
-    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![detailed(1)]);
+    let source = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![detailed(1)])?;
     let request = SnapshotRequest::default()
         .with(FieldGroup::RegionTotals)
         .with(FieldGroup::Unique)
