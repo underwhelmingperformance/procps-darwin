@@ -5,8 +5,7 @@
 use std::time::Duration;
 
 use crate::{
-    Call, Error, Pid, Status, ffi,
-    libproc::pid_info,
+    Call, Error, Pid, Status, ffi, libproc,
     sysctl::zeroed,
     system::{SendRight, task_self},
     time::Timebase,
@@ -141,8 +140,8 @@ impl Pid {
     /// user's process, or another error if `proc_pidinfo` fails.
     #[tracing::instrument(level = "debug", err(level = "debug"))]
     pub fn task_info(self) -> Result<TaskInfo, Error> {
-        let raw: libc::proc_taskinfo = pid_info(self, libc::PROC_PIDTASKINFO, 0)
-            .map_err(|source| self.live_error(Call::TaskInfo, source))?;
+        let raw =
+            libproc::task_info(self).map_err(|source| self.live_error(Call::TaskInfo, source))?;
         let timebase = Timebase::current().map_err(|source| Error::Os {
             call: Call::TaskInfo,
             source,
@@ -294,7 +293,7 @@ mod tests {
         raw.pti_priority = 31;
 
         assert_eq!(
-            TaskInfo::decode(&raw, Timebase::new(125, 3)),
+            TaskInfo::decode(&raw, Timebase::new(125, 3).expect("non-zero denominator")),
             TaskInfo {
                 virtual_size: 1 << 40,
                 resident_size: 1 << 20,
