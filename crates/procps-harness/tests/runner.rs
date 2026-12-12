@@ -30,14 +30,9 @@ const TOOLS: &[(&str, &str)] = &[
         "/usr/bin/pgrep -g 0 -f '^harness-alpha --'\necho \"pid $1\"\n",
     ),
     ("find-everywhere", "/usr/bin/pgrep -x harness-gamma\n"),
-    ("kill-everywhere", "/usr/bin/pkill -x harness-delta\n"),
     (
-        "hang-up-everywhere",
-        "/usr/bin/pkill -HUP -x harness-zeta\n",
-    ),
-    (
-        "stop-everywhere",
-        "/usr/bin/pkill -STOP -x harness-epsilon\n",
+        "signal-decoy",
+        "read -r pid <\"$1\" || exit 1\nkill -\"$2\" \"$pid\"\n",
     ),
     ("stop-leader", "kill -STOP \"$1\"\n"),
     ("stop-self", "kill -STOP $$\n"),
@@ -69,6 +64,7 @@ const TOOLS: &[(&str, &str)] = &[
         "kill -TERM \"$1\"\nkill -STOP \"$2\"\nkill -HUP \"$3\"\n",
     ),
     ("record", "echo \"$1\" >\"$2\"\n"),
+    ("record-and-fail", "echo \"$1\" >\"$2\"\nexit 3\n"),
     (
         "record-and-wait-for",
         "echo \"$1\" >\"$2\"\nread line <\"$3\"\n",
@@ -314,19 +310,7 @@ fn the_command_does_not_outlive_a_run_that_expires() -> Result<(), Box<dyn std::
         &record,
         nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
     )?;
-    // rustix does not add `CLOEXEC` as std does. Without it, the children of
-    // concurrent tests would inherit a write end and keep the read open.
-    let reader = rustix::fs::open(
-        &record,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
-    rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::empty())?;
-    let writer = rustix::fs::open(
-        &record,
-        rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )?;
+    let (reader, writer) = open_fifo(&record)?;
     let expiry = Expiry::default();
     let runner = tools.runner.clone().with_expiry(expiry.clone());
     let scenario = scenario(&["record-and-wait", path_text(&record)?], FIXTURES)?;
@@ -366,31 +350,18 @@ fn a_run_with_an_expiry_that_has_expired_ends_at_once() -> Result<(), Box<dyn st
     Ok(())
 }
 
-// The next tests run commands that act outside their session, so each uses a
-// process name that no other test uses.
 const GAMMA: &str = r#"
 [[fixture]]
 name = "g1"
 comm = "harness-gamma"
 "#;
 
-const DELTA: &str = r#"
+const DECOY: &str = r#"
 [[fixture]]
 name = "d1"
-comm = "harness-delta"
-"#;
-
-const EPSILON: &str = r#"
-[[fixture]]
-name = "e1"
-comm = "harness-epsilon"
-"#;
-
-const ZETA: &str = r#"
-[[fixture]]
-name = "z1"
-comm = "harness-zeta"
+comm = "harness-decoy"
 catch = ["SIGHUP"]
+environment = { RECORD_DECOY = "1" }
 "#;
 
 const ETA: &str = r#"
@@ -403,9 +374,16 @@ catch = ["SIGUSR1"]
 
 // The command writes the fixture's pid to a FIFO and waits on a second FIFO,
 // so the test reads the fixture's threads and handlers while the command runs.
-#[test]
-fn a_fixture_has_its_threads_and_handlers_when_the_command_starts()
--> Result<(), Box<dyn std::error::Error>> {
+#[rstest]
+#[case::running("record-and-wait-for", true, 0, "")]
+#[case::failed_before_report("fail", false, 3, "oops\n")]
+#[case::failed_after_report("record-and-fail", true, 3, "")]
+fn a_fixture_has_its_threads_and_handlers_when_the_command_starts(
+    #[case] tool: &str,
+    #[case] reported: bool,
+    #[case] status: i32,
+    #[case] stderr: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::new()?;
     let record = tools.directory.path().join("pid");
     let release = tools.directory.path().join("release");
@@ -419,7 +397,7 @@ fn a_fixture_has_its_threads_and_handlers_when_the_command_starts()
 
     let scenario = scenario(
         &[
-            "record-and-wait-for",
+            tool,
             "{h1}",
             record.to_str().ok_or("path is not UTF-8")?,
             release.to_str().ok_or("path is not UTF-8")?,
@@ -427,41 +405,50 @@ fn a_fixture_has_its_threads_and_handlers_when_the_command_starts()
         ETA,
     )?;
     let runner = tools.runner.clone();
-    let unblock = record.clone();
+    let (reader, writer) = open_fifo(&record)?;
+    let (_release_reader, release_writer) = open_fifo(&release)?;
     let run = std::thread::spawn(move || {
         let outcome = run_or_give_up(runner, scenario);
-
-        // If the command never wrote the pid, the test is still reading the
-        // FIFO, and opening the FIFO for writing ends that read.
-        let _ = rustix::fs::open(
-            &unblock,
-            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
-            rustix::fs::Mode::empty(),
-        );
-
+        drop(writer);
         outcome
     });
 
-    let pid = recorded_pid(&record)?;
-    let fixture = (
-        pid.task_info()?.threads,
-        pid.info()?
+    let mut line = String::new();
+    let observation = (|| -> Result<_, RecordError> {
+        let read = BufReader::new(std::fs::File::from(reader))
+            .read_line(&mut line)
+            .map_err(RecordError::Unreadable)?;
+
+        if read == 0 {
+            return Ok((false, None));
+        }
+
+        let pid = parse_pid(&line)?;
+        if tool != "record-and-wait-for" {
+            return Ok((true, None));
+        }
+
+        let threads = pid.task_info()?.threads;
+        let caught = pid
+            .info()?
             .caught_signals
-            .contains(rustix::process::Signal::USR1.as_raw()),
-    );
-    std::fs::write(&release, "\n")?;
-    let outcome = run
-        .join()
-        .map_err(|_| "the thread of the run panicked")???;
+            .contains(rustix::process::Signal::USR1.as_raw());
+        Ok((true, Some((threads, caught))))
+    })();
+    let released = std::fs::File::from(release_writer).write_all(b"\n");
+    let outcome = run.join().map_err(|_| RunPanicked)???;
+    released?;
+    let (wrote, fixture) = observation?;
 
     assert_eq!(
-        (fixture, outcome),
+        (wrote, fixture, outcome),
         (
-            (3, true),
+            reported,
+            (tool == "record-and-wait-for").then_some((3, true)),
             Outcome {
-                status: 0,
+                status,
                 stdout: String::new(),
-                stderr: String::new(),
+                stderr: stderr.to_owned(),
                 fixtures: ends(&[("h1", FixtureEnd::Running)]),
             }
         )
@@ -471,36 +458,30 @@ fn a_fixture_has_its_threads_and_handlers_when_the_command_starts()
 }
 
 #[rstest]
-#[case::killed(
-    "kill-everywhere",
-    DELTA,
-    "harness-delta",
-    FixtureEnd::Killed("SIGTERM".to_owned())
-)]
-#[case::stopped(
-    "stop-everywhere",
-    EPSILON,
-    "harness-epsilon",
-    FixtureEnd::Stopped("SIGSTOP".to_owned())
-)]
-#[case::caught(
-    "hang-up-everywhere",
-    ZETA,
-    "harness-zeta",
-    FixtureEnd::Caught(vec!["SIGHUP".to_owned()])
-)]
+#[case::killed("TERM", FixtureEnd::Killed("SIGTERM".to_owned()))]
+#[case::stopped("STOP", FixtureEnd::Stopped("SIGSTOP".to_owned()))]
+#[case::caught("HUP", FixtureEnd::Caught(vec!["SIGHUP".to_owned()]))]
 fn a_command_that_signals_a_decoy_is_an_error(
-    #[case] tool: &str,
-    #[case] fixtures: &str,
-    #[case] expected_comm: &str,
+    #[case] signal: &str,
     #[case] expected_end: FixtureEnd,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tools = Tools::new()?;
+    let record = tools.directory.path().join("decoy");
+    let record = path_text(&record)?;
+    let command = scenario(&["signal-decoy", record, signal], DECOY)?;
+    let host = env!("CARGO_BIN_EXE_procps-harness");
+    // Only the runner starts the decoy. The leader starts the other fixture,
+    // and preparation runs without the fixture's environment.
+    let fixture = format!(
+        "if [ \"$PPID\" = {} ] && [ \"$RECORD_DECOY\" = 1 ]; then echo $$ >'{record}'; fi\n",
+        std::process::id()
+    );
+    let runner = runner_with_host(&tools, &fixture, &format!("exec '{host}' \"$@\"\n"))?;
 
     assert_matches!(
-        tools.runner.run(&scenario(&[tool], fixtures)?),
+        runner.run(&command),
         Err(Error::DecoyDisturbed { comm, end })
-            if comm == expected_comm && end == expected_end
+            if comm == "harness-decoy" && end == expected_end
     );
 
     Ok(())
