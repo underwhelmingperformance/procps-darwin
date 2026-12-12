@@ -4,7 +4,12 @@
 {inputs, ...}: {
   perSystem = {config, ...}: let
     inherit (config.procps-darwin) craneLib commonArgs checkArgs checkArtifacts;
-    args = checkArgs // {cargoArtifacts = checkArtifacts;};
+    args =
+      checkArgs
+      // {
+        cargoArtifacts = checkArtifacts;
+        doInstallCargoArtifacts = false;
+      };
   in {
     checks = {
       build = config.packages.default;
@@ -20,6 +25,7 @@
         linuxArgs =
           checkArgs
           // {
+            doInstallCargoArtifacts = false;
             pname = "procps-harness-linux";
             cargoExtraArgs = "--locked -p procps-harness --target aarch64-unknown-linux-gnu";
           };
