@@ -24,13 +24,14 @@ use rustix::{
 };
 
 use crate::{
-    Credentials, Error, FixtureEnd, scenario::FixtureSpec, signal, spawn::SpawnAlone,
+    Credentials, Error, FixtureEnd, Scenario, scenario::FixtureSpec, signal, spawn::SpawnAlone,
     thread_states::ThreadStates,
 };
 
 /// The argument that makes a host binary run as a fixture process.
 pub(crate) const FIXTURE_ARGUMENT: &str = "--procps-harness-fixture";
 
+const PARENT: &str = "--parent";
 const READY: &str = "ready\n";
 
 /// The time that a fixture has to report that it is ready, and then the time
@@ -105,14 +106,48 @@ impl FixtureOptions {
 /// [`FixtureEnd`] to standard output: the signals that its handlers caught, or
 /// `running`.
 pub(crate) fn fixture_main() -> ExitCode {
-    let Some(options) = FixtureOptions::parse(std::env::args_os().skip(2)) else {
+    let mut arguments = std::env::args_os().skip(2).peekable();
+    let result = if arguments.len() == 1 && arguments.peek().is_some_and(|arg| arg == PARENT) {
+        run_parent()
+    } else if let Some(options) = FixtureOptions::parse(arguments) {
+        run_fixture(&options)
+    } else {
         return ExitCode::FAILURE;
     };
 
-    match run_fixture(&options) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// A tree's parent uses the usual readiness and shutdown protocol for each
+/// child. It relays their pids before its own `ready` and their final states
+/// after its own, both in scenario order. The leader keeps the input open
+/// after the NUL-terminated scenario so the parent sleeps until shutdown.
+fn run_parent() -> io::Result<()> {
+    let mut request = Vec::new();
+    io::stdin().lock().read_until(0, &mut request)?;
+    let Some(text) = request.strip_suffix(&[0]) else {
+        return Err(io::Error::other("incomplete fixture tree request"));
+    };
+    let scenario: Scenario = toml::from_slice(text).map_err(io::Error::other)?;
+    let Some((parent, children)) = scenario.fixture_tree() else {
+        return Err(io::Error::other("expected a fixture tree"));
+    };
+    let fixtures =
+        Fixtures::start(children, &std::env::current_dir()?, None).map_err(io::Error::other)?;
+    for (_, pid) in fixtures.pids() {
+        writeln!(io::stdout(), "{pid}")?;
+    }
+
+    run_fixture(&FixtureOptions::for_spec(parent))?;
+
+    let ends = fixtures.finish().map_err(io::Error::other)?;
+    for child in children {
+        writeln!(io::stdout(), "{}", ends[&child.name])?;
+    }
+    Ok(())
 }
 
 /// Runs as a fixture with `options`, as [`fixture_main`] describes.
@@ -300,9 +335,24 @@ struct Fixture {
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
     reaped: bool,
+    children: Vec<(String, u32)>,
 }
 
 impl Fixtures {
+    /// Only the session needs a tree. The runner keeps direct ownership of
+    /// every decoy, including those with the children's names.
+    pub(crate) fn in_session(scenario: &Scenario, directory: &Path) -> Result<Self, Error> {
+        if let Some((parent, _)) = scenario.fixture_tree() {
+            return Ok(Self(vec![Fixture::start(
+                parent,
+                directory,
+                None,
+                Some(scenario),
+            )?]));
+        }
+        Self::start(&scenario.fixtures, directory, None)
+    }
+
     /// Starts one process for each spec, from the program `<directory>/<comm>`.
     /// The system reports the program's file name as the process name.
     pub(crate) fn start(
@@ -315,7 +365,7 @@ impl Fixtures {
         for spec in specs {
             fixtures
                 .0
-                .push(Fixture::start(spec, directory, credentials)?);
+                .push(Fixture::start(spec, directory, credentials, None)?);
         }
 
         Ok(fixtures)
@@ -323,19 +373,22 @@ impl Fixtures {
 
     /// Each fixture's name and pid, in the order that they started.
     pub(crate) fn pids(&self) -> impl Iterator<Item = (String, u32)> {
-        self.0
-            .iter()
-            .map(|fixture| (fixture.name.clone(), fixture.child.id()))
+        self.0.iter().flat_map(|fixture| {
+            std::iter::once((fixture.name.clone(), fixture.child.id()))
+                .chain(fixture.children.iter().cloned())
+        })
     }
 
     /// Closes each fixture's standard input and reports what had happened to
     /// it. A running fixture exits when its input closes. A fixture that a
     /// signal had already terminated or stopped reports that signal.
     pub(crate) fn finish(mut self) -> Result<BTreeMap<String, FixtureEnd>, Error> {
-        self.0
-            .iter_mut()
-            .map(|fixture| Ok((fixture.name.clone(), fixture.finish()?)))
-            .collect()
+        let mut ends = BTreeMap::new();
+        for fixture in &mut self.0 {
+            let end = fixture.finish(&mut ends)?;
+            ends.insert(fixture.name.clone(), end);
+        }
+        Ok(ends)
     }
 }
 
@@ -362,6 +415,7 @@ pub(crate) fn run_until_ready(program: &Path, name: &str) -> Result<(), Error> {
         stdin: None,
         stdout,
         reaped: false,
+        children: Vec::new(),
     };
 
     fixture.wait_for_report(READY_LIMIT)
@@ -378,16 +432,20 @@ impl Fixture {
         spec: &FixtureSpec,
         directory: &Path,
         credentials: Option<Credentials>,
+        tree: Option<&Scenario>,
     ) -> Result<Self, Error> {
         let failure = |source| Error::Fixture {
             name: spec.name.clone(),
             source,
         };
         let mut command = Command::new(directory.join(&spec.comm));
+        command.arg0(&spec.comm).arg(FIXTURE_ARGUMENT);
+        if tree.is_some() {
+            command.arg(PARENT);
+        } else {
+            command.args(FixtureOptions::for_spec(spec).arguments());
+        }
         command
-            .arg0(&spec.comm)
-            .arg(FIXTURE_ARGUMENT)
-            .args(FixtureOptions::for_spec(spec).arguments())
             .env_clear()
             .envs(&spec.environment)
             .current_dir(directory)
@@ -408,8 +466,25 @@ impl Fixture {
             stdin,
             stdout,
             reaped: false,
+            children: Vec::new(),
         };
 
+        if let Some(tree) = tree {
+            let input = fixture
+                .stdin
+                .as_mut()
+                .ok_or_else(|| failure(io::Error::other("no fixture input")))?;
+            write!(input, "{}\0", toml::to_string(tree)?).map_err(failure)?;
+            for child in tree.fixtures.iter().skip(1) {
+                let line = fixture.report_line(READY_LIMIT)?;
+                let pid = line.trim_end().parse().map_err(|_| {
+                    failure(io::Error::other(format!(
+                        "expected child pid, got {line:?}"
+                    )))
+                })?;
+                fixture.children.push((child.name.clone(), pid));
+            }
+        }
         fixture.wait_until_ready(READY_LIMIT)?;
 
         Ok(fixture)
@@ -428,6 +503,27 @@ impl Fixture {
     /// Waits at most `limit` for the fixture to report that it is ready. A
     /// fixture that has not reported it by then is killed.
     fn wait_for_report(&mut self, limit: Duration) -> Result<(), Error> {
+        let line = self.report_line(limit)?;
+        if line != READY {
+            // The fixture closes its standard output only when it exits.
+            drop(self.stdin.take());
+            let status = self.child.wait().map_err(|source| Error::Fixture {
+                name: self.name.clone(),
+                source,
+            })?;
+            self.reaped = true;
+
+            return Err(Error::FixtureNotReady {
+                name: self.name.clone(),
+                output: line,
+                status,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn report_line(&mut self, limit: Duration) -> Result<String, Error> {
         let name = self.name.clone();
         let failure = |source| Error::Fixture {
             name: name.clone(),
@@ -442,35 +538,20 @@ impl Fixture {
             .map_err(failure)?
             .unwrap_or(Reading::Line(String::new()));
 
-        let line = match reading {
-            Reading::Line(line) => line,
+        match reading {
+            Reading::Line(line) => Ok(line),
             Reading::TimedOut(output) => {
                 let state = self.state()?;
                 self.kill();
 
-                return Err(Error::FixtureNotReadyInTime {
+                Err(Error::FixtureNotReadyInTime {
                     name: self.name.clone(),
                     after: limit,
                     state,
                     output,
-                });
+                })
             }
-        };
-
-        if line != READY {
-            // The fixture closes its standard output only when it exits.
-            drop(self.stdin.take());
-            let status = self.child.wait().map_err(failure)?;
-            self.reaped = true;
-
-            return Err(Error::FixtureNotReady {
-                name: self.name.clone(),
-                output: line,
-                status,
-            });
         }
-
-        Ok(())
     }
 
     /// Waits at most `limit` until `read` reports that every thread of the
@@ -518,7 +599,7 @@ impl Fixture {
         }
     }
 
-    fn finish(&mut self) -> Result<FixtureEnd, Error> {
+    fn finish(&mut self, ends: &mut BTreeMap<String, FixtureEnd>) -> Result<FixtureEnd, Error> {
         let failure = |source: rustix::io::Errno| Error::Fixture {
             name: self.name.clone(),
             source: source.into(),
@@ -536,17 +617,20 @@ impl Fixture {
         };
         self.reaped = !status.stopped();
 
-        if let Some(signal) = status.stopping_signal() {
-            self.kill();
-            return Ok(FixtureEnd::Stopped(signal::name(signal)));
-        }
+        // A stopped or killed parent cannot report its children's states.
+        if self.children.is_empty() {
+            if let Some(signal) = status.stopping_signal() {
+                self.kill();
+                return Ok(FixtureEnd::Stopped(signal::name(signal)));
+            }
 
-        if let Some(signal) = status.terminating_signal() {
-            return Ok(FixtureEnd::Killed(signal::name(signal)));
+            if let Some(signal) = status.terminating_signal() {
+                return Ok(FixtureEnd::Killed(signal::name(signal)));
+            }
         }
 
         if status.exit_status() == Some(0) {
-            return self.read_end();
+            return self.read_end(ends);
         }
 
         Err(Error::FixtureExited {
@@ -556,8 +640,8 @@ impl Fixture {
     }
 
     /// Reads what the fixture wrote when its standard input closed: `running`,
-    /// or the signals that its handlers caught.
-    fn read_end(&mut self) -> Result<FixtureEnd, Error> {
+    /// or the signals that its handlers caught, followed by any child reports.
+    fn read_end(&mut self, ends: &mut BTreeMap<String, FixtureEnd>) -> Result<FixtureEnd, Error> {
         let mut text = String::new();
 
         if let Some(stdout) = &mut self.stdout {
@@ -569,7 +653,16 @@ impl Fixture {
                 })?;
         }
 
-        match text.strip_suffix('\n').unwrap_or(&text).parse()? {
+        let mut lines = text.split_terminator('\n');
+        let own = lines.next().unwrap_or_default().parse()?;
+        for (name, _) in &self.children {
+            let end = lines.next().unwrap_or_default().parse()?;
+            ends.insert(name.clone(), end);
+        }
+        if lines.next().is_some() {
+            return Err(Error::UnknownFixtureEnd(text));
+        }
+        match own {
             end @ (FixtureEnd::Running | FixtureEnd::Caught(_)) => Ok(end),
             FixtureEnd::Killed(_) | FixtureEnd::Stopped(_) => Err(Error::UnknownFixtureEnd(text)),
         }
@@ -886,6 +979,7 @@ mod tests {
             stdout: child.stdout.take().map(BufReader::new),
             child,
             reaped: false,
+            children: Vec::new(),
         };
         let mut output = String::new();
 

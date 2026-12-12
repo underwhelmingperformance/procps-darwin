@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-o with a minus sign sorts from low to high"
-command = ["top", "-b", "-n", "1", "-o", "-PID", "-p", "{a2},{session},{a1}"]
+command = ["top", "-b", "-n", "1", "-o", "-PID", "-p", "{a2},{parent},{a1}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"

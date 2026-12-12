@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-o COMMAND sorts by the command line"
-command = ["top", "-b", "-n", "1", "-o", "COMMAND", "-p", "{a1},{session},{a2}"]
+command = ["top", "-b", "-n", "1", "-o", "COMMAND", "-p", "{a1},{parent},{a2}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"

@@ -310,8 +310,8 @@ mod tests {
         let names: PidNames = [("a1".to_owned(), 43210)].into_iter().collect();
         let outcome = Outcome {
             status: 0,
-            stdout: "43210\n".to_owned(),
-            stderr: "pgrep: 43210 failed\n".to_owned(),
+            stdout: "43210 043210\n".to_owned(),
+            stderr: "pgrep: 43210 043210 failed\n".to_owned(),
             fixtures: BTreeMap::new(),
         };
 
@@ -319,8 +319,8 @@ mod tests {
             outcome.masked(&names),
             Outcome {
                 status: 0,
-                stdout: "{a1}\n".to_owned(),
-                stderr: "pgrep: {a1} failed\n".to_owned(),
+                stdout: "{a1} 043210\n".to_owned(),
+                stderr: "pgrep: {a1} 043210 failed\n".to_owned(),
                 fixtures: BTreeMap::new(),
             }
         );

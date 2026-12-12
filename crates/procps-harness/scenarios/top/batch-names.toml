@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-c shows command names in place of command lines"
-command = ["top", "-bn1", "-c", "-p", "{session},{a1},{a2}"]
+command = ["top", "-bn1", "-c", "-p", "{parent},{a1},{a2}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"
