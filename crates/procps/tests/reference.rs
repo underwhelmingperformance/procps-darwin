@@ -125,7 +125,13 @@ fn running(fixtures: &[&str], stdout: &str) -> Outcome {
 }
 
 fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, ReferenceError> {
+    let one = |text: &str| running(&["a1"], text);
     let both = |text: &str| running(&["a1", "b1"], text);
+    let header = "  PID COMMAND\n";
+    let alpha = "{a1} harness-alpha\n";
+    let beta = "{b1} harness-beta\n";
+    let thread = "    - -\n";
+    let group = format!("{alpha}{}", thread.repeat(3));
     let usage = Outcome::read(&golden.join("pkill/help.toml"))?.stdout;
     let unknown = |signal: &str| Outcome {
         status: 2,
@@ -134,6 +140,68 @@ fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, Refe
     };
 
     Ok(BTreeMap::from([
+        (
+            "ps/threads-quick-pid-repeated",
+            Difference {
+                linux: both(&format!(
+                    "{header}{}{beta}{}",
+                    alpha.repeat(3),
+                    alpha.repeat(3)
+                )),
+                darwin: both(&format!(
+                    "{header}{}{beta}{}",
+                    alpha.repeat(6),
+                    alpha.repeat(3)
+                )),
+            },
+        ),
+        (
+            "ps/threads-bsd-m-quick-pid-repeated",
+            Difference {
+                linux: both(&format!(
+                    "{header}{alpha}{}{beta}{thread}",
+                    thread.repeat(6)
+                )),
+                darwin: both(&format!("{header}{group}{group}{beta}{thread}{group}")),
+            },
+        ),
+        (
+            "ps/threads-sorted",
+            Difference {
+                linux: both(
+                    "  PID NLWP COMMAND\n{b1}    1 harness-beta\n{a1}    3 harness-alpha\n",
+                ),
+                darwin: both(
+                    &[
+                        "  PID NLWP COMMAND\n{b1}    1 harness-beta\n",
+                        &"{a1}    3 harness-alpha\n".repeat(3),
+                    ]
+                    .concat(),
+                ),
+            },
+        ),
+        (
+            "ps/threads-bsd-m-sorted",
+            Difference {
+                linux: one("  PID STAT COMMAND\n{a1} -    harness-alpha\n"),
+                darwin: one(&[
+                    "  PID STAT COMMAND\n{a1} -    harness-alpha\n",
+                    &"    - Sl   -\n".repeat(3),
+                ]
+                .concat()),
+            },
+        ),
+        (
+            "ps/signal-names-with-thread-rows",
+            Difference {
+                linux: Outcome {
+                    status: 1,
+                    stderr: "ps:src/ps/display.c:252: please report this bug\n".to_owned(),
+                    ..one("")
+                },
+                darwin: one("  PID CAUGHT\n{a1} -\n    - HUP,BUS,SEGV,TERM\n"),
+            },
+        ),
         (
             "pkill/echo-without-pattern",
             Difference {
