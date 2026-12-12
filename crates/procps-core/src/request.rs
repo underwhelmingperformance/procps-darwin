@@ -30,14 +30,24 @@ pub enum FieldGroup {
     /// region can take time in proportion to its size, even when little of it
     /// is resident, so a walk is slow for a process with many regions or a
     /// large file mapping.
+    /// Includes [`FieldGroup::RegionTotals`] and [`FieldGroup::Unique`].
     Regions,
-    /// The open file descriptors.
+    /// The open file descriptors, including
+    /// [`FieldGroup::FileDescriptorCount`].
     FileDescriptors,
     /// The working directory.
     WorkingDirectory,
     /// The resident anonymous and file-backed memory and the compressed
     /// memory, from `task_info` with `TASK_VM_INFO`.
     TaskMemory,
+    /// The executable and private writable sizes, without retaining the
+    /// regions.
+    RegionTotals,
+    /// The private resident bytes (USS), subject to the same access check as
+    /// the regions.
+    Unique,
+    /// The number of open descriptors, without retaining their list.
+    FileDescriptorCount,
 }
 
 impl FieldGroup {
@@ -52,7 +62,7 @@ impl FieldGroup {
     ///
     /// assert_eq!(FieldGroup::ALL.first(), Some(&FieldGroup::Arguments));
     /// ```
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Arguments,
         Self::Environment,
         Self::Usage,
@@ -61,6 +71,9 @@ impl FieldGroup {
         Self::FileDescriptors,
         Self::WorkingDirectory,
         Self::TaskMemory,
+        Self::RegionTotals,
+        Self::Unique,
+        Self::FileDescriptorCount,
     ];
 }
 
@@ -150,7 +163,8 @@ impl SnapshotRequest {
         self
     }
 
-    /// Whether the source reads `group`.
+    /// Whether the source reads `group`, including the aggregates that a
+    /// request for details implies.
     ///
     /// ```
     /// use procps_core::{FieldGroup, SnapshotRequest};
@@ -160,6 +174,15 @@ impl SnapshotRequest {
     #[must_use]
     pub fn wants(&self, group: FieldGroup) -> bool {
         self.groups.contains(&group)
+            || match group {
+                FieldGroup::RegionTotals | FieldGroup::Unique => {
+                    self.groups.contains(&FieldGroup::Regions)
+                }
+                FieldGroup::FileDescriptorCount => {
+                    self.groups.contains(&FieldGroup::FileDescriptors)
+                }
+                _ => false,
+            }
     }
 
     /// Whether the request selects the process `pid`.

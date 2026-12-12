@@ -22,8 +22,8 @@ use crate::{
 /// - the disk I/O counters, as in `/proc/<pid>/io`;
 /// - the instruction, cycle and energy counters, which Linux does not show per
 ///   process;
-/// - the memory regions, as in `/proc/<pid>/maps` and
-///   `/proc/<pid>/smaps_rollup`.
+/// - the memory regions and private resident bytes (USS), as in
+///   `/proc/<pid>/maps` and `/proc/<pid>/smaps_rollup`.
 ///
 /// Linux checks access to those files with `ptrace`'s read-access check, apart
 /// from `fd`, which only its owner may list. This type models the check. Every
@@ -220,8 +220,12 @@ impl Caller {
 fn has_private(process: &Process) -> bool {
     matches!(process.environment, Some(Field::Available(_)))
         || matches!(process.working_directory, Some(Field::Available(_)))
-        || matches!(process.regions, Some(Field::Available(_)))
-        || matches!(process.file_descriptors, Some(Field::Available(_)))
+        || matches!(process.regions.unique(), Some(Field::Available(_)))
+        || matches!(process.regions.details(), Some(Field::Available(_)))
+        || matches!(
+            process.file_descriptors.details(),
+            Some(Field::Available(_))
+        )
         || process
             .usage
             .is_some_and(|usage| matches!(usage.counters, Field::Available(_)))
@@ -238,10 +242,8 @@ fn withhold(process: &mut Process) {
         usage,
         task_memory: _,
         threads: _,
-        region_totals: _,
         regions,
         file_descriptors,
-        file_descriptor_count: _,
         working_directory,
     } = process;
     if let Some(Usage {
@@ -253,8 +255,8 @@ fn withhold(process: &mut Process) {
         *counters = Field::Denied;
     }
     deny(environment);
-    deny(regions);
-    deny(file_descriptors);
+    regions.withhold();
+    file_descriptors.withhold();
     deny(working_directory);
 }
 

@@ -8,11 +8,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use darwin_proc::{Arguments, Host, Pid, ProcessInfo, Region, Status};
+use darwin_proc::{Host, Pid, ProcessInfo, Region, Status};
 
 use crate::{
-    Budget, Field, FieldGroup, Process, Snapshot, SnapshotRequest, System, Usage, budget::Spending,
-    helper::HelperError,
+    Budget, Field, FieldGroup, Process, RegionRead, Snapshot, SnapshotRequest, System, Usage,
+    budget::Spending, helper::HelperError, snapshot::RegionCollection,
 };
 
 /// Takes snapshots of processes and the system.
@@ -222,14 +222,14 @@ impl LocalSource {
         let wants_environment = request.wants(FieldGroup::Environment);
 
         if wants_arguments || wants_environment {
-            let arguments = Self::read_field(pid, spending, Pid::arguments)?;
-
-            if wants_arguments {
-                process.arguments = Some(arguments.clone().map(|read| read.arguments));
-            }
-
+            let (arguments, environment) = Self::read_field(pid, spending, Pid::arguments)?
+                .map(|read| (read.arguments, read.environment))
+                .unzip();
             if wants_environment {
-                process.environment = Some(Self::environment(pid, arguments));
+                process.environment = Some(Self::environment(pid, &arguments, environment));
+            }
+            if wants_arguments {
+                process.arguments = Some(arguments);
             }
         }
 
@@ -252,16 +252,18 @@ impl LocalSource {
             process.threads = Some(Self::read_field(pid, spending, Pid::threads)?);
         }
 
-        if request.wants(FieldGroup::Regions) {
-            process = process.with_regions(Self::regions(pid, spending)?);
+        if request.wants(FieldGroup::RegionTotals) || request.wants(FieldGroup::Unique) {
+            let read = Self::regions(pid, spending, request.wants(FieldGroup::Regions))?;
+            process.regions = RegionRead::from_walk(read, request);
         }
 
-        if request.wants(FieldGroup::FileDescriptors) {
-            process = process.with_file_descriptors(Self::read_field(
-                pid,
-                spending,
-                Pid::file_descriptors,
-            )?);
+        if request.wants(FieldGroup::FileDescriptorCount) {
+            let descriptors = Self::read_field(pid, spending, Pid::file_descriptors)?;
+            process = if request.wants(FieldGroup::FileDescriptors) {
+                process.with_file_descriptors(descriptors)
+            } else {
+                process.with_file_descriptor_count(descriptors.map(|list| list.len()))
+            };
         }
 
         if request.wants(FieldGroup::WorkingDirectory) {
@@ -273,34 +275,43 @@ impl LocalSource {
     }
 
     /// The walk's bytes are provisional until the entire process is retained.
-    fn regions(pid: Pid, spending: &Spending) -> Result<Field<Vec<Region>>, Stopped> {
+    fn regions(
+        pid: Pid,
+        spending: &Spending,
+        detailed: bool,
+    ) -> Result<Field<RegionCollection>, Stopped> {
         let walk = match spending.read(|| pid.region_walk())? {
             Ok(walk) => walk,
             Err(error) => return Ok(field(pid, Err(error))?),
         };
-        Self::collect_regions(pid, spending, walk)
+        Self::collect_regions(pid, spending, detailed, walk)
     }
 
     fn collect_regions(
         pid: Pid,
         spending: &Spending,
+        detailed: bool,
         mut walk: impl Iterator<Item = Result<Region, darwin_proc::Error>>,
-    ) -> Result<Field<Vec<Region>>, Stopped> {
-        let mut regions = Vec::new();
+    ) -> Result<Field<RegionCollection>, Stopped> {
+        let mut regions = RegionCollection::new(detailed);
+        let mut retained_bytes = 0;
         while let Some(region) = spending.read(|| walk.next())? {
             match region {
                 Ok(region) => {
-                    spending
-                        .check_additional(size_of_val(regions.as_slice()) + size_of::<Region>())?;
+                    if detailed {
+                        retained_bytes += size_of::<Region>();
+                        spending.check_additional(retained_bytes)?;
+                    }
                     regions.push(region);
                 }
                 Err(error) => return Ok(field(pid, Err(error))?),
             }
         }
+
         Ok(Field::Available(regions))
     }
 
-    /// The environment from `arguments`, which the source read for `pid`.
+    /// The environment that the source read alongside `arguments` for `pid`.
     ///
     /// macOS 27 withholds the environment of an Apple platform binary from
     /// other processes and returns no strings in its place, or only the first
@@ -308,23 +319,28 @@ impl LocalSource {
     /// another process is therefore denied. So is the environment of another
     /// process that really has no strings, or that has one string while the
     /// process's `argv[0]` is empty.
-    fn environment(pid: Pid, arguments: Field<Arguments>) -> Field<Vec<OsString>> {
-        let Field::Available(read) = arguments else {
-            return arguments.map(|read| read.environment);
-        };
-
-        let empty_first_argument = read.arguments.first().is_some_and(|first| first.is_empty());
-        let withheld = match read.environment.len() {
-            0 => true,
-            1 => empty_first_argument,
-            _ => false,
-        };
+    fn environment(
+        pid: Pid,
+        arguments: &Field<Vec<OsString>>,
+        environment: Field<Vec<OsString>>,
+    ) -> Field<Vec<OsString>> {
+        let empty_first_argument = arguments
+            .available()
+            .and_then(|argv| argv.first())
+            .is_some_and(|first| first.is_empty());
+        let withheld = environment
+            .available()
+            .is_some_and(|strings| match strings.len() {
+                0 => true,
+                1 => empty_first_argument,
+                _ => false,
+            });
 
         if withheld && pid != Pid::current() {
             return Field::Denied;
         }
 
-        Field::Available(read.environment)
+        environment
     }
 
     /// Reads the system statistics.
@@ -535,7 +551,7 @@ impl ProcessSource for FixtureSource {
         for process in &self.processes {
             spending.check()?;
             if request.selects(process.info.pid) {
-                let process = process.clone().limited_to(request);
+                let process = process.limited_to(request);
                 spending.spend(process.estimated_size())?;
                 processes.push(process);
             }
@@ -566,7 +582,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{LocalSource, SourceError, Spending, Stopped};
-    use crate::{Budget, Field, testing::process};
+    use crate::{Budget, Field, FieldGroup, RegionRead, SnapshotRequest, testing::process};
 
     #[rstest]
     #[case::unchanged(Status::Running, Status::Running, 0, true)]
@@ -643,7 +659,7 @@ mod tests {
             None
         });
         assert_matches!(
-            LocalSource::collect_regions(Pid::from(10), &spending, walk),
+            LocalSource::collect_regions(Pid::from(10), &spending, true, walk),
             Err(Stopped::Budget(SourceError::TimedOut))
         );
     }
@@ -668,7 +684,7 @@ mod tests {
             is_submap: false,
             is_shared: false,
         };
-        let record = process(10, "worker");
+        let mut record = process(10, "worker");
         let pid = record.info.pid;
         let limit = record.estimated_size() + size_of::<Region>();
         let mut spending = Spending::new(Budget::UNLIMITED.bytes(limit));
@@ -680,19 +696,30 @@ mod tests {
             }),
         ];
         assert_matches!(
-            LocalSource::collect_regions(pid, &spending, walk.into_iter()),
+            LocalSource::collect_regions(pid, &spending, true, walk.into_iter()),
             Ok(Field::Denied)
         );
         let walk = [Ok(region), Err(Error::Exited { pid })];
         assert_matches!(
-            LocalSource::collect_regions(pid, &spending, walk.into_iter()),
+            LocalSource::collect_regions(pid, &spending, true, walk.into_iter()),
             Err(Stopped::Exited)
         );
-        let regions = LocalSource::collect_regions(pid, &spending, std::iter::once(Ok(region)))
-            .expect("one region fits after both incomplete walks");
-        spending.spend(record.with_regions(regions).estimated_size())?;
+        let regions =
+            LocalSource::collect_regions(pid, &spending, true, std::iter::once(Ok(region)))
+                .expect("one region fits after both incomplete walks");
+        let request = SnapshotRequest::default().with(FieldGroup::Regions);
+        record.regions = RegionRead::from_walk(regions, &request);
+        spending.spend(record.estimated_size())?;
+        let summary =
+            LocalSource::collect_regions(pid, &spending, false, std::iter::once(Ok(region)))
+                .expect("an aggregate walk needs no additional list storage");
+        let request = SnapshotRequest::default().with(FieldGroup::Unique);
+        assert_eq!(
+            RegionRead::from_walk(summary, &request).unique(),
+            Some(Field::Available(0))
+        );
         assert_matches!(
-            LocalSource::collect_regions(pid, &spending, std::iter::once(Ok(region))),
+            LocalSource::collect_regions(pid, &spending, true, std::iter::once(Ok(region))),
             Err(Stopped::Budget(SourceError::TooLarge { .. }))
         );
         Ok(())
