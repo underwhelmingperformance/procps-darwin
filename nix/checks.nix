@@ -15,6 +15,25 @@
         doInstallCargoArtifacts = false;
       };
 
+    linuxArgs =
+      checkArgs
+      // {
+        doInstallCargoArtifacts = false;
+        pname = "procps-harness-linux";
+        cargoExtraArgs = "--locked -p procps-harness --target aarch64-unknown-linux-gnu";
+      };
+
+    # The toolchain has no linker for Linux, so the dependencies are checked for
+    # Linux, not built. Their build scripts and procedural macros still build
+    # for Darwin. With `doCheck = false`, Crane's default check arguments leave
+    # out `--all-targets`, which the dev-dependencies need.
+    linuxArtifacts = craneLib.buildDepsOnly (linuxArgs
+      // {
+        cargoBuildCommand = "cargoWithProfile check";
+        cargoCheckExtraArgs = "--all-targets";
+        doCheck = false;
+      });
+
     denyConfig = lib.fileset.toSource {
       root = ../.;
       fileset = ../deny.toml;
@@ -31,6 +50,12 @@
       extraDummyScript = "cp ${denyConfig}/deny.toml $out/deny.toml";
     };
   in {
+    legacyPackages.cargoArtifacts = {
+      release = config.procps-darwin.cargoArtifacts;
+      checks = checkArtifacts;
+      clippy-linux = linuxArtifacts;
+    };
+
     checks = {
       build = config.packages.default;
 
@@ -41,30 +66,11 @@
 
       # The harness generates the golden files on Linux, where it compiles code
       # that the Darwin build leaves out.
-      clippy-linux = let
-        linuxArgs =
-          checkArgs
-          // {
-            doInstallCargoArtifacts = false;
-            pname = "procps-harness-linux";
-            cargoExtraArgs = "--locked -p procps-harness --target aarch64-unknown-linux-gnu";
-          };
-      in
-        craneLib.cargoClippy (linuxArgs
-          // {
-            # The toolchain has no linker for Linux, so the dependencies are
-            # checked for Linux, not built. Their build scripts and procedural
-            # macros still build for Darwin. With `doCheck = false`, Crane's
-            # default check arguments leave out `--all-targets`, which the
-            # dev-dependencies need.
-            cargoArtifacts = craneLib.buildDepsOnly (linuxArgs
-              // {
-                cargoBuildCommand = "cargoWithProfile check";
-                cargoCheckExtraArgs = "--all-targets";
-                doCheck = false;
-              });
-            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-          });
+      clippy-linux = craneLib.cargoClippy (linuxArgs
+        // {
+          cargoArtifacts = linuxArtifacts;
+          cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+        });
 
       doc = craneLib.cargoDoc (args
         // {

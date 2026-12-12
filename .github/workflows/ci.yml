@@ -16,22 +16,114 @@ on:
     branches:
       - main
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: check
+  build:
+    name: build
+    if: >-
+      github.event_name == 'push' || (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.id == github.repository_id)
+    permissions:
+      attestations: write # sign build provenance for the published paths
+      contents: read # check out the flake
+      id-token: write # the OIDC token that the cache accepts for a push
+    # The cache's trust rules accept this workflow at a `v*` tag, so the
+    # reference cannot be a commit hash.
+    uses: underwhelmingperformance/cupboard/.github/workflows/cupboard-flake-publish.yml@v0.0.57 # zizmor: ignore[unpinned-uses]
+    with:
+      url: https://cupboard.supply/t/procps-darwin
+      preset: pull-request-and-branch
+      trusted-public-key: cupboard-procps--darwin-1:Q6yHR4Y3vFvyxpYfzNkEvNfgDcjZQLCt0c1cXy7Diuo=
+
+  # The `pkill` test fails in the publishing workflow's builds, so the checks
+  # run here. That workflow installs single-user Nix, so its builds run as the
+  # runner's own user. macOS refuses the test's sandbox inside a Nix build, and
+  # the test's fallback check then finds other processes of that user that
+  # accept its signals. Under multi-user Nix, the test runs as a Nix build user
+  # and skips that check.
+  checks:
+    name: checks
+    needs: build
+    if: >-
+      !cancelled() && (needs.build.result == 'success' || needs.build.result ==
+      'skipped')
     runs-on: macos-26
+    timeout-minutes: 180
+    permissions:
+      contents: read # check out the flake
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Choose the caches to read
+        id: caches
+        env:
+          CACHE: https://cupboard.supply/t/procps-darwin
+          PUBLISHED: ${{ needs.build.result }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          set -euo pipefail
 
-      - run: nix flake check --print-build-logs
+          caches="${CACHE}"
+          if [[ "${PUBLISHED}" == success && -n "${PULL_REQUEST}" ]]; then
+            caches+=" ${CACHE}/cache/gh-${REPOSITORY_ID}-pr-${PULL_REQUEST}"
+          elif [[ "${HEAD_REF}" =~ /pr-([0-9]+)-[0-9a-f]+$ ]]; then
+            caches+=" ${CACHE}/cache/gh-${REPOSITORY_ID}-pr-${BASH_REMATCH[1]}"
+          fi
+          printf 'caches=%s\n' "${caches}" >> "${GITHUB_OUTPUT}"
+
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          extra-conf: |
+            extra-substituters = ${{ steps.caches.outputs.caches }}
+            extra-trusted-public-keys = cupboard-procps--darwin-1:Q6yHR4Y3vFvyxpYfzNkEvNfgDcjZQLCt0c1cXy7Diuo=
+
+      - run: nix flake check --all-systems --print-build-logs
+
+  # Publish a release only after `build` has put its binaries in the cache and
+  # the checks have passed, so that a user of the release can substitute them.
+  flakehub:
+    name: flakehub
+    if: github.event_name == 'push'
+    needs: [build, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the flake
+      id-token: write # the OIDC token that authenticates the FlakeHub publish
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - uses: DeterminateSystems/flakehub-push@e001ee821cdb763ef120c01f1048bfb2f938bb9c # v7
+        with:
+          visibility: public
+          rolling: true
+
+  check:
+    name: check
+    if: always()
+    needs: [build, checks, flakehub]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name:
+          Require the checks to have succeeded and no job to have failed or been
+          cancelled
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: >-
+          jq --exit-status '.checks.result == "success" and all(.[]; .result ==
+          "success" or .result == "skipped")' <<< "${RESULTS}"
