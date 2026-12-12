@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
     time::{Duration, SystemTime},
 };
 
-use darwin_proc::{Arguments, Host, Pid, ProcessInfo, Region};
+use darwin_proc::{Arguments, Host, Pid, ProcessInfo, Region, Status};
 
 use crate::{
     Budget, Field, FieldGroup, Process, Snapshot, SnapshotRequest, System, Usage, budget::Spending,
@@ -49,8 +50,8 @@ pub trait ProcessSource {
     fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError>;
 
     /// Reads what `request` asks for, within `budget`. The default
-    /// implementation ignores the budget and calls [`ProcessSource::snapshot`].
-    /// Only [`LocalSource`] applies the budget.
+    /// implementation checks the deadline around [`ProcessSource::snapshot`]
+    /// and the size of its result. [`LocalSource`] also checks during reads.
     ///
     /// ```
     /// use darwin_proc::Pid;
@@ -73,8 +74,10 @@ pub trait ProcessSource {
         request: &SnapshotRequest,
         budget: Budget,
     ) -> Result<Snapshot, SourceError> {
-        let _ = budget;
-        self.snapshot(request)
+        let spending = Spending::new(budget);
+        let snapshot = spending.read(|| self.snapshot(request))??;
+        budget.remaining_after(&snapshot)?;
+        Ok(snapshot)
     }
 }
 
@@ -127,6 +130,7 @@ pub struct LocalSource;
 struct Exited;
 
 /// Why the source stopped reading a process.
+#[derive(Debug)]
 enum Stopped {
     /// The process exited, so the snapshot leaves it out.
     Exited,
@@ -154,25 +158,50 @@ fn field<T>(pid: Pid, result: Result<T, darwin_proc::Error>) -> Result<Field<T>,
     }
 }
 
+impl From<SourceError> for Stopped {
+    fn from(error: SourceError) -> Self {
+        Self::Budget(error)
+    }
+}
+
+/// Compare Darwin start times without rounding them to Linux clock ticks.
+pub(crate) fn same_process(before: &ProcessInfo, after: &ProcessInfo) -> bool {
+    before.pid == after.pid && before.start_time == after.start_time
+}
+
+/// A live record must not include fields collected after the process died.
+/// A process already observed as a zombie can still supply resource usage.
+fn consistent(before: &ProcessInfo, after: &ProcessInfo) -> bool {
+    same_process(before, after)
+        && (before.status == Status::Zombie) == (after.status == Status::Zombie)
+}
+
 impl LocalSource {
-    /// The `kinfo_proc` records of the processes that `request` selects. A
-    /// selected process that does not exist is left out.
-    fn infos(request: &SnapshotRequest) -> Result<Vec<ProcessInfo>, SourceError> {
-        let Some(selected) = request.selected() else {
-            return ProcessInfo::all().map_err(SourceError::ProcessTable);
-        };
-
-        let mut infos = Vec::new();
-
-        for pid in selected {
-            match pid.info() {
-                Ok(info) => infos.push(info),
-                Err(darwin_proc::Error::Exited { .. }) => {}
-                Err(error) => return Err(SourceError::ProcessTable(error)),
-            }
+    fn info(
+        result: Result<ProcessInfo, darwin_proc::Error>,
+    ) -> Result<Option<ProcessInfo>, SourceError> {
+        match result {
+            Ok(info) => Ok(Some(info)),
+            Err(darwin_proc::Error::Exited { .. }) => Ok(None),
+            Err(error) => Err(SourceError::ProcessTable(error)),
         }
+    }
 
-        Ok(infos)
+    fn recheck(
+        before: &ProcessInfo,
+        spending: &Spending,
+        read: impl FnOnce(Pid) -> Result<ProcessInfo, darwin_proc::Error>,
+    ) -> Result<bool, SourceError> {
+        let later = Self::info(spending.read(|| read(before.pid))?)?;
+        Ok(later.is_some_and(|after| consistent(before, &after)))
+    }
+
+    fn read_field<T>(
+        pid: Pid,
+        spending: &Spending,
+        read: impl FnOnce(Pid) -> Result<T, darwin_proc::Error>,
+    ) -> Result<Field<T>, Stopped> {
+        Ok(field(pid, spending.read(|| read(pid))?)?)
     }
 
     /// Reads the groups that `request` asks for, for the process that `info`
@@ -180,20 +209,20 @@ impl LocalSource {
     fn process(
         info: ProcessInfo,
         request: &SnapshotRequest,
-        spending: &mut Spending,
+        spending: &Spending,
     ) -> Result<Process, Stopped> {
         let pid = info.pid;
         let mut process = Process::from_identity(
             info,
-            field(pid, pid.executable_path())?,
-            field(pid, pid.session())?,
+            Self::read_field(pid, spending, Pid::executable_path)?,
+            Self::read_field(pid, spending, Pid::session)?,
         );
 
         let wants_arguments = request.wants(FieldGroup::Arguments);
         let wants_environment = request.wants(FieldGroup::Environment);
 
         if wants_arguments || wants_environment {
-            let arguments = field(pid, pid.arguments())?;
+            let arguments = Self::read_field(pid, spending, Pid::arguments)?;
 
             if wants_arguments {
                 process.arguments = Some(arguments.clone().map(|read| read.arguments));
@@ -205,21 +234,22 @@ impl LocalSource {
         }
 
         if request.wants(FieldGroup::Usage) {
-            let (resources, counters) = field(pid, pid.resource_usage())?.unzip();
+            let (resources, counters) =
+                Self::read_field(pid, spending, Pid::resource_usage)?.unzip();
 
             process.usage = Some(Usage {
-                task: field(pid, pid.task_info())?,
+                task: Self::read_field(pid, spending, Pid::task_info)?,
                 resources,
                 counters,
             });
         }
 
         if request.wants(FieldGroup::TaskMemory) {
-            process.task_memory = Some(field(pid, pid.task_memory())?);
+            process.task_memory = Some(Self::read_field(pid, spending, Pid::task_memory)?);
         }
 
         if request.wants(FieldGroup::Threads) {
-            process.threads = Some(field(pid, pid.threads())?);
+            process.threads = Some(Self::read_field(pid, spending, Pid::threads)?);
         }
 
         if request.wants(FieldGroup::Regions) {
@@ -227,36 +257,46 @@ impl LocalSource {
         }
 
         if request.wants(FieldGroup::FileDescriptors) {
-            process = process.with_file_descriptors(field(pid, pid.file_descriptors())?);
+            process = process.with_file_descriptors(Self::read_field(
+                pid,
+                spending,
+                Pid::file_descriptors,
+            )?);
         }
 
         if request.wants(FieldGroup::WorkingDirectory) {
-            process.working_directory = Some(field(pid, pid.working_directory())?);
+            process.working_directory =
+                Some(Self::read_field(pid, spending, Pid::working_directory)?);
         }
 
         Ok(process)
     }
 
-    /// The memory regions of `pid`, counting each one against `spending`.
-    fn regions(pid: Pid, spending: &mut Spending) -> Result<Field<Vec<Region>>, Stopped> {
-        let walk = match pid.region_walk() {
+    /// The walk's bytes are provisional until the entire process is retained.
+    fn regions(pid: Pid, spending: &Spending) -> Result<Field<Vec<Region>>, Stopped> {
+        let walk = match spending.read(|| pid.region_walk())? {
             Ok(walk) => walk,
             Err(error) => return Ok(field(pid, Err(error))?),
         };
-        let mut regions = Vec::new();
+        Self::collect_regions(pid, spending, walk)
+    }
 
-        for region in walk {
+    fn collect_regions(
+        pid: Pid,
+        spending: &Spending,
+        mut walk: impl Iterator<Item = Result<Region, darwin_proc::Error>>,
+    ) -> Result<Field<Vec<Region>>, Stopped> {
+        let mut regions = Vec::new();
+        while let Some(region) = spending.read(|| walk.next())? {
             match region {
                 Ok(region) => {
                     spending
-                        .spend(size_of::<Region>())
-                        .map_err(Stopped::Budget)?;
+                        .check_additional(size_of_val(regions.as_slice()) + size_of::<Region>())?;
                     regions.push(region);
                 }
                 Err(error) => return Ok(field(pid, Err(error))?),
             }
         }
-
         Ok(Field::Available(regions))
     }
 
@@ -288,15 +328,23 @@ impl LocalSource {
     }
 
     /// Reads the system statistics.
-    fn system() -> Result<System, darwin_proc::Error> {
+    fn system(spending: &Spending) -> Result<System, SourceError> {
         Ok(System {
-            boot_time: Host::boot_time()?,
-            load_average: Host::load_average()?,
-            memory: Host::memory()?,
-            swap: Host::swap()?,
-            processors: Host::processors()?,
-            tasks: Host::task_totals()?,
-            users: Host::logged_in_users(),
+            boot_time: spending
+                .read(Host::boot_time)?
+                .map_err(SourceError::System)?,
+            load_average: spending
+                .read(Host::load_average)?
+                .map_err(SourceError::System)?,
+            memory: spending.read(Host::memory)?.map_err(SourceError::System)?,
+            swap: spending.read(Host::swap)?.map_err(SourceError::System)?,
+            processors: spending
+                .read(Host::processors)?
+                .map_err(SourceError::System)?,
+            tasks: spending
+                .read(Host::task_totals)?
+                .map_err(SourceError::System)?,
+            users: spending.read(Host::logged_in_users)?,
         })
     }
 }
@@ -312,31 +360,67 @@ impl ProcessSource for LocalSource {
         request: &SnapshotRequest,
         budget: Budget,
     ) -> Result<Snapshot, SourceError> {
-        let taken = SystemTime::now();
-        let uptime = Host::uptime().map_err(SourceError::Clock)?;
         let mut spending = Spending::new(budget);
+        let taken = SystemTime::now();
+        let uptime = spending.read(Host::uptime)?.map_err(SourceError::Clock)?;
         let mut processes = Vec::new();
-
-        for info in Self::infos(request)? {
-            spending.spend(0)?;
-
-            match Self::process(info, request, &mut spending) {
+        let selected = request.selected();
+        let targeted = selected.is_some();
+        let mut collect = |info, spending: &mut Spending| -> Result<(), SourceError> {
+            match Self::process(info, request, spending) {
                 Ok(process) => {
-                    spending.spend(process.estimated_size())?;
-                    processes.push(process);
+                    if !targeted || Self::recheck(&process.info, spending, Pid::info)? {
+                        spending.spend(process.estimated_size())?;
+                        processes.push(process);
+                    }
                 }
                 Err(Stopped::Exited) => {}
                 Err(Stopped::Budget(error)) => return Err(error),
             }
+            Ok(())
+        };
+
+        if let Some(selected) = selected {
+            for pid in selected {
+                if let Some(info) = Self::info(spending.read(|| pid.info())?)? {
+                    collect(info, &mut spending)?;
+                }
+            }
+        } else {
+            for info in spending
+                .read(ProcessInfo::all)?
+                .map_err(SourceError::ProcessTable)?
+            {
+                collect(info, &mut spending)?;
+            }
+            // A single kern.proc.all is much cheaper here than kern.proc.pid
+            // for every process. Never widen a restricted request to do this.
+            let later: HashMap<_, _> = spending
+                .read(ProcessInfo::all)?
+                .map_err(SourceError::ProcessTable)?
+                .into_iter()
+                .map(|info| (info.pid, info))
+                .collect();
+            processes.retain(|process| {
+                let keep = later
+                    .get(&process.info.pid)
+                    .is_some_and(|after| consistent(&process.info, after));
+                if !keep {
+                    spending.release(process.estimated_size());
+                }
+                keep
+            });
+            processes.sort_by_key(|process| process.info.pid);
         }
 
-        processes.sort_by_key(|process| process.info.pid);
-
         let system = if request.wants_system() {
-            Some(Self::system().map_err(SourceError::System)?)
+            let system = Self::system(&spending)?;
+            spending.spend_system(&system)?;
+            Some(system)
         } else {
             None
         };
+        spending.check()?;
 
         Ok(Snapshot {
             taken,
@@ -438,20 +522,179 @@ impl FixtureSource {
 
 impl ProcessSource for FixtureSource {
     fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
-        let mut processes: Vec<Process> = self
-            .processes
-            .iter()
-            .filter(|process| request.selects(process.info.pid))
-            .cloned()
-            .map(|process| process.limited_to(request))
-            .collect();
-        processes.sort_by_key(|process| process.info.pid);
+        self.snapshot_within(request, Budget::UNLIMITED)
+    }
 
-        Ok(Snapshot {
+    fn snapshot_within(
+        &self,
+        request: &SnapshotRequest,
+        budget: Budget,
+    ) -> Result<Snapshot, SourceError> {
+        let mut spending = Spending::new(budget);
+        let mut processes = Vec::new();
+        for process in &self.processes {
+            spending.check()?;
+            if request.selects(process.info.pid) {
+                let process = process.clone().limited_to(request);
+                spending.spend(process.estimated_size())?;
+                processes.push(process);
+            }
+        }
+        processes.sort_by_key(|process| process.info.pid);
+        let system = self.system.as_ref().filter(|_| request.wants_system());
+        if let Some(system) = system {
+            spending.spend_system(system)?;
+        }
+        let snapshot = Snapshot {
             taken: self.taken,
             uptime: self.uptime,
             processes,
-            system: self.system.clone().filter(|_| request.wants_system()),
-        })
+            system: system.cloned(),
+        };
+        spending.check()?;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use assert_matches::assert_matches;
+    use darwin_proc::{Call, Error, Pid, Protection, Region, ShareMode, Status};
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::{LocalSource, SourceError, Spending, Stopped};
+    use crate::{Budget, Field, testing::process};
+
+    #[rstest]
+    #[case::unchanged(Status::Running, Status::Running, 0, true)]
+    #[case::stopped(Status::Running, Status::Stopped, 0, true)]
+    #[case::reused_within_a_tick(Status::Running, Status::Running, 1, false)]
+    #[case::became_a_zombie(Status::Running, Status::Zombie, 0, false)]
+    #[case::already_a_zombie(Status::Zombie, Status::Zombie, 0, true)]
+    fn only_a_consistent_record_survives_revalidation(
+        #[case] before: Status,
+        #[case] after: Status,
+        #[case] micros: u64,
+        #[case] keep: bool,
+    ) -> Result<(), SourceError> {
+        let mut record = process(10, "worker");
+        record.info.status = before;
+        let mut later = record.info.clone();
+        later.status = after;
+        later.start_time += Duration::from_micros(micros);
+        let spending = Spending::new(Budget::UNLIMITED);
+        assert_eq!(
+            LocalSource::recheck(&record.info, &spending, |_| Ok(later))?,
+            keep
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_recheck_is_not_an_exit() -> Result<(), SourceError> {
+        let info = process(10, "worker").info;
+        let spending = Spending::new(Budget::UNLIMITED);
+        assert!(!LocalSource::recheck(&info, &spending, |pid| Err(
+            Error::Exited { pid }
+        ))?);
+        assert!(!LocalSource::recheck(&info, &spending, |_| Ok(process(
+            11, "worker"
+        )
+        .info))?);
+        assert_matches!(
+            LocalSource::recheck(&info, &spending, |_| Err(Error::Os {
+                call: Call::ProcessTable,
+                source: std::io::ErrorKind::Other.into(),
+            })),
+            Err(SourceError::ProcessTable(Error::Os { .. }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_during_a_selected_read_stops_before_the_next_pid() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let spending = Spending::new(Budget::UNLIMITED.until(until));
+        spending.now.set(Some(now));
+        let info = process(10, "worker").info;
+        let result = LocalSource::recheck(&info, &spending, |pid| {
+            spending.now.set(Some(until));
+            Err(Error::Exited { pid })
+        });
+        assert_matches!(result, Err(SourceError::TimedOut));
+        assert_matches!(
+            spending.read(|| panic!("read another PID")),
+            Err(SourceError::TimedOut)
+        );
+    }
+
+    #[test]
+    fn expiry_during_the_last_region_read_still_times_out() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let spending = Spending::new(Budget::UNLIMITED.until(until));
+        spending.now.set(Some(now));
+        let walk = std::iter::from_fn(|| {
+            spending.now.set(Some(until));
+            None
+        });
+        assert_matches!(
+            LocalSource::collect_regions(Pid::from(10), &spending, walk),
+            Err(Stopped::Budget(SourceError::TimedOut))
+        );
+    }
+
+    #[test]
+    fn only_retained_regions_reduce_the_remaining_allowance() -> Result<(), SourceError> {
+        let region = Region {
+            address: 0,
+            size: 4096,
+            protection: Protection::default(),
+            max_protection: Protection::default(),
+            share_mode: ShareMode::Private,
+            user_tag: 0,
+            resident: 0,
+            private_resident: 0,
+            shared_resident: 0,
+            shared_now_private: 0,
+            swapped_out: 0,
+            dirtied: 0,
+            reference_count: 1,
+            object_id: None,
+            is_submap: false,
+            is_shared: false,
+        };
+        let record = process(10, "worker");
+        let pid = record.info.pid;
+        let limit = record.estimated_size() + size_of::<Region>();
+        let mut spending = Spending::new(Budget::UNLIMITED.bytes(limit));
+        let walk = [
+            Ok(region),
+            Err(Error::Denied {
+                pid,
+                call: Call::Regions,
+            }),
+        ];
+        assert_matches!(
+            LocalSource::collect_regions(pid, &spending, walk.into_iter()),
+            Ok(Field::Denied)
+        );
+        let walk = [Ok(region), Err(Error::Exited { pid })];
+        assert_matches!(
+            LocalSource::collect_regions(pid, &spending, walk.into_iter()),
+            Err(Stopped::Exited)
+        );
+        let regions = LocalSource::collect_regions(pid, &spending, std::iter::once(Ok(region)))
+            .expect("one region fits after both incomplete walks");
+        spending.spend(record.with_regions(regions).estimated_size())?;
+        assert_matches!(
+            LocalSource::collect_regions(pid, &spending, std::iter::once(Ok(region))),
+            Err(Stopped::Budget(SourceError::TooLarge { .. }))
+        );
+        Ok(())
     }
 }

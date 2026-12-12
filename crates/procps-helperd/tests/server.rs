@@ -25,7 +25,7 @@ use procps_core::{
         Message, ProtocolError, ReadMessage, Refusal, Request, Response, VERSION, WriteMessage,
     },
 };
-use procps_helperd::{ServeError, Server, TimeLimits};
+use procps_helperd::{BoundedSource, ServeError, Server, TimeLimits};
 use rstest::rstest;
 
 /// How long a test client waits for a response before the test fails.
@@ -48,7 +48,7 @@ fn empty() -> FixtureSource {
 }
 
 /// Sends `request` to `server` over a socket pair and returns the response.
-fn exchange<S: ProcessSource + Send + Sync + 'static>(
+fn exchange<S: BoundedSource>(
     server: &Server<S>,
     request: &[u8],
 ) -> Result<Response, Box<dyn std::error::Error>> {
@@ -151,8 +151,8 @@ struct Troubled {
     broken: bool,
 }
 
-impl ProcessSource for Troubled {
-    fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+impl BoundedSource for Troubled {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         thread::sleep(self.delay);
 
         if self.broken {
@@ -162,7 +162,7 @@ impl ProcessSource for Troubled {
             }));
         }
 
-        empty().snapshot(request)
+        empty().snapshot_within(request, budget)
     }
 }
 
@@ -199,19 +199,11 @@ struct OverBudget {
     limited: Arc<Mutex<Option<bool>>>,
 }
 
-impl ProcessSource for OverBudget {
-    fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
-        empty().snapshot(request)
-    }
-
-    fn snapshot_within(
-        &self,
-        request: &SnapshotRequest,
-        budget: Budget,
-    ) -> Result<Snapshot, SourceError> {
+impl BoundedSource for OverBudget {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         // The second reading in `Caller::redact` asks for selected processes.
         if request.selected().is_some() {
-            return empty().snapshot(request);
+            return empty().snapshot_within(request, budget);
         }
 
         let response_limit = usize::try_from(Response::LIMIT).unwrap_or(usize::MAX);
@@ -335,14 +327,14 @@ struct Reporting {
     delay: Duration,
 }
 
-impl ProcessSource for Reporting {
-    fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+impl BoundedSource for Reporting {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         if request.selected().is_none() {
             let _ = self.started.lock().map(|started| started.send(()));
             thread::sleep(self.delay);
         }
 
-        empty().snapshot(request)
+        empty().snapshot_within(request, budget)
     }
 }
 
@@ -398,4 +390,68 @@ fn empty_snapshot() -> Snapshot {
         processes: Vec::new(),
         system: None,
     }
+}
+
+struct Revalidating {
+    source: FixtureSource,
+    budgets: mpsc::Sender<Budget>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl BoundedSource for Revalidating {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
+        self.budgets
+            .send(budget)
+            .expect("test receives both budgets");
+        if request.selected().is_some() {
+            // Simulate a kernel read blocked beyond the deadline. The test
+            // releases it only after checking that the worker is still busy.
+            let _ = self
+                .release
+                .lock()
+                .expect("release lock")
+                .recv_timeout(PATIENCE);
+        }
+        self.source.snapshot_within(request, budget)
+    }
+}
+
+#[test]
+fn a_timeout_during_revalidation_refuses_the_whole_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let me = Pid::current().info()?.credentials.euid.as_raw();
+    let (budgets, received) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let source = Revalidating {
+        release: Mutex::new(wait),
+        source: FixtureSource::new(
+            SystemTime::UNIX_EPOCH,
+            Duration::ZERO,
+            vec![process(10, me)?, process(20, me + 1)?],
+        ),
+        budgets,
+    };
+    let limits = TimeLimits {
+        snapshot: Duration::from_millis(250),
+        ..TimeLimits::default()
+    };
+    let server = Server::new(source, limits).with_workers(NonZeroUsize::MIN);
+    let request = frame(&Request::Snapshot(
+        SnapshotRequest::default().with(FieldGroup::Environment),
+    ))?;
+    let timed_out = exchange(&server, &request)?;
+    let queued = exchange(&server, &request)?;
+    release.send(())?;
+    assert_eq!(
+        (timed_out, queued),
+        (
+            Response::Refused(Refusal::TimedOut),
+            Response::Refused(Refusal::Busy)
+        )
+    );
+    let first = received.try_recv()?;
+    let second = received.try_recv()?;
+    assert_eq!(first.bytes(0), second.bytes(0));
+    assert_ne!(first, second);
+    Ok(())
 }

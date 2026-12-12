@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use darwin_proc::{Gid, ProcessInfo, Uid};
 
-use darwin_proc::{Gid, Pid, ProcessInfo, Uid};
-
-use crate::{Field, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError, Usage};
+use crate::{
+    Budget, Field, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError, Usage,
+    budget::Spending, source::same_process,
+};
 
 /// The effective user and group IDs of the process that sent a request to the
 /// helper, as `getpeereid` reports them.
@@ -114,8 +115,8 @@ impl Caller {
     /// The source read each process's credentials before its private values,
     /// and the process could have executed a set-user-ID program, or exited
     /// and had its process ID reused, in between. Unless the caller is root,
-    /// this method therefore reads the identities again from `source`, and
-    /// passes on a process's private values only if the caller may read the
+    /// this method therefore rechecks identities with private values to
+    /// disclose, and passes them on only if the caller may read the
     /// process at both readings and its start time is the same.
     ///
     /// ```
@@ -142,62 +143,123 @@ impl Caller {
         snapshot: Snapshot,
         source: &impl ProcessSource,
     ) -> Result<Snapshot, SourceError> {
+        self.redact_within(snapshot, Budget::UNLIMITED, |request, _| {
+            source.snapshot(request)
+        })
+    }
+
+    /// As [`Self::redact`], but the second reading must share the first
+    /// reading's deadline and memory allowance. Only processes with private
+    /// values that the caller might receive need checking.
+    ///
+    /// ```
+    /// use darwin_proc::{Gid, Pid, Uid};
+    /// use procps_core::{Budget, LocalSource, ProcessSource, SnapshotRequest, helper::Caller};
+    ///
+    /// let caller = Caller::new(Uid::from(501), Gid::from(20));
+    /// let request = SnapshotRequest::default().for_processes([Pid::current()]);
+    /// let budget = Budget::UNLIMITED.bytes(1 << 20);
+    /// let first = LocalSource.snapshot_within(&request, budget)?;
+    /// let result = caller.redact_within(first, budget, |request, remaining| {
+    ///     LocalSource.snapshot_within(request, remaining)
+    /// })?;
+    /// assert_eq!(result.processes.len(), 1);
+    /// # Ok::<(), procps_core::SourceError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SourceError`] on a failed read or exhausted budget. No
+    /// partially checked snapshot is returned.
+    pub fn redact_within(
+        self,
+        mut snapshot: Snapshot,
+        budget: Budget,
+        read: impl FnOnce(&SnapshotRequest, Budget) -> Result<Snapshot, SourceError>,
+    ) -> Result<Snapshot, SourceError> {
+        let remaining = budget.remaining_after(&snapshot)?;
         if self.is_root() {
             return Ok(snapshot);
         }
 
-        let readable = snapshot
+        let spending = Spending::new(remaining);
+        let mut readable = snapshot
             .processes
             .iter()
-            .map(|process| &process.info)
-            .filter(|info| self.may_read_private(info))
-            .map(|info| info.pid);
-        let later: HashMap<Pid, ProcessInfo> = source
-            .snapshot(&SnapshotRequest::default().for_processes(readable))?
-            .processes
-            .into_iter()
-            .map(|process| (process.info.pid, process.info))
-            .collect();
+            .filter(|process| self.may_read_private(&process.info) && has_private(process))
+            .map(|process| process.info.pid)
+            .peekable();
+        let later = if readable.peek().is_some() {
+            let request = SnapshotRequest::default().for_processes(readable);
+            let later = spending.read(|| read(&request, remaining))??;
+            remaining.remaining_after(&later)?;
+            later.processes
+        } else {
+            Vec::new()
+        };
 
-        Ok(Snapshot {
-            processes: snapshot
-                .processes
-                .into_iter()
-                .map(|process| {
-                    let unchanged = later.get(&process.info.pid).is_some_and(|after| {
-                        after.start_time == process.info.start_time
-                            && self.may_read_private(&process.info)
-                            && self.may_read_private(after)
-                    });
-
-                    if unchanged {
-                        process
-                    } else {
-                        withhold(process)
-                    }
-                })
-                .collect(),
-            ..snapshot
-        })
+        for process in &mut snapshot.processes {
+            spending.check()?;
+            let allowed = self.may_read_private(&process.info)
+                && (!has_private(process)
+                    || later
+                        .binary_search_by_key(&process.info.pid, |record| record.info.pid)
+                        .is_ok_and(|index| {
+                            let after = &later[index].info;
+                            same_process(&process.info, after) && self.may_read_private(after)
+                        }));
+            if !allowed {
+                withhold(process);
+            }
+        }
+        spending.check()?;
+        Ok(snapshot)
     }
 }
 
-/// `process` with its private values replaced by [`Field::Denied`].
-fn withhold(process: Process) -> Process {
-    Process {
-        environment: denied(process.environment),
-        usage: process.usage.map(|usage| Usage {
-            counters: Field::Denied,
-            ..usage
-        }),
-        regions: denied(process.regions),
-        file_descriptors: denied(process.file_descriptors),
-        working_directory: denied(process.working_directory),
-        ..process
-    }
+fn has_private(process: &Process) -> bool {
+    matches!(process.environment, Some(Field::Available(_)))
+        || matches!(process.working_directory, Some(Field::Available(_)))
+        || matches!(process.regions, Some(Field::Available(_)))
+        || matches!(process.file_descriptors, Some(Field::Available(_)))
+        || process
+            .usage
+            .is_some_and(|usage| matches!(usage.counters, Field::Available(_)))
 }
 
-/// [`Field::Denied`] for a group that the request asked for.
-fn denied<T>(group: Option<Field<T>>) -> Option<Field<T>> {
-    group.map(|_| Field::Denied)
+/// Destructure exhaustively so a new field requires a disclosure decision.
+fn withhold(process: &mut Process) {
+    let Process {
+        info: _,
+        executable: _,
+        session: _,
+        arguments: _,
+        environment,
+        usage,
+        task_memory: _,
+        threads: _,
+        region_totals: _,
+        regions,
+        file_descriptors,
+        file_descriptor_count: _,
+        working_directory,
+    } = process;
+    if let Some(Usage {
+        task: _,
+        resources: _,
+        counters,
+    }) = usage
+    {
+        *counters = Field::Denied;
+    }
+    deny(environment);
+    deny(regions);
+    deny(file_descriptors);
+    deny(working_directory);
+}
+
+fn deny<T>(group: &mut Option<Field<T>>) {
+    if let Some(value) = group {
+        *value = Field::Denied;
+    }
 }

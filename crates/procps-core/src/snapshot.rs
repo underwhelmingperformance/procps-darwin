@@ -243,8 +243,7 @@ impl Process {
         }
     }
 
-    /// An estimate of the memory that this process's values use. It leaves out
-    /// the memory regions, which the source counts as it reads them.
+    /// An estimate of the memory that this process's retained values use.
     pub(crate) fn estimated_size(&self) -> usize {
         /// The memory that `strings` use.
         fn strings(strings: Option<&Field<Vec<OsString>>>) -> usize {
@@ -277,11 +276,13 @@ impl Process {
 
         size_of::<Self>()
             + self.info.comm.len()
+            + size_of_val(self.info.credentials.groups.as_slice())
             + path(Some(&self.executable))
             + strings(self.arguments.as_ref())
             + strings(self.environment.as_ref())
             + list(self.threads.as_ref())
             + thread_names
+            + list(self.regions.as_ref())
             + list(self.file_descriptors.as_ref())
             + path(self.working_directory.as_ref())
     }
