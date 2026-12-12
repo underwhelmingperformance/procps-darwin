@@ -1,0 +1,29 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+
+  // The org-wide configuration from underwhelmingperformance/.github is
+  // applied as self-hosted defaults to every repository, and this file is
+  // merged on top of it. Only procps-darwin-specific additions belong here.
+
+  packageRules: [
+    // The cache's trust rules accept the cupboard publishing workflow at
+    // a `v*` tag, so its reference in `ci.yml` cannot be a commit hash:
+    // pinning it stops the workflow matching those rules, and the
+    // publication jobs then fail to sign in. Cupboard only ships
+    // prerelease 0.x tags for now, so without `ignoreUnstable: false`
+    // Renovate would also treat them as unstable and never propose an
+    // update to a newer tag.
+    {
+      matchManagers: ["github-actions"],
+      matchPackageNames: ["underwhelmingperformance/cupboard"],
+      ignoreUnstable: false,
+      pinDigests: false,
+    },
+  ],
+}
