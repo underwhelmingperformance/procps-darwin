@@ -161,7 +161,7 @@ pub(crate) fn character(value: u8, width: usize, right: bool) -> Vec<u8> {
 }
 
 /// A number in a column, cut with `+` if it is too wide (`make_num`).
-pub(crate) fn number(value: i64, width: usize, right: bool) -> Vec<u8> {
+pub(crate) fn number(value: impl ToString + Copy, width: usize, right: bool) -> Vec<u8> {
     justify(
         &cut(value.to_string().as_bytes(), width, SMLBUFSIZ),
         width,
