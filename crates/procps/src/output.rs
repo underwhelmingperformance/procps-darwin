@@ -140,6 +140,15 @@ impl<F: AsFd> Stream<F> {
         self.write_buffered(self.buffer.len())?;
         let (direct, remainder) = rest.split_at(rest.len() - rest.len() % capacity);
         self.write_through(direct)?;
+
+        if self.buffering == Buffering::Line
+            && let Some(end) = remainder.iter().rposition(|&byte| byte == b'\n')
+        {
+            self.write_through(&remainder[..=end])?;
+            self.buffer.extend_from_slice(&remainder[end + 1..]);
+            return Ok(());
+        }
+
         self.buffer.extend_from_slice(remainder);
 
         Ok(())
@@ -556,6 +565,8 @@ mod tests {
     // exactly stays buffered, and a newline in a call that fits writes the
     // buffer.
     #[rstest]
+    #[case::oversized_line(vec![[vec![b'x'; 1024], vec![b'\n']].concat()], vec![1025])]
+    #[case::partial_then_long(vec![vec![b'a'; 5], [vec![b'x'; 2048], b"\ny".to_vec()].concat()], vec![0, 2054])]
     #[case::fills_the_buffer(vec![vec![b'x'; 1024]], vec![0])]
     #[case::then_one_more(vec![vec![b'x'; 1024], b"y".to_vec()], vec![0, 1024])]
     #[case::newline(vec![b"ab".to_vec(), b"c\nd".to_vec()], vec![0, 4])]
