@@ -468,6 +468,7 @@ dependencies = [
  "pretty_assertions",
  "procps-core",
  "procps-harness",
+ "procps-test-child",
  "rstest",
  "rustix",
  "tempfile",
@@ -528,6 +529,21 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "procps-test-child"
+version = "0.1.0"
+dependencies = [
+ "assert_matches",
+ "clap",
+ "darwin-proc",
+ "nix",
+ "pretty_assertions",
+ "rstest",
+ "rustix",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

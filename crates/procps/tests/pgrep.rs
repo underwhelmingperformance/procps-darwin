@@ -7,12 +7,12 @@
 //!
 //! The reference harness compares the tools with procps-ng, but its fixtures
 //! cannot set the arguments, process group, session or terminal of a process.
-//! Each child is this test binary, running the ignored test `child` or
-//! `session_leader` with a marker that no other process has. Each test selects
-//! by the marker, or by a process group, session or terminal that only its
-//! children have. The age test also selects launchd by its pid. The tests can
-//! therefore run in parallel with each other and alongside other processes on
-//! the system. The environment and age tests, and the process group test for
+//! Ordinary children run `procps-test-child`. Session and sandbox scenarios
+//! run ignored tests in this binary. Each child has a unique marker. Tests
+//! select by the marker, or by a process group, session or terminal that only
+//! its children have. The age test also selects launchd by its pid. The tests
+//! can therefore run in parallel with each other and alongside other processes
+//! on the system. The environment and age tests, and the process group test for
 //! `-P`, also run a query that must select no process. The process group,
 //! session and start-order tests check that a query selects some of their
 //! children and leaves out the others.
@@ -20,10 +20,11 @@
 use std::{
     ffi::OsStr,
     fmt::Write as _,
-    io::{self, BufRead, BufReader, Read, Write},
-    os::{
-        fd::AsFd,
-        unix::process::{CommandExt, ExitStatusExt},
+    io::{self, BufRead, BufReader, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::UnixDatagram,
+        process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
@@ -34,15 +35,13 @@ use std::{
 use assert_matches::assert_matches;
 use darwin_proc::{Call, Host, Pid};
 use pretty_assertions::assert_eq;
+use procps_test_child::{Failure, FixtureReport, ReadyChild, StartError, start_fixture};
 use rstest::rstest;
 
 /// The variable that makes the ignored tests run as children. In a child, the
 /// variable's value is the child's marker. Without the variable, the ignored
 /// tests return at once.
 const MARKER: &str = "PROCPS_DARWIN_TEST_CHILD";
-
-/// The start of the line that a child writes once it is ready.
-const READY: &str = "procps-darwin child ready:";
 
 /// How long a child has to report that it is ready, enough for a heavily loaded
 /// machine.
@@ -133,6 +132,33 @@ fn a_test_process_runs_the_test_binary_with_a_marker_of_the_run(
     );
 }
 
+/// A child for ordinary queries. The session and signalling tests also check
+/// the identity of the libtest executable, so they use [`Child`] instead.
+struct MarkedChild {
+    running: ReadyChild,
+    marker: String,
+}
+
+impl MarkedChild {
+    fn start(group: Option<i32>) -> Result<Self, StartError> {
+        let marker = unique_marker();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_procps-test-child"));
+        if let Some(group) = group {
+            command.process_group(group);
+        }
+        let running = ReadyChild::start(command.env(MARKER, &marker).arg(&marker))?;
+        Ok(Self { running, marker })
+    }
+
+    fn pid(&self) -> Pid {
+        self.running.pid()
+    }
+
+    fn pattern(&self) -> String {
+        pattern_for(&self.marker)
+    }
+}
+
 /// What a child process runs.
 #[derive(Clone, Copy, Debug)]
 enum Role {
@@ -169,22 +195,10 @@ impl Role {
 enum ChildError {
     #[error("cannot start the child or read its output")]
     Io(#[from] io::Error),
-    #[error("the child has no pipe for its standard output or standard error")]
+    #[error(transparent)]
+    Start(#[from] StartError),
+    #[error("the child has no pipe for its standard output")]
     NoPipe,
-    #[error(
-        "the child exited before it was ready; its standard output was {stdout:?}, and its \
-         standard error was {stderr:?}"
-    )]
-    ExitedBeforeReady { stdout: String, stderr: String },
-    #[error(
-        "the child was not ready within {after:?}, so the test killed it; its standard output \
-         was {stdout:?}, and its standard error was {stderr:?}"
-    )]
-    NotReadyInTime {
-        after: Duration,
-        stdout: String,
-        stderr: String,
-    },
     #[error("the child did not end within {after:?}")]
     DidNotEnd { after: Duration },
 }
@@ -196,8 +210,7 @@ struct Child {
     /// Kept open, so that the child never writes to a closed pipe.
     stdout: BufReader<ChildStdout>,
     marker: String,
-    /// What the child wrote after [`READY`].
-    report: String,
+    report: FixtureReport,
 }
 
 impl Child {
@@ -220,49 +233,25 @@ impl Child {
         command
             .args(["--ignored", "--exact", "--quiet", role.test(), &marker])
             .env(MARKER, &marker)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdin(Stdio::piped());
         configure(&mut command);
 
-        let mut process = command.spawn()?;
-        let (Some(stdout), Some(mut stderr)) = (process.stdout.take(), process.stderr.take())
-        else {
+        let (mut process, report) = start_fixture(&mut command, limit)?;
+        let Some(stdout) = process.stdout.take() else {
             let _ = process.kill();
             let _ = process.wait();
             return Err(ChildError::NoPipe);
         };
-        let mut child = Self {
+        let child = Self {
             process,
             stdout: BufReader::new(stdout),
             marker,
-            report: String::new(),
+            report,
         };
-
-        let ready = ready_report(&mut child.stdout, Instant::now() + limit)?;
-
-        if let Ready::Report(report) = ready {
-            child.report = report;
-            return Ok(child);
+        if matches!(role, Role::Plain) {
+            assert_eq!(child.report, FixtureReport::Plain);
         }
-
-        // A child that is still running keeps its standard error open.
-        let _ = child.process.kill();
-        child.process.wait()?;
-        let mut text = String::new();
-        stderr.read_to_string(&mut text)?;
-
-        Err(match ready {
-            Ready::TimedOut(stdout) => ChildError::NotReadyInTime {
-                after: limit,
-                stdout,
-                stderr: text,
-            },
-            Ready::Exited(stdout) | Ready::Report(stdout) => ChildError::ExitedBeforeReady {
-                stdout,
-                stderr: text,
-            },
-        })
+        Ok(child)
     }
 
     /// Waits at most `limit` for the child to end, and returns how it ended.
@@ -327,121 +316,6 @@ impl Drop for Child {
     }
 }
 
-/// What a child wrote before it was ready, exited or ran out of time.
-#[derive(Debug, PartialEq, Eq)]
-enum Ready {
-    /// The text after [`READY`].
-    Report(String),
-    /// The child closed its standard output before it was ready, after writing
-    /// this.
-    Exited(String),
-    /// The deadline passed before the child was ready, after it had written
-    /// this.
-    TimedOut(String),
-}
-
-/// What the child wrote on the line that starts with [`READY`], if it writes
-/// the line before `deadline`. libtest writes its own lines first. Once the
-/// deadline has passed, the read returns what it has read, even if more output
-/// is available, so a child cannot make it run past the deadline.
-fn ready_report<R: Read + AsFd>(stdout: &mut BufReader<R>, deadline: Instant) -> io::Result<Ready> {
-    let mut written = Vec::new();
-    let mut start = 0;
-
-    loop {
-        if stdout.buffer().is_empty() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let wait = rustix::event::Timespec::try_from(left).map_err(io::Error::other)?;
-            let mut ready = [rustix::event::PollFd::new(
-                stdout.get_ref(),
-                rustix::event::PollFlags::IN,
-            )];
-
-            if rustix::event::poll(&mut ready, Some(&wait))? == 0 {
-                return Ok(Ready::TimedOut(
-                    String::from_utf8_lossy(&written).into_owned(),
-                ));
-            }
-        }
-
-        let available = stdout.fill_buf()?;
-
-        if available.is_empty() {
-            return Ok(Ready::Exited(
-                String::from_utf8_lossy(&written).into_owned(),
-            ));
-        }
-
-        if let Some(end) = available.iter().position(|&byte| byte == b'\n') {
-            written.extend_from_slice(&available[..=end]);
-            stdout.consume(end + 1);
-            let line = String::from_utf8_lossy(&written[start..]).into_owned();
-            start = written.len();
-
-            if let Some(report) = line.trim_end().strip_prefix(READY) {
-                return Ok(Ready::Report(report.trim_start().to_owned()));
-            }
-        } else {
-            let length = available.len();
-            written.extend_from_slice(available);
-            stdout.consume(length);
-        }
-
-        if Instant::now() >= deadline {
-            return Ok(Ready::TimedOut(
-                String::from_utf8_lossy(&written).into_owned(),
-            ));
-        }
-    }
-}
-
-// A deadline that has passed returns what has arrived. A later deadline is
-// never reached, because each case ends before it.
-#[rstest]
-#[case::report(
-    b"running 1 test\nprocps-darwin child ready: x\n",
-    true,
-    false,
-    Ready::Report("x".to_owned())
-)]
-#[case::other_lines(
-    b"running 1 test\n",
-    true,
-    true,
-    Ready::TimedOut("running 1 test\n".to_owned())
-)]
-#[case::partial_line(b"procps-dar", true, true, Ready::TimedOut("procps-dar".to_owned()))]
-#[case::closed(b"running 1 test\n", false, false, Ready::Exited("running 1 test\n".to_owned()))]
-#[case::more_lines_after_the_deadline(
-    b"running 1 test\nrunning 1 test\nrunning 1 test\n",
-    true,
-    true,
-    Ready::TimedOut("running 1 test\n".to_owned())
-)]
-fn a_child_is_ready_only_if_it_reports_before_the_deadline(
-    #[case] written: &[u8],
-    #[case] stays_open: bool,
-    #[case] deadline_passed: bool,
-    #[case] expected: Ready,
-) -> io::Result<()> {
-    let (reader, mut writer) = io::pipe()?;
-    writer.write_all(written)?;
-    let open = stays_open.then_some(writer);
-    let deadline = if deadline_passed {
-        Instant::now()
-    } else {
-        Instant::now() + Duration::from_secs(60)
-    };
-
-    assert_eq!(
-        ready_report(&mut BufReader::with_capacity(16, reader), deadline)?,
-        expected
-    );
-
-    drop(open);
-    Ok(())
-}
-
 #[test]
 fn a_child_that_exits_or_stays_silent_is_not_ready() {
     assert_matches!(
@@ -450,11 +324,14 @@ fn a_child_that_exits_or_stays_silent_is_not_ready() {
             Child::start_within(Role::Silent, |_| {}, Duration::ZERO).map(drop),
         ),
         (
-            Err(ChildError::ExitedBeforeReady { .. }),
-            Err(ChildError::NotReadyInTime {
-                after: Duration::ZERO,
+            Err(ChildError::Start(StartError::NotReady {
+                cause: Failure::Exited,
                 ..
-            }),
+            })),
+            Err(ChildError::Start(StartError::NotReady {
+                cause: Failure::TimedOut,
+                ..
+            })),
         )
     );
 }
@@ -474,10 +351,8 @@ fn a_child_that_does_not_end_in_time_is_an_error() -> Result<(), ChildError> {
 }
 
 /// Reports that a child is ready, then waits until its standard input closes.
-fn serve(report: &str) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{READY} {report}")?;
-    stdout.flush()?;
+fn serve(report: &FixtureReport) -> io::Result<()> {
+    report.notify()?;
 
     io::copy(&mut io::stdin().lock(), &mut io::sink())?;
 
@@ -492,7 +367,7 @@ fn child() -> io::Result<()> {
         return Ok(());
     }
 
-    serve("")
+    serve(&FixtureReport::Plain)
 }
 
 /// Runs as a child that never reports that it is ready.
@@ -538,7 +413,10 @@ fn session_leader() -> Result<(), Box<dyn std::error::Error>> {
         command.process_group(0);
     })?;
 
-    Ok(serve(&format!("{} {}", name.to_str()?, member.pid()?))?)
+    Ok(serve(&FixtureReport::Session {
+        terminal: name.to_str()?.to_owned(),
+        member: member.pid()?,
+    })?)
 }
 
 /// The standard output, standard error and exit status of a tool.
@@ -583,9 +461,9 @@ fn selected(pids: &[Pid]) -> Outcome {
 
 #[test]
 fn a_child_is_selected_and_listed_by_its_command_line() -> Result<(), Box<dyn std::error::Error>> {
-    let child = Child::new()?;
-    let pid = child.pid()?;
-    let program = std::env::current_exe()?;
+    let child = MarkedChild::start(None)?;
+    let pid = child.pid();
+    let program = env!("CARGO_BIN_EXE_procps-test-child");
     let suffix = &child.marker[1..];
 
     assert_eq!(
@@ -597,11 +475,7 @@ fn a_child_is_selected_and_listed_by_its_command_line() -> Result<(), Box<dyn st
         (
             selected(&[pid]),
             (
-                format!(
-                    "{pid} {} --ignored --exact --quiet child {}\n",
-                    program.display(),
-                    child.marker
-                ),
+                format!("{pid} {program} {}\n", child.marker),
                 String::new(),
                 Some(0)
             ),
@@ -614,7 +488,7 @@ fn a_child_is_selected_and_listed_by_its_command_line() -> Result<(), Box<dyn st
 
 #[test]
 fn a_child_is_selected_by_its_environment() -> Result<(), Box<dyn std::error::Error>> {
-    let child = Child::new()?;
+    let child = MarkedChild::start(None)?;
     let parent = std::process::id().to_string();
     let entry = format!("{MARKER}={}", child.marker);
     let other = format!("{MARKER}=other");
@@ -625,7 +499,7 @@ fn a_child_is_selected_by_its_environment() -> Result<(), Box<dyn std::error::Er
             pgrep(&["--env", &other, "-P", &parent])?,
             pgrep(&["--env", &entry, "-P", "1"])?,
         ),
-        (selected(&[child.pid()?]), selected(&[]), selected(&[]))
+        (selected(&[child.pid()]), selected(&[]), selected(&[]))
     );
 
     Ok(())
@@ -636,14 +510,10 @@ fn a_child_is_selected_by_its_environment() -> Result<(), Box<dyn std::error::Er
 #[test]
 fn children_are_selected_by_their_process_group_and_parent()
 -> Result<(), Box<dyn std::error::Error>> {
-    let leader = Child::start(Role::Plain, |command| {
-        command.process_group(0);
-    })?;
-    let group = leader.pid()?;
-    let member = Child::start(Role::Plain, |command| {
-        command.process_group(group.as_raw());
-    })?;
-    let other = Child::new()?;
+    let leader = MarkedChild::start(Some(0))?;
+    let group = leader.pid();
+    let member = MarkedChild::start(Some(group.as_raw()))?;
+    let other = MarkedChild::start(None)?;
     let all = format!(
         "{}|{}|{}",
         leader.pattern(),
@@ -659,8 +529,8 @@ fn children_are_selected_by_their_process_group_and_parent()
             pgrep(&["-P", "1", "-f", &all])?,
         ),
         (
-            selected(&[group, member.pid()?]),
-            selected(&[group, member.pid()?, other.pid()?]),
+            selected(&[group, member.pid()]),
+            selected(&[group, member.pid(), other.pid()]),
             selected(&[])
         )
     );
@@ -671,15 +541,10 @@ fn children_are_selected_by_their_process_group_and_parent()
 /// The name of the terminal of the session that `leader` leads, without
 /// `/dev/`, and the pid of the session's member.
 fn session_of(leader: &Child) -> Result<(&str, Pid), Box<dyn std::error::Error>> {
-    let (terminal, member) = leader
-        .report
-        .split_once(' ')
-        .ok_or("the session leader did not report its member")?;
-
-    Ok((
-        terminal.trim_start_matches("/dev/"),
-        Pid::from(member.parse::<i32>()?),
-    ))
+    let FixtureReport::Session { terminal, member } = &leader.report else {
+        return Err("the session leader did not report its member".into());
+    };
+    Ok((terminal.trim_start_matches("/dev/"), *member))
 }
 
 // The leader and its member are the only processes in their new session and on
@@ -736,12 +601,12 @@ fn the_leader_and_member_of_a_session_are_test_processes() -> Result<(), Box<dyn
 // test starts another.
 #[test]
 fn the_newest_and_oldest_children_are_selected() -> Result<(), Box<dyn std::error::Error>> {
-    let mut first = Child::new()?;
-    let mut second = Child::new()?;
+    let mut first = MarkedChild::start(None)?;
+    let mut second = MarkedChild::start(None)?;
 
-    while second.pid()? < first.pid()? {
+    while second.pid() < first.pid() {
         first = second;
-        second = Child::new()?;
+        second = MarkedChild::start(None)?;
     }
 
     let pattern = format!("{}|{}", first.pattern(), second.pattern());
@@ -751,7 +616,7 @@ fn the_newest_and_oldest_children_are_selected() -> Result<(), Box<dyn std::erro
             pgrep(&["-f", "-o", &pattern])?,
             pgrep(&["-f", "-n", &pattern])?,
         ),
-        (selected(&[first.pid()?]), selected(&[second.pid()?]))
+        (selected(&[first.pid()]), selected(&[second.pid()]))
     );
 
     Ok(())
@@ -806,10 +671,15 @@ const NIX_BUILD: &str = "PROCPS_DARWIN_TEST_NIX_BUILD";
 
 /// A `sandbox-exec` profile that lets a process signal only the processes in
 /// its own sandbox, as [`SIGNALS_STAY_IN_THE_SANDBOX`] does, and that also
-/// denies network access, which the tests do not use. macOS refuses to apply
-/// [`SIGNALS_STAY_IN_THE_SANDBOX`] under this profile.
-const SIGNALS_STAY_IN_THE_OUTER_SANDBOX: &str = "(version 1) (allow default) (deny signal) (allow \
-                                                 signal (target same-sandbox)) (deny network*)";
+/// denies network access except for notification sockets in this scenario's
+/// private directory. macOS refuses to apply [`SIGNALS_STAY_IN_THE_SANDBOX`]
+/// under this profile.
+const SIGNALS_STAY_IN_THE_OUTER_SANDBOX: &str = r#"(version 1)
+(allow default)
+(deny signal)
+(allow signal (target same-sandbox))
+(deny network*)
+(allow network-bind network-inbound network-outbound (subpath (param "TEST_DIR")))"#;
 
 /// The variable that tells [`pkill_signals_a_child`] what confines its signals.
 const CONFINEMENT: &str = "PROCPS_DARWIN_TEST_CONFINEMENT";
@@ -1313,6 +1183,8 @@ const SCENARIO: &str = "PROCPS_DARWIN_TEST_SCENARIO";
 /// What [`run_scenario`] checks, inside the sandbox that the test applies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scenario {
+    /// Only the scenario's notification directory permits Unix datagrams.
+    Notifications,
     /// [`confined_pkill_test`] takes the fallback, and the check passes.
     Fallback,
     /// The check passes although the sandbox contains an orphaned child of
@@ -1331,7 +1203,8 @@ enum Scenario {
 }
 
 impl Scenario {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
+        Self::Notifications,
         Self::Fallback,
         Self::FallbackWithAnOrphan,
         Self::FallbackWithADecoy,
@@ -1342,6 +1215,7 @@ impl Scenario {
 
     const fn name(self) -> &'static str {
         match self {
+            Self::Notifications => "notifications",
             Self::Fallback => "fallback",
             Self::FallbackWithAnOrphan => "fallback-with-an-orphan",
             Self::FallbackWithADecoy => "fallback-with-a-decoy",
@@ -1374,8 +1248,10 @@ impl std::str::FromStr for Scenario {
 // sandbox of its own, so the scenarios cannot signal each other's processes
 // either. macOS refuses to apply `SIGNALS_STAY_IN_THE_SANDBOX` under
 // `SIGNALS_STAY_IN_THE_OUTER_SANDBOX`, so the fallback scenarios take the
-// fallback, and their decoy and orphan are in the outer sandbox. The other
-// scenarios run `pkill_signals_a_child` under `SIGNALS_STAY_IN_THE_SANDBOX`.
+// fallback, and their decoy and orphan are in the outer sandbox. The
+// notification scenario checks this refusal and the scope of the network
+// exception. The remaining scenarios run `pkill_signals_a_child` under
+// `SIGNALS_STAY_IN_THE_SANDBOX`.
 //
 // In a Nix build, the test binary already runs in Nix's sandbox, and macOS
 // refuses to apply either profile there. When `nix/checks.nix` has set
@@ -1383,6 +1259,7 @@ impl std::str::FromStr for Scenario {
 // run, and passes. The scenarios therefore run only outside Nix, for example in
 // `just test`. Elsewhere, a refusal fails the test.
 #[rstest]
+#[case::notifications(SIGNALS_STAY_IN_THE_OUTER_SANDBOX, Scenario::Notifications)]
 #[case::fallback(SIGNALS_STAY_IN_THE_OUTER_SANDBOX, Scenario::Fallback)]
 #[case::fallback_with_an_orphan(SIGNALS_STAY_IN_THE_OUTER_SANDBOX, Scenario::FallbackWithAnOrphan)]
 #[case::fallback_with_a_decoy(SIGNALS_STAY_IN_THE_OUTER_SANDBOX, Scenario::FallbackWithADecoy)]
@@ -1393,7 +1270,26 @@ fn a_scenario_in_a_sandbox_passes(
     #[case] profile: &str,
     #[case] scenario: Scenario,
 ) -> io::Result<()> {
-    let output = Command::new("/usr/bin/sandbox-exec")
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    let directory;
+    if profile == SIGNALS_STAY_IN_THE_OUTER_SANDBOX {
+        directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = directory.path().canonicalize()?;
+        // Each fixture binds its own private socket below this directory.
+        let mut parameter = std::ffi::OsString::from("TEST_DIR=");
+        parameter.push(&path);
+        command.arg("-D").arg(parameter).env("TMPDIR", &path);
+    }
+    let unrelated;
+    let _listener;
+    if scenario == Scenario::Notifications {
+        unrelated = tempfile::tempdir()?;
+        _listener = UnixDatagram::bind(unrelated.path().join("listener"))?;
+        command.env("UNRELATED_DIR", unrelated.path());
+    }
+    let output = command
         .args(["-p", profile])
         .arg(std::env::current_exe()?)
         .args(["--ignored", "--exact", "--quiet", "run_scenario"])
@@ -1429,6 +1325,27 @@ fn run_scenario() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     match name.parse()? {
+        Scenario::Notifications => {
+            let dir = std::env::temp_dir();
+            assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+            let _child = Child::new()?;
+            let other =
+                PathBuf::from(std::env::var_os("UNRELATED_DIR").ok_or("no unrelated directory")?);
+            assert_matches!(
+                UnixDatagram::bind(other.join("n")),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            );
+            assert_matches!(
+                UnixDatagram::unbound()?.send_to(b"READY=1", other.join("listener")),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            );
+            let nested = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", SIGNALS_STAY_IN_THE_SANDBOX])
+                .arg(std::env::current_exe()?)
+                .args(["--exact", Role::Absent.test()])
+                .output()?;
+            assert!(refused(&nested), "{nested:?}");
+        }
         Scenario::Fallback => {
             assert_matches!(
                 confined_pkill_test(SIGNALS_STAY_IN_THE_SANDBOX),
@@ -1495,13 +1412,18 @@ impl Orphan {
     /// Starts a child in `role`, which leaves the orphan.
     fn leave(role: Role) -> Result<Self, Box<dyn std::error::Error>> {
         let mut parent = Child::start(role, |_| {})?;
-        let pid = Pid::from(parent.report.parse::<i32>()?);
+        let FixtureReport::Orphan(pid) = parent.report else {
+            return Err("the parent did not report its orphan".into());
+        };
         // `wait` closes the standard input of the child that it waits for.
         let input = parent
             .process
             .stdin
             .take()
             .ok_or("the orphan's parent has no pipe for its standard input")?;
+        // The parent stays alive until we have accepted its notification.
+        // Otherwise its exit could win the race with the readiness datagram.
+        parent.process.kill()?;
         parent.wait_for_end(END_LIMIT)?;
 
         Ok(Self { pid, _input: input })
@@ -1509,38 +1431,26 @@ impl Orphan {
 }
 
 /// Starts [`child`] with `marker` and with this process's standard input,
-/// reports the child's pid once the child is ready, and returns without
-/// waiting for the child.
+/// then reports its pid once the child is ready. [`Orphan::leave`] ends this
+/// process but keeps the child's standard input open.
 fn leave_a_child(marker: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let mut orphan = Command::new(std::env::current_exe()?)
-        .args([
-            "--ignored",
-            "--exact",
-            "--quiet",
-            Role::Plain.test(),
-            marker,
-        ])
-        .env(MARKER, marker)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdout = orphan
-        .stdout
-        .take()
-        .ok_or("the orphan has no pipe for its standard output")?;
-    let ready = ready_report(&mut BufReader::new(stdout), Instant::now() + READY_LIMIT)?;
-
-    if !matches!(ready, Ready::Report(_)) {
-        let _ = orphan.kill();
-        return Err(format!("the orphan was not ready: {ready:?}").into());
-    }
-
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{READY} {}", orphan.id())?;
-    stdout.flush()?;
-
-    Ok(())
+    let (orphan, report) = start_fixture(
+        Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "--quiet",
+                Role::Plain.test(),
+                marker,
+            ])
+            .env(MARKER, marker)
+            .stdin(Stdio::inherit()),
+        READY_LIMIT,
+    )?;
+    assert_eq!(report, FixtureReport::Plain);
+    Ok(serve(&FixtureReport::Orphan(Pid::from(i32::try_from(
+        orphan.id(),
+    )?)))?)
 }
 
 /// Runs as a child that leaves an orphan with a marker of this run.
@@ -1623,7 +1533,7 @@ fn pkill_signals_a_child() -> Result<(), Box<dyn std::error::Error>> {
 fn a_process_is_selected_only_when_older_than_the_limit() -> Result<(), Box<dyn std::error::Error>>
 {
     let uptime = Host::uptime()?.as_secs();
-    let child = Child::new()?;
+    let child = MarkedChild::start(None)?;
 
     assert_eq!(
         (
@@ -1635,7 +1545,7 @@ fn a_process_is_selected_only_when_older_than_the_limit() -> Result<(), Box<dyn 
         (
             selected(&[Pid::from(1)]),
             selected(&[]),
-            selected(&[child.pid()?]),
+            selected(&[child.pid()]),
             selected(&[])
         )
     );
