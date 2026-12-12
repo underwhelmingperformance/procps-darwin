@@ -2,7 +2,11 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 {inputs, ...}: {
-  perSystem = {config, ...}: let
+  perSystem = {
+    config,
+    lib,
+    ...
+  }: let
     inherit (config.procps-darwin) craneLib commonArgs checkArgs checkArtifacts testSrc;
     args =
       checkArgs
@@ -10,6 +14,22 @@
         cargoArtifacts = checkArtifacts;
         doInstallCargoArtifacts = false;
       };
+
+    denyConfig = lib.fileset.toSource {
+      root = ../.;
+      fileset = ../deny.toml;
+    };
+
+    # Crane's manifest filter removes `license` and `publish`. cargo-deny needs
+    # `license` for the workspace crates' licences, and `publish = false` to
+    # allow their path dependencies under `allow-wildcard-paths`.
+    denySrc = craneLib.mkDummySrc {
+      inherit (commonArgs) src;
+      cleanCargoTomlFilter = path:
+        craneLib.filters.cargoTomlDefault path
+        || lib.any (field: lib.take 2 path == field) [["package" "license"] ["package" "publish"]];
+      extraDummyScript = "cp ${denyConfig}/deny.toml $out/deny.toml";
+    };
   in {
     checks = {
       build = config.packages.default;
@@ -64,6 +84,11 @@
 
       deny = craneLib.cargoDeny (commonArgs
         // {
+          inherit (craneLib.crateNameFromCargoToml {inherit (commonArgs) src;}) pname version;
+          src = denySrc;
+          # Crane vendors the dependencies from the source's lock file. Reading
+          # it from the stub source would build that source during evaluation.
+          cargoVendorDir = craneLib.vendorCargoDeps {inherit (commonArgs) src;};
           cargoExtraArgs = "";
           cargoDenyChecks = "bans licenses sources";
         });
