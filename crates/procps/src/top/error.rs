@@ -93,7 +93,7 @@ impl UsageError {
 /// A part of `top` that this project does not implement yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum Unimplemented {
-    /// The interactive display (task 6.5).
+    /// The interactive display (task 8.1).
     #[error("interactive mode is not implemented yet, so give -b")]
     Interactive,
 }

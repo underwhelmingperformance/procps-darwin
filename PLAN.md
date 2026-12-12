@@ -1188,7 +1188,7 @@ also not be an Apple platform binary such as `/bin/sleep`: macOS 27 withholds
 the environment of an Apple platform binary from every other process, but gives
 the environment of an ad hoc signed program, such as the test binary, to the
 other processes of the same user. `pgrep` has no option that selects by nice
-value, so the nice-value test moves to task 5.7.
+value, so the nice-value test moves to task 5.8.
 
 ### Phase 5: ps
 
@@ -1567,13 +1567,77 @@ bug, and `ps` reports the same bug. The reference scenarios compare each option
 with procps-ng. The fixtures have no reaped children, so unit tests check the
 cumulative values.
 
-#### 5.7 Tests
+#### 5.7 Test program
 
-Reference scenarios for each predefined format and modifier, integration tests,
-and a check that numeric columns roughly agree with `/bin/ps` for the same
-processes. An integration test starts a child with a known nice value.
+A small program for the integration tests to start as a child, so that each
+attribute that a test checks is one that the test sets. The test binary is a
+poor child for `ps`'s numeric columns: its memory includes libtest and every
+test in the file, and its command line includes libtest's arguments.
 
-### Phase 6: top
+The program's code is in a library crate, `procps-test-child`. The `procps`
+package has a binary of the same name, whose `main` calls the library. Cargo
+sets `CARGO_BIN_EXE_<name>` for an integration test only for the binaries of the
+test's own package. A dependency on another package's binary needs artifact
+dependencies, which are available only on nightly. The flake package installs
+only the programs in its list, so it does not install the test program.
+
+The program's options set its number of threads, its nice value, its CPU time
+and its memory. For CPU time, the program spins until `getrusage` reports the
+requested time. For memory, it allocates the requested number of MiB and writes
+to every page. The program then blocks reading standard input, so it sleeps, and
+it exits when standard input closes. A child therefore exits when its test drops
+it or when the test process dies.
+
+The program reports that it is ready with systemd's `sd_notify` protocol. The
+test binds a Unix datagram socket in a temporary directory with mode 0700, so
+only processes of the same user can send to it, and passes the socket's path in
+`NOTIFY_SOCKET`. The program sends `READY=1` once it has set itself up. The same
+message has a `KEY=value` line for each fact that the test checks, such as the
+program's thread ids and the nice value that `setpriority` set. macOS does not
+attach credentials to unconnected datagrams, so the test cannot check which
+process sent a message. A datagram socket gives no end of file when the child
+exits early, so the test waits on a kqueue for three events: the socket becoming
+readable, the child's exit (`EVFILT_PROC` with `NOTE_EXIT`) and a deadline
+(`EVFILT_TIMER`). `sun_path` has 104 bytes on macOS, and Rust's `bind` keeps one
+of them for the terminating NUL, so the socket's path can have at most 103
+bytes. The test returns an error that gives the path when the path is longer.
+
+The tests in `pgrep.rs` and `locale.rs`, and the tests of `darwin-proc`, can
+move to the program in a later change. The reference harness keeps its own
+fixtures, because golden files record the fixtures' command lines and the
+fixtures also run in the Linux container.
+
+#### 5.8 Tests
+
+Reference scenarios for each predefined format and modifier, and integration
+tests that start the test program as a child and check what `ps` reports for it.
+
+A test checks the nice value and the number of threads exactly, and stops a
+child with `SIGSTOP` to check its state. It reads its own clock before and after
+it starts the child, and again before and after it runs `ps`. The first pair of
+readings bounds the start time, and the two pairs together bound the elapsed
+time.
+
+`ps` truncates the user time and the system time to 100 Hz ticks separately
+before it adds them, so the total can be up to two ticks short. A child that
+spins until `getrusage` reports 1.1 seconds therefore shows one second in the
+columns of CPU time, such as `TIME`. `%CPU` divides the CPU time by the elapsed
+time. `ps` computes the elapsed time from the start time and the time of the
+snapshot, which it truncates to ticks separately, so the result can be up to one
+tick longer or shorter than the true elapsed time. The test computes the bounds
+of `%CPU` from the bounds of both times, with allowances for each truncation and
+for rounding in the output.
+
+dyld and libSystem make a process's RSS vary. The memory test compares the RSS
+of a child that has written N MiB with the RSS of a child that has written none.
+Measurements made when the test is written decide its tolerance.
+
+The tests do not compare `ps` with `/bin/ps`. A comparison with values read
+through `darwin-proc` would compare `darwin-proc` with itself, because `ps`
+reads its values through `darwin-proc`. The tests compare the values that `ps`
+reports with the attributes that the test gave the child.
+
+### Phase 6: top's batch mode
 
 #### 6.1 Sampling (done)
 
@@ -1615,7 +1679,7 @@ processor its own summary entry, print two entries side by side on each line,
 and draw block graphs, which are spaces in batch mode. `-1` combines every
 processor into one entry, and then each entry has a line of its own, as
 procps-ng's `wins_stage_2` decides. `toprc` and interactive commands, which
-tasks 6.5 and 6.6 add, can show numbers without graphs or bar graphs, combine
+tasks 8.2 and 8.5 add, can show numbers without graphs or bar graphs, combine
 several processors into one entry, and print three or four entries on one line.
 Unit tests check the numbers, the bar graphs, the combined processors and three
 entries on one line.
@@ -1623,12 +1687,12 @@ entries on one line.
 procps-ng 4.0.7's `top` can show only the performance cores or only the
 efficiency cores, with the interactive `5` command or the `core_types` setting
 of `toprc`. Batch mode has no option for it, and `-1` turns it off, so `top`
-does not read core types yet. Task 6.5 adds the command, with a source in
+does not read core types yet. Task 8.5 adds the command, with a source in
 `darwin-proc`. On Apple silicon, each processor's entry in IOKit's device tree,
 `IODeviceTree:/cpus/cpu<N>`, has its `logical-cpu-id` and a `cluster-type`, so
 the cores can be told apart without the hyper-threads that procps-ng's library
 looks for. The cluster types are not only `E` and `P`, because hwloc's Darwin
-code also recognises `M`. Task 6.5 must decide how each cluster type maps to
+code also recognises `M`. Task 8.5 must decide how each cluster type maps to
 procps-ng's performance and efficiency cores.
 
 #### 6.3 Fields and sorting (done)
@@ -1667,7 +1731,7 @@ interactive mode because scripts depend on its exact output.
 and of procps-ng's `parse_args`. When `getopt_long` gives an option no argument,
 `parse_args` takes the next argument as the option's value if that argument does
 not start with `-`. The errors exit with status 1 and procps-ng's messages.
-`top` does not read `toprc` yet (task 6.6) or `/etc/toprc` (task 6.7), so it
+`top` does not read `toprc` yet (task 8.2) or `/etc/toprc` (task 8.9), so it
 starts from procps-ng's defaults, as procps-ng does without those files. `-A`
 restores those defaults, and keeps the effect of `-b`, `-H` and `-s` earlier in
 its cluster, because procps-ng keeps those settings outside `Rc`.
@@ -1724,39 +1788,87 @@ those, the summary area, the fields, the user filters of `-u` and `-U`, which
 cannot select only the scenario's processes, and whole frames against
 `FixtureSource`. An integration test checks that batch mode ignores `SIGHUP`.
 
-#### 6.5 Interactive mode
+### Phase 7: installation and the documentation of `ps`
 
-Terminal setup and resize handling, then the command set in groups: help and
-quit; sorting and field management (`f`, `<`, `>`); filtering (`o`, `O`, `u`,
-`U`, `i`); display toggles (`c`, `H`, `V`, `x`, `y`, `z`, `1`, `t`, `m`); colour
-(`Z`); alternate windows (`A`, `g`, `a`, `w`); signalling and renicing (`k`,
-`r`); locate (`L`, `&`); and inspect (`Y`).
-
-#### 6.6 Configuration
-
-Read and write `toprc` in procps-ng 4's format (`$XDG_CONFIG_HOME/procps/toprc`,
-falling back to `~/.toprc`), read `/etc/topdefaultrc`, and save with `W`. A
-`toprc` from a Linux machine should load without errors.
-
-#### 6.7 Secure mode
-
-`-s` and the system-wide secure-mode configuration.
-
-### Phase 7: packaging and documentation
+`ps`, `pgrep` and `pkill` are complete, and `top` has its batch mode, so this
+phase comes before interactive `top`. The tools can then be in daily use while
+phase 8 is written.
 
 #### 7.1 Installation
 
-Flake package and overlay; nix-darwin module that installs the binaries and,
-optionally, the helper.
+The flake has a package, which installs only the programs in its list, and an
+app for each tool. Its nix-darwin module, `darwinModules.default`, has a
+`services.procps-helperd.enable` option that runs the helper with launchd. This
+task adds an overlay, and an option in the nix-darwin module that installs the
+tools.
 
-#### 7.2 Man pages
+#### 7.2 Documentation of `ps`
 
-Adapt procps-ng's man pages, and give each a section on differences from Linux.
+A man page for `ps`, adapted from procps-ng's, with a section on the differences
+from Linux. A README that covers installation, the helper and its access policy,
+`ps`, and a summary of `docs/mappings.md`.
 
-#### 7.3 README
+Recordings made with `vhs` show `ps` in the README. Each recording has a `.tape`
+file, and a `just` recipe regenerates every recording. The recordings show
+children of the test program from task 5.7, started in a session of their own,
+and select them by session. They therefore show the same processes on every
+machine and none of the recording user's own processes. Each image has an entry
+in `REUSE.toml`.
 
-Write a README covering installation, the helper and its access policy, and a
-summary of `docs/mappings.md`.
+### Phase 8: interactive `top`
+
+Each task adds a group of commands to the interactive display. Configuration is
+the second task, so that the later tasks can save the settings of their commands
+with `W`, in procps-ng's `toprc` format.
+
+#### 8.1 Terminal
+
+Terminal setup and restoration, resizing, the refresh loop and its delay (`d`,
+`s`), help (`h`, `?`) and quit (`q`).
+
+#### 8.2 Configuration
+
+Read and write `toprc` in procps-ng 4's format, and save with `W`. procps-ng
+4.0.7 reads `~/.toprc` if it can open that file, and otherwise
+`$XDG_CONFIG_HOME/procps/toprc`, with `~/.config` in place of `$XDG_CONFIG_HOME`
+when that variable is unset or not an absolute path. When neither file can be
+opened, it reads `/etc/topdefaultrc`. A `toprc` from a Linux machine should load
+without errors.
+
+#### 8.3 Sorting and fields
+
+Field management (`f`) and the sort field (`<`, `>`).
+
+#### 8.4 Filtering
+
+`o`, `O`, `u`, `U` and `i`.
+
+#### 8.5 Display toggles
+
+`c`, `H`, `V`, `x`, `y`, `z`, `1`, `t` and `m`, colour (`Z`), and the core types
+(`5`), as task 6.2 describes.
+
+#### 8.6 Alternate windows
+
+`A`, `g`, `a` and `w`.
+
+#### 8.7 Signals and renicing
+
+`k` and `r`.
+
+#### 8.8 Locate and inspect
+
+Locate (`L`, `&`) and inspect (`Y`).
+
+#### 8.9 Secure mode
+
+`-s` and the system-wide secure-mode configuration in `/etc/toprc`.
+
+### Phase 9: the documentation of `pgrep`, `pkill` and `top`
+
+Man pages for `pgrep`, `pkill` and `top`, adapted from procps-ng's, each with a
+section on the differences from Linux, and a section of the README for each
+tool.
 
 ## Testing
 
@@ -1775,6 +1887,13 @@ summary of `docs/mappings.md`.
   macOS runners allow passwordless `sudo`.
 - Helper tests cover the protocol, the access policy with injected credentials,
   and the transport on a temporary socket.
+- macOS has no pid namespaces, so a test cannot give its tools a private process
+  table. A Seatbelt profile can confine signals, as the `pkill` test's
+  `(allow signal (target same-sandbox))` does, but it does not hide processes.
+  Under `(deny process-info*) (allow process-info* (target self))`, our `ps -e`
+  still listed every process with its parent pid and command name. Each test
+  therefore selects its own processes by pid, session or process group. Output
+  that covers the whole process table needs `FixtureSource` or masking.
 
 ## Risks and open questions
 
@@ -1784,8 +1903,9 @@ summary of `docs/mappings.md`.
   then show `-` even with the helper.
 - CI needs macOS 27 runners. Until they exist, CI runs on the newest available
   runner and some tests may need to be skipped there.
-- The interactive part of `top` is the largest single item. If it needs cutting,
-  inspect mode (`Y`) and alternate windows (`A`) are the least used parts.
+- Interactive `top` is the largest remaining phase. If it needs cutting, inspect
+  mode (`Y`, task 8.8) and alternate windows (`A`, task 8.6) are the least used
+  parts.
 - Walking memory regions for every process takes several seconds, which is
   longer than `top`'s default refresh interval of 1.5 seconds (task 1.5). `top`
   walks regions only when it shows or sorts by `CODE`, `DATA` or `USS`, and
