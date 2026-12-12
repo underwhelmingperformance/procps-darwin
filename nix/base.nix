@@ -36,6 +36,21 @@
         description = "Shared Crane build arguments";
       };
 
+      tools = lib.mkOption {
+        type = t.listOf t.str;
+        description = "The tools that the package installs, each with a flake app";
+      };
+
+      programs = lib.mkOption {
+        type = t.listOf t.str;
+        description = "Every binary that the package installs";
+      };
+
+      releaseArgs = lib.mkOption {
+        type = t.attrsOf t.raw;
+        description = "Crane build arguments for the release package";
+      };
+
       cargoArtifacts = lib.mkOption {
         type = t.package;
         description = "Pre-built Cargo dependencies for the release package";
@@ -87,9 +102,14 @@
       fenixPkgs.targets.aarch64-unknown-linux-gnu.stable.rust-std);
 
     craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rustToolchain;
+
+    tools = ["ps" "top" "pgrep" "pkill"];
+
+    # Crane installs every binary that Cargo builds.
+    programs = tools ++ ["procps-helperd"];
   in {
     procps-darwin = {
-      inherit craneLib rustfmtNightly rustToolchain;
+      inherit craneLib programs rustfmtNightly rustToolchain tools;
 
       commonArgs = {
         # darwin-proc's build script compiles C files, and Crane's filter drops
@@ -110,7 +130,17 @@
         NIX_CC_WRAPPER_SUPPRESS_TARGET_WARNING = 1;
       };
 
-      cargoArtifacts = craneLib.buildDepsOnly config.procps-darwin.commonArgs;
+      releaseArgs =
+        config.procps-darwin.commonArgs
+        // {
+          cargoExtraArgs = lib.concatStringsSep " " (["--locked"] ++ map (program: "--bin ${program}") programs);
+        };
+
+      cargoArtifacts = craneLib.buildDepsOnly (config.procps-darwin.releaseArgs
+        // {
+          doCheck = false;
+          buildPhaseCargoCommand = "cargoWithProfile build ${config.procps-darwin.releaseArgs.cargoExtraArgs}";
+        });
 
       # The checks build in the dev profile, as `cargo test` does, so the tests
       # run with debug assertions and overflow checks. Sharing the release
