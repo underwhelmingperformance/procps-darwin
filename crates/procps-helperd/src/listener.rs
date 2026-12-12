@@ -13,10 +13,10 @@ use std::{
 };
 
 use darwin_proc::{Peer, Uid};
-use procps_core::{ErrorChain, ProcessSource};
+use procps_core::ErrorChain;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use crate::Server;
+use crate::{BoundedSource, Server};
 
 /// How often the listener checks for a connection that has run far beyond its
 /// time limits, while it waits for the next connection. It must be less than a
@@ -139,7 +139,7 @@ pub enum ListenError {
     Stuck(Duration),
 }
 
-impl<S: ProcessSource + Send + Sync + 'static> Listener<S> {
+impl<S: BoundedSource> Listener<S> {
     /// A listener that serves connections with `server`, returns when `idle`
     /// has passed since it started or since its last connection closed, but
     /// not while a snapshot is running, and keeps at most `connections` open at
@@ -338,11 +338,7 @@ impl<S: ProcessSource + Send + Sync + 'static> Listener<S> {
 
 /// Serves `stream`, whose client is `peer`, with `server`, and logs an error
 /// that ends the connection.
-fn serve<S: ProcessSource + Send + Sync + 'static>(
-    server: &Server<S>,
-    stream: &UnixStream,
-    peer: Peer,
-) {
+fn serve<S: BoundedSource>(server: &Server<S>, stream: &UnixStream, peer: Peer) {
     if let Err(error) = server.serve_peer(stream, peer) {
         tracing::debug!(error = %ErrorChain(&error), "cannot serve a connection");
     }

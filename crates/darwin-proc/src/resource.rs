@@ -204,7 +204,7 @@ mod tests {
         raw.ri_child_pageins = 14;
 
         assert_eq!(
-            ResourceUsage::decode(&raw, Timebase::new(125, 3)),
+            ResourceUsage::decode(&raw, Timebase::new(125, 3).expect("non-zero denominator")),
             (
                 ResourceUsage {
                     user_time: Duration::from_secs(1),

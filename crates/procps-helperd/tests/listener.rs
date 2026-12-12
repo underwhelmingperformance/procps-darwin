@@ -18,10 +18,10 @@ use std::{
 use assert_matches::assert_matches;
 use pretty_assertions::assert_eq;
 use procps_core::{
-    FixtureSource, ProcessSource, Snapshot, SnapshotRequest, SourceError,
+    Budget, FixtureSource, ProcessSource, Snapshot, SnapshotRequest, SourceError,
     helper::{ReadMessage, Refusal, Request, Response, VERSION, WriteMessage},
 };
-use procps_helperd::{ConnectionLimits, ListenError, Listener, Server, TimeLimits};
+use procps_helperd::{BoundedSource, ConnectionLimits, ListenError, Listener, Server, TimeLimits};
 use rstest::rstest;
 
 /// How long a test client waits for a response before the test fails.
@@ -217,11 +217,12 @@ struct Slow {
     delay: Duration,
 }
 
-impl ProcessSource for Slow {
-    fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+impl BoundedSource for Slow {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         thread::sleep(self.delay);
 
-        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new()).snapshot(request)
+        FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, Vec::new())
+            .snapshot_within(request, budget)
     }
 }
 
@@ -311,8 +312,12 @@ fn a_connection_beyond_a_limit_is_refused(
 /// A source whose snapshots take 10 seconds, longer than any test waits.
 struct Stuck;
 
-impl ProcessSource for Stuck {
-    fn snapshot(&self, _request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+impl BoundedSource for Stuck {
+    fn collect(
+        &self,
+        _request: &SnapshotRequest,
+        _budget: Budget,
+    ) -> Result<Snapshot, SourceError> {
         thread::sleep(PATIENCE);
 
         Ok(empty_snapshot())

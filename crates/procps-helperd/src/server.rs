@@ -13,7 +13,8 @@ use std::{
 
 use darwin_proc::Peer;
 use procps_core::{
-    Budget, ErrorChain, ProcessSource, SnapshotRequest, SourceError,
+    Budget, ErrorChain, FixtureSource, LocalSource, ProcessSource, Snapshot, SnapshotRequest,
+    SourceError,
     helper::{
         Caller, Deadline, Message, ProtocolError, ReadMessage, Refusal, Request, Response,
         WriteMessage,
@@ -72,8 +73,48 @@ impl Default for TimeLimits {
     }
 }
 
+/// A daemon source must explicitly handle the budget on both the original
+/// request and the credential recheck. Implementing [`ProcessSource`] alone
+/// is not enough: checking only after collection cannot stop a long walk.
+///
+/// ```compile_fail
+/// use procps_core::helper::HelperSource;
+/// use procps_helperd::{Server, TimeLimits};
+/// let client = HelperSource::new("/nonexistent/helper.sock");
+/// let server = Server::new(client, TimeLimits::default());
+/// ```
+pub trait BoundedSource: Send + Sync + 'static {
+    /// Collects the requested data within the remaining time and memory.
+    ///
+    /// ```
+    /// use procps_core::{Budget, LocalSource, SnapshotRequest};
+    /// use procps_helperd::BoundedSource;
+    /// let request = SnapshotRequest::default().for_processes([]);
+    /// let snapshot = LocalSource.collect(&request, Budget::UNLIMITED)?;
+    /// assert!(snapshot.processes.is_empty());
+    /// # Ok::<(), procps_core::SourceError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SourceError`] if a read fails or the budget runs out.
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError>;
+}
+
+impl BoundedSource for LocalSource {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
+        self.snapshot_within(request, budget)
+    }
+}
+
+impl BoundedSource for FixtureSource {
+    fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
+        self.snapshot_within(request, budget)
+    }
+}
+
 /// Answers one request on each connection with a snapshot from a
-/// [`ProcessSource`].
+/// [`BoundedSource`].
 ///
 /// The server has one worker for each processor, and each worker takes one
 /// snapshot at a time, because a snapshot keeps a processor busy. The wait for
@@ -111,7 +152,7 @@ pub enum ServeError {
     Protocol(#[from] ProtocolError),
 }
 
-impl<S: ProcessSource + Send + Sync + 'static> Server<S> {
+impl<S: BoundedSource> Server<S> {
     /// A server that reads process data from `source`, within `limits`.
     ///
     /// ```
@@ -285,9 +326,11 @@ impl<S: ProcessSource + Send + Sync + 'static> Server<S> {
             .spawn(move || {
                 let _client = client.enter();
                 let _worker = worker;
-                let snapshot = source
-                    .snapshot_within(&request, budget)
-                    .and_then(|snapshot| caller.redact(snapshot, source.as_ref()));
+                let snapshot = source.collect(&request, budget).and_then(|snapshot| {
+                    caller.redact_within(snapshot, budget, |request, remaining| {
+                        source.collect(request, remaining)
+                    })
+                });
 
                 if sender.send(snapshot).is_err() {
                     tracing::debug!("the snapshot finished after its time limit");

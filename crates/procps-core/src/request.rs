@@ -41,6 +41,10 @@ pub enum FieldGroup {
 }
 
 impl FieldGroup {
+    /// Inputs for task state and its fallback when the thread list is
+    /// unavailable.
+    pub const STATE: &'static [Self] = &[Self::Threads, Self::Usage];
+
     /// Every group, in declaration order.
     ///
     /// ```

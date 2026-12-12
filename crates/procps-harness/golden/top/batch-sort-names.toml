@@ -7,7 +7,7 @@ Tasks: 3 total, 0 running, 3 sleep, 0 d-sleep, 0 stopped, 0 zombie
   PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
 {a1} ********* 20   0 ***************  0.0 *************** S harness-alpha
 {a2} ********* 20   0 ***************  0.0 *************** S harness-beta
-{session} ********* 20   0 ***************  0.0 *************** S session-leader
+{parent} ********* 20   0 ***************  0.0 *************** S harness-parent
 
 """
 stderr = ""
@@ -15,3 +15,4 @@ stderr = ""
 [fixtures]
 a1 = "running"
 a2 = "running"
+parent = "running"

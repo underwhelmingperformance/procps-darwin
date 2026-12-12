@@ -6,7 +6,7 @@ use std::ffi::OsString;
 
 use darwin_proc::ThreadInfo;
 
-use crate::{Charset, Field, LinuxPriority, LinuxState, Process};
+use crate::{Charset, LinuxPriority, LinuxState, Process};
 
 /// A Linux task: a process, or one of its threads. Linux calls each thread a
 /// task, and `pgrep -w` and `ps -L` list tasks.
@@ -76,8 +76,7 @@ impl Process {
     /// ```
     #[must_use]
     pub fn linux_tasks(&self) -> Vec<LinuxTask<'_>> {
-        let threads = self.threads.as_ref().and_then(Field::available);
-        let Some(threads) = threads.filter(|threads| !threads.is_empty()) else {
+        let Some(threads) = self.observed_threads() else {
             return vec![self.linux_task()];
         };
 
@@ -252,9 +251,24 @@ impl<'a> LinuxTask<'a> {
     /// ```
     #[must_use]
     pub fn linux_state(&self) -> LinuxState {
+        self.process.linux_state_with(self.state())
+    }
+
+    /// The observed state before adding process modifiers.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    /// use procps_core::{Field, Process};
+    ///
+    /// let process = Process::from_identity(Pid::current().info()?, Field::Denied, Field::Denied);
+    /// assert_eq!(process.linux_task().state(), None);
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    #[must_use]
+    pub fn state(&self) -> Option<crate::TaskState> {
         match self.kind {
-            Kind::Process => self.process.linux_state(),
-            Kind::Thread { .. } => self.process.linux_state_with(self.state_letter()),
+            Kind::Process => self.process.state(),
+            Kind::Thread { thread, .. } => Some(self.process.linux_thread_state(thread)),
         }
     }
 
@@ -301,10 +315,7 @@ impl<'a> LinuxTask<'a> {
     /// ```
     #[must_use]
     pub fn state_letter(&self) -> Option<char> {
-        match self.kind {
-            Kind::Process => self.process.linux_state().known_letter(),
-            Kind::Thread { thread, .. } => Some(self.process.linux_thread_state(thread)),
-        }
+        self.state().map(char::from)
     }
 }
 
@@ -398,11 +409,10 @@ mod tests {
         assert_eq!(command_lines, expected.map(OsString::from));
     }
 
-    // With an empty list of threads, the process's state is known.
     #[rstest]
     #[case::denied(Some(Field::Denied), None)]
     #[case::not_requested(None, None)]
-    #[case::empty(Some(Field::Available(Vec::new())), Some('S'))]
+    #[case::empty(Some(Field::Available(Vec::new())), None)]
     fn a_process_without_known_threads_is_one_task(
         #[case] threads: Option<Field<Vec<ThreadInfo>>>,
         #[case] state: Option<char>,

@@ -12,4 +12,4 @@ mod workers;
 
 pub use daemon::{Config, DaemonError};
 pub use listener::{ConnectionLimits, ListenError, Listener};
-pub use server::{ServeError, Server, TimeLimits};
+pub use server::{BoundedSource, ServeError, Server, TimeLimits};
