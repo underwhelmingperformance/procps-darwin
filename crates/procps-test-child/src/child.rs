@@ -2,7 +2,15 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::{ffi::OsString, io, os::unix::net::UnixDatagram, sync::mpsc, thread, time::Duration};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    os::unix::net::UnixDatagram,
+    process::ExitCode,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
 
 use clap::Parser;
 use darwin_proc::current_thread_id;
@@ -60,21 +68,45 @@ fn threads(count: u8) -> io::Result<Vec<u64>> {
     Ok(ids)
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ChildError {
+    #[error("missing NOTIFY_SOCKET")]
+    MissingSocket,
+    #[error("cannot set or read the nice value: {0}")]
+    Priority(#[from] rustix::io::Errno),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl ChildError {
+    fn status(&self) -> ExitCode {
+        match self {
+            Self::MissingSocket => ExitCode::from(2),
+            Self::Priority(_) | Self::Io(_) => ExitCode::FAILURE,
+        }
+    }
+}
+
 /// Sets the requested attributes, sends one `sd_notify` datagram and waits
 /// for standard input to close. Called by the `procps-test-child` binary.
 ///
 /// ```no_run
-/// procps_test_child::run()?;
-/// # Ok::<(), std::io::Error>(())
+/// fn main() -> std::process::ExitCode {
+///     procps_test_child::entry()
+/// }
 /// ```
-///
-/// # Errors
-///
-/// Returns an error if setup, notification or reading standard input fails.
-pub fn run() -> io::Result<()> {
-    let options = Options::parse();
-    let path = std::env::var_os("NOTIFY_SOCKET")
-        .ok_or_else(|| io::Error::other("missing NOTIFY_SOCKET"))?;
+pub fn entry() -> ExitCode {
+    match run(&Options::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "procps-test-child: {error}");
+            error.status()
+        }
+    }
+}
+
+fn run(options: &Options) -> Result<(), ChildError> {
+    let path = std::env::var_os("NOTIFY_SOCKET").ok_or(ChildError::MissingSocket)?;
     if let Some(nice) = options.nice {
         rustix::process::setpriority_process(None, nice)?;
     }

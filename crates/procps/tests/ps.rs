@@ -41,6 +41,22 @@ fn ps(child: &ReadyChild, columns: &str, args: &[&str]) -> Result<String> {
 }
 
 #[test]
+fn a_child_requires_a_notification_socket() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_procps-test-child"))
+        .env_remove("NOTIFY_SOCKET")
+        .output()?;
+    assert_eq!(
+        (output.status.code(), output.stdout, output.stderr),
+        (
+            Some(2),
+            Vec::new(),
+            b"procps-test-child: missing NOTIFY_SOCKET\n".to_vec()
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn nice_and_threads() -> Result<()> {
     let child = start(&["--nice", "20", "--threads", "4"])?;
     let report = child.report();

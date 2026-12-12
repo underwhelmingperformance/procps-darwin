@@ -8,6 +8,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -64,4 +65,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as directory:
     transcript = (work / "ps.ascii").read_text().rstrip("─\n")
     if transcript.rsplit("─", 1)[-1].strip() != expected:
         raise SystemExit("Unexpected terminal output; not replacing ps.gif")
-    (work / "ps.gif").replace(recordings / "ps.gif")
+    with tempfile.TemporaryDirectory(dir=recordings) as staging:
+        staged = Path(staging) / "ps.gif"
+        shutil.copyfile(work / "ps.gif", staged)
+        staged.replace(recordings / "ps.gif")
