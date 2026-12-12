@@ -18,7 +18,7 @@ use procps_core::{Charset, SourceChoice};
 
 use crate::{
     output::Output,
-    ps::system::{Host, System},
+    system::{Host, System},
     top::{
         batch::{self, Invocation, Sleep},
         error::{TopError, Unimplemented},
@@ -181,7 +181,6 @@ fn run(
         euid: rustix::process::geteuid().as_raw(),
         egid: rustix::process::getegid().as_raw(),
         charset: Charset::from_codeset(Locale::current().codeset()),
-        page_size: u64::try_from(rustix::param::page_size()).unwrap_or(16_384),
         calendar: CalendarTime::local,
         system,
     };
@@ -263,7 +262,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{field_names, interactive, responses, usage};
-    use crate::{ps::system::testing::FakeSystem, top::terminfo::tests::legacy};
+    use crate::{system::testing::FakeSystem, top::terminfo::tests::legacy};
 
     #[test]
     fn the_usage_text_is_procps_ng_s() {

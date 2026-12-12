@@ -115,7 +115,7 @@ impl Letters {
     }
 }
 
-/// What `ps`'s parser reads from the system, so tests can replace it.
+/// What `ps` and `top` read from the system, so tests can replace it.
 pub(crate) trait System {
     /// The value of the environment variable `name`, as `getenv` returns it.
     fn variable(&self, name: &str) -> Option<OsString>;
@@ -154,7 +154,7 @@ pub(crate) trait System {
     fn case_folding(&self) -> CaseFolding;
 }
 
-/// The system that `ps` runs on.
+/// The system that `ps` and `top` run on.
 pub(crate) struct Host {
     letters: Letters,
     case_folding: CaseFolding,
@@ -309,6 +309,15 @@ pub(crate) mod testing {
                 letters: Letters::ascii(),
             }
         }
+    }
+
+    /// A fake system that knows the user 501 as `laney`.
+    pub(crate) fn system() -> FakeSystem {
+        let mut system = FakeSystem::default();
+
+        system.users.insert("laney", 501);
+        system.users.insert("lan\u{e9}y", 503);
+        system
     }
 
     impl System for FakeSystem {

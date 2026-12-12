@@ -10,13 +10,13 @@
 use std::{cmp::Reverse, collections::HashMap};
 
 use crate::{
-    ps::print::Context,
     top::{
         fields::{Alignment, Field, PID_WIDTH, Width},
         options::{UserFilter, UserMatch, Window, WindowFlags},
         row::{CommandLines, Row, Settings, cell, sort_value},
         text::justify_header,
     },
+    values::Frame,
 };
 
 /// The columns of a window on a screen of a given width.
@@ -118,7 +118,7 @@ fn selected_user(filter: Option<&UserFilter>, row: &Row<'_>) -> bool {
 
 /// The rows in the order of procps-ng's forest view (`forest_begin`). Only
 /// an earlier leader in the stable start-time order can be a parent.
-fn forest(rows: &mut Vec<Row<'_>>, context: &mut Context<'_>) {
+fn forest(rows: &mut Vec<Row<'_>>, context: &mut Frame<'_>) {
     sort(rows, Field::Started, false, context, WindowFlags::empty());
 
     let mut leaders = HashMap::<_, usize>::new();
@@ -168,7 +168,7 @@ fn sort(
     rows: &mut Vec<Row<'_>>,
     field: Field,
     descending: bool,
-    context: &mut Context<'_>,
+    context: &mut Frame<'_>,
     flags: WindowFlags,
 ) {
     let mut valued: Vec<_> = rows
@@ -228,7 +228,7 @@ impl TaskArea<'_> {
         mut rows: Vec<Row<'_>>,
         lines: i64,
         scroll: &mut Scroll,
-        context: &mut Context<'_>,
+        context: &mut Frame<'_>,
     ) -> Vec<u8> {
         let mut output = Vec::new();
         let line = |output: &mut Vec<u8>, bytes: &[u8]| {
@@ -252,7 +252,7 @@ impl TaskArea<'_> {
         if flags.contains(WindowFlags::SHOW_FOREST) {
             forest(&mut rows, context);
         } else if self.window.sort == Field::Command && flags.contains(WindowFlags::SHOW_CMDLIN) {
-            let mut key = |row: &Row<'_>| commands.get(&row.task, context.charset());
+            let mut key = |row: &Row<'_>| commands.get(&row.task, context.charset);
             if flags.contains(WindowFlags::QSRT_NORMAL) {
                 rows.sort_by_cached_key(|row| Reverse(key(row)));
             } else {
@@ -324,14 +324,7 @@ mod tests {
 
     use super::{Columns, Scroll, TaskArea};
     use crate::{
-        ps::{
-            names::Names,
-            options::Modifiers,
-            print::{
-                Context,
-                tests::{settings, system},
-            },
-        },
+        system::testing::system,
         top::{
             fields::Field,
             options::{Scale, UserFilter, UserMatch, Window, WindowFlags},
@@ -341,6 +334,7 @@ mod tests {
                 tests::{BOOT, busy, snapshot, system as host},
             },
         },
+        values::tests::frame,
     };
 
     #[test]
@@ -422,12 +416,7 @@ mod tests {
         scroll: &mut Scroll,
     ) -> String {
         let system = system();
-        let mut context = Context::new(
-            snapshot,
-            snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(snapshot, &system);
         let columns = Columns::new(window, 20, 1);
         let settings = Settings {
             flags: window.flags,
@@ -750,12 +739,7 @@ mod tests {
             host(&[]),
         );
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let mut rows = snapshot
             .processes
             .iter()
@@ -785,12 +769,7 @@ mod tests {
         ]));
         let snapshot = snapshot(1.0, vec![threaded], host(&[]));
         let system = system();
-        let mut context = Context::new(
-            &snapshot,
-            &snapshot,
-            settings(Modifiers::empty()),
-            Names::new(&system),
-        );
+        let mut context = frame(&snapshot, &system);
         let window = narrow(WindowFlags::DEFAULT - WindowFlags::SHOW_CMDLIN);
         let columns = Columns::new(&window, 20, 1);
         let settings = Settings {
