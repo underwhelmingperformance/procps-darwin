@@ -247,17 +247,20 @@ exporter.
 - `nix develop -c just test` runs the tests. `just clippy`, `just doc`,
   `just deny`, `just audit` and `just reuse` run one check each, and `just fmt`
   formats every file with treefmt.
-- `nix develop -c just check` runs clippy, the tests, the documentation build,
-  `cargo deny`, `cargo audit` and `reuse lint`, then `nix flake check`. The
-  flake check builds the workspace with Nix and repeats those checks, in the dev
-  profile as locally, and runs treefmt. Its `glibc-ctype` check regenerates
-  `crates/procps/src/ps/glibc_ctype.rs` from the patched source of the glibc in
-  the flake's nixpkgs, which the reference container uses, and fails when the
-  committed file differs. `just glibc-ctype` writes the regenerated file. The
-  flake check's audit reads the RustSec advisory database pinned in
-  `flake.lock`. Renovate's weekly lock-file maintenance is configured to update
-  it, and `nix flake update advisory-db` updates it by hand. `just audit` reads
-  the live database. CI runs `nix flake check`.
+- `nix develop -c just check` runs `cargo audit` against the live RustSec
+  advisory database, then runs `nix flake check`. The live database can include
+  advisories that are newer than the copy pinned in `flake.lock`. The flake
+  check builds the release package, runs clippy, the tests and the documentation
+  build in the dev profile, as `just clippy`, `just test` and `just doc` do, and
+  runs `cargo deny`, `cargo audit`, `reuse lint` and treefmt. The flake's tests
+  skip the `pkill` sandbox scenarios, because macOS cannot apply their sandboxes
+  inside a Nix build, and `just test` runs them. The flake's `glibc-ctype` check
+  regenerates `crates/procps/src/ps/glibc_ctype.rs` from the patched source of
+  the glibc in the flake's nixpkgs, which the reference container uses, and
+  fails when the committed file differs. `just glibc-ctype` writes the
+  regenerated file. Renovate's lock-file maintenance, which is configured
+  outside this repository, updates the pinned advisory database, and
+  `nix flake update advisory-db` updates it by hand. CI runs `nix flake check`.
 - The `pre-commit` hook formats the changed files and runs clippy on every
   commit. The `pre-push` hook runs `nix flake check` once for each push, on the
   first ref that the push does not delete, which can be a branch or a tag. A ref

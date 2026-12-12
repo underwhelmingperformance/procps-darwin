@@ -39,5 +39,5 @@ glibc-ctype:
     install -m 644 "$(nix build --no-link --print-out-paths .#glibc-ctype)" \
       crates/procps/src/ps/glibc_ctype.rs
 
-check: clippy test doc deny audit reuse
+check: audit
     nix flake check
