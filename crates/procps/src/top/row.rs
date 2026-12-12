@@ -18,7 +18,6 @@ use darwin_proc::{Pid, Status, TaskMemory};
 use procps_core::{Charset, LinuxTask, Process};
 
 use crate::{
-    linux,
     ps::{
         print::{
             self, Context, architecture, counters, cpu_ticks, cpu_ticks_with_children,
@@ -329,7 +328,8 @@ pub(crate) fn cell(
         Field::Pgrp => text::number(i64::from(info.pgid.as_raw()), width, numbers),
         Field::Tgid => text::number(i64::from(info.pid.as_raw()), width, numbers),
         Field::Sid => number(
-            linux::session(context.identities(), process)
+            context
+                .session(process)
                 .map(|session| i64::from(session.as_raw())),
         ),
         Field::Tpgid => text::number(
@@ -565,7 +565,8 @@ pub(crate) fn sort_value(
         Field::Pgrp => Value::Signed(i64::from(info.pgid.as_raw())),
         Field::Tgid => Value::Signed(i64::from(info.pid.as_raw())),
         Field::Sid => signed(
-            linux::session(context.identities(), process)
+            context
+                .session(process)
                 .map(|session| i64::from(session.as_raw())),
         ),
         Field::Tpgid => Value::Signed(i64::from(
