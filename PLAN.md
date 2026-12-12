@@ -360,7 +360,9 @@ and checks it with clippy, the tests, the documentation build, `cargo deny`,
 `cargo audit`, treefmt and `reuse lint`. The justfile has `build`, `clippy`,
 `test`, `doc`, `deny`, `audit`, `reuse`, `fmt` and `check` recipes. `cargo-deny`
 allows only licences that a dependency needs and that are compatible with
-GPL-3.0-or-later. CI runs the flake checks on macOS.
+GPL-3.0-or-later. CI publishes the flake's packages and dependency builds to a
+cupboard binary cache, then runs the flake checks on macOS, as `docs/ci.md`
+describes.
 
 #### 0.3 procps-ng reference harness (done)
 

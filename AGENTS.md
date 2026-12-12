@@ -260,7 +260,9 @@ exporter.
   fails when the committed file differs. `just glibc-ctype` writes the
   regenerated file. Renovate's lock-file maintenance, which is configured
   outside this repository, updates the pinned advisory database, and
-  `nix flake update advisory-db` updates it by hand. CI runs `nix flake check`.
+  `nix flake update advisory-db` updates it by hand. CI publishes the packages
+  and the dependency builds to a cupboard binary cache, then runs
+  `nix flake check` with that cache, as `docs/ci.md` describes.
 - The `pre-commit` hook formats the changed files and runs clippy on every
   commit. The `pre-push` hook runs `nix flake check` once for each push, on the
   first ref that the push does not delete, which can be a branch or a tag. A ref
