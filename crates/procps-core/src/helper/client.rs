@@ -21,7 +21,8 @@ use rustix::{
 };
 
 use crate::{
-    ProcessSource, Snapshot, SnapshotRequest, SourceError,
+    Field, FieldGroup, Process, ProcessSource, RegionTotals, Snapshot, SnapshotRequest,
+    SourceError,
     helper::{Deadline, ProtocolError, ReadMessage, Refusal, Request, Response, WriteMessage},
 };
 
@@ -114,6 +115,10 @@ pub enum HelperError {
     /// The tool could not exchange messages with the helper.
     #[error("cannot exchange messages with the helper")]
     Protocol(#[from] ProtocolError),
+    /// The helper sent an inconsistent snapshot or one that did not match the
+    /// request.
+    #[error("the helper returned an invalid snapshot")]
+    InvalidSnapshot,
     /// The helper refused the request.
     #[error("the helper refused the request")]
     Refused(#[source] Refusal),
@@ -144,7 +149,7 @@ impl HelperError {
             | Self::Owner { .. }
             | Self::Links { .. }
             | Self::Protocol(ProtocolError::Version { .. }) => true,
-            Self::Protocol(_) | Self::Refused(_) => false,
+            Self::Protocol(_) | Self::InvalidSnapshot | Self::Refused(_) => false,
         }
     }
 }
@@ -305,10 +310,82 @@ impl HelperSource {
         }
 
         match connection.read_message::<Response>()? {
-            Response::Snapshot(snapshot) => Ok(*snapshot),
+            Response::Snapshot(snapshot) => {
+                validate(&snapshot, request)?;
+                Ok(*snapshot)
+            }
             Response::Refused(refusal) => Err(HelperError::Refused(refusal)),
         }
     }
+}
+
+/// A process can exit during collection, so the reply need only contain a
+/// strictly ordered subset of the selected process IDs.
+fn validate(snapshot: &Snapshot, request: &SnapshotRequest) -> Result<(), HelperError> {
+    if snapshot.system.is_some() != request.wants_system() {
+        return Err(HelperError::InvalidSnapshot);
+    }
+
+    let mut previous = None;
+    for process in &snapshot.processes {
+        let pid = process.info.pid;
+        if pid.as_raw() < 0
+            || previous.is_some_and(|last| pid <= last)
+            || !request.selects(pid)
+            || !has_requested_groups(process, request)
+            || !consistent_summaries(process)
+        {
+            return Err(HelperError::InvalidSnapshot);
+        }
+        previous = Some(pid);
+    }
+    Ok(())
+}
+
+/// An unavailable field is still present when the caller asked for it.
+fn has_requested_groups(process: &Process, request: &SnapshotRequest) -> bool {
+    FieldGroup::ALL.into_iter().all(|group| {
+        let wanted = request.wants(group);
+        match group {
+            FieldGroup::Arguments => process.arguments.is_some() == wanted,
+            FieldGroup::Environment => process.environment.is_some() == wanted,
+            FieldGroup::Usage => process.usage.is_some() == wanted,
+            FieldGroup::Threads => process.threads.is_some() == wanted,
+            FieldGroup::Regions => {
+                process.regions.is_some() == wanted && process.region_totals.is_some() == wanted
+            }
+            FieldGroup::FileDescriptors => {
+                process.file_descriptors.is_some() == wanted
+                    && process.file_descriptor_count.is_some() == wanted
+            }
+            FieldGroup::WorkingDirectory => process.working_directory.is_some() == wanted,
+            FieldGroup::TaskMemory => process.task_memory.is_some() == wanted,
+        }
+    })
+}
+
+/// The helper may withhold the details but still send their public summaries.
+fn consistent_summaries(process: &Process) -> bool {
+    if let Some(Field::Available(descriptors)) = &process.file_descriptors
+        && process.file_descriptor_count != Some(Field::Available(descriptors.len()))
+    {
+        return false;
+    }
+
+    if let Some(Field::Available(regions)) = &process.regions {
+        // Bound both sums before applying the normal region accounting to
+        // sizes from the wire. A process's regions fit in one address space.
+        if regions
+            .iter()
+            .try_fold(0_u64, |size, region| size.checked_add(region.size))
+            .is_none()
+        {
+            return false;
+        }
+        let totals = RegionTotals::from(regions.as_slice());
+        return process.region_totals == Some(Field::Available(totals));
+    }
+    true
 }
 
 impl ProcessSource for HelperSource {
