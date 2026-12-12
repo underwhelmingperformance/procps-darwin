@@ -22,9 +22,15 @@ exporter.
 
 ## Compatibility
 
-- procps-ng 4.0.7 is the specification. Where macOS provides the data, match its
-  output, error messages and exit codes byte for byte, because scripts written
-  for Linux parse them.
+- The first release covers `ps`, `pgrep`, `pkill` and batch `top` on arm64
+  macOS 27. Interactive `top` follows later. Use the same semantics for the
+  default `-ng` names and the optional plain names, with no strictness switch.
+- Match procps-ng 4.0.7's syntax, output bytes, diagnostics, ordering and exit
+  status except as documented in `docs/compatibility.md` and `docs/mappings.md`.
+  Do not reproduce crashes, hangs, stale identities or fabricated measurements.
+  Further changes to deterministic successful behaviour need review. Record the
+  upstream version, manual and source evidence, previous result, local rule,
+  impact on scripts and regression case in `docs/compatibility.md`.
 - When procps-ng's behaviour is unclear, read its source or run it in the
   reference harness. The man pages leave out details such as column widths and
   error messages.
@@ -137,10 +143,11 @@ exporter.
   scanner that reproduces glibc's messages. After `clap` has parsed the command
   line, the parser replays the options in command-line order. The replay needs
   the positions of the occurrences, which `clap`'s derive API does not give.
-- Before `clap` runs, `pkill` removes the first argument of the form `-<signal>`
-  and uses it as the signal, wherever that argument appears. This matches
-  procps-ng's `signal_option`. uutils/procps rewrites every such argument, so
-  change that part when reusing its code.
+- Recognise `pkill`'s `-<signal>` only in an unambiguous option position. Use
+  the option table to distinguish values and operands. Reject ambiguous or
+  conflicting actions. Bind the operation to the validated command. `pgrep -w`
+  lists threads; `pkill` acts only on processes. Inverting an unknown match must
+  never authorise `pkill` to send a signal.
 - Render `clap` errors in procps-ng's format: glibc's `getopt` message, then
   procps-ng's usage text, with exit status 2. The help output is procps-ng's
   usage text, with exit status 0.
@@ -206,7 +213,12 @@ exporter.
   `nix develop -c just harness-generate`, which needs Docker, and commit the
   golden file that it writes. Mark a scenario `pending = true` until the tool
   matches procps-ng; the `reference` test in the `procps` package fails when a
-  pending scenario starts to match, so remove the mark then.
+  pending scenario starts to match, so remove the mark then. Reserve `pending`
+  for unfinished ports. For an approved difference, check the complete Linux and
+  Darwin outcomes separately by tool and scenario, including fixture states.
+  Fail on an unused exception. Never edit Linux goldens or widen masks to hide
+  differences. Use fixed records for broad selectors and platform-specific IDs,
+  and an injected `Signaller` for rejected actions. Assert zero sends.
 - Each scenario runs in its own session, and its command must select only
   processes in that session, with `pgrep -s 0`, `ps -p {a1}` or a similar
   option. Scenarios then run in parallel without seeing each other's fixtures.

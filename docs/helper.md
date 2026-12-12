@@ -13,14 +13,48 @@ working directory and open files.
 
 `procps-helperd` runs as root, reads process data for the tools, and applies the
 access rules of Linux's `/proc` without `hidepid` before it returns the data.
-Every user can then read another user's command line, CPU times and memory
-sizes. A process's environment, working directory and open files are readable by
-root, and by a user who matches all of the process's user and group IDs if the
-process has not changed its user or group IDs.
+Every user can then read another user's command line, CPU times, memory sizes
+and number of open files. The environment, working directory, descriptor list,
+memory regions and private resident size (`USS`) are restricted to root and
+callers whose effective user and group IDs match all the target's real,
+effective and saved IDs while `P_SUGID` is clear. The kernel can still withhold
+values. The helper never sends signals. `pkill` rechecks each target's start
+time locally and signals as the invoking user.
 
-The tools are not finished yet. Once they are, a tool run by a user other than
-root will read process data through the helper when the helper's socket exists,
-and will read process data itself when the helper fails.
+## Choosing a source
+
+The tools choose a source when they need a snapshot. `PROCPS_DARWIN_SOURCE`
+controls that choice:
+
+- Unset or empty: an effective user ID of 0 means local reads. Other users try
+  the helper if `/var/run/procps-helperd.sock` exists at source selection, and
+  otherwise read locally for the whole invocation.
+- `local`: always read locally, even with the helper installed.
+- `helper`: require the helper, even as root. Report errors without falling back
+  to local reads. This does not override access restrictions.
+- Any other value is an error.
+
+In automatic mode a failed helper request makes the tool read that snapshot
+locally. A missing socket, failed socket or peer identity check, or protocol
+version mismatch makes it use local reads for the rest of that invocation. After
+a temporary failure, such as a refused connection, busy helper or timeout, the
+next snapshot tries the helper again. A field denied in a successful reply is
+not a failed request. Local reads can leave gaps in `top` and change what
+`pgrep -f` or `pkill -f` matches. See [Darwin mappings](mappings.md).
+
+Fallback normally produces no diagnostic. To check the helper from a build of
+this project, run:
+
+```sh
+PROCPS_DARWIN_SOURCE=helper PROCPS_DARWIN_LOG=debug target/release/ps -p "$$" -o pid,comm
+```
+
+`PROCPS_DARWIN_LOG` takes a `tracing` filter directive. The tool logs to
+standard error, as readable text on a terminal and JSON otherwise. Leave it
+unset for ordinary use. This setting on the client does not change the daemon's
+log level.
+
+## Activation and upgrades
 
 launchd starts the helper when a tool connects to
 `/var/run/procps-helperd.sock`. The helper exits 60 seconds after it starts or
@@ -38,6 +72,19 @@ members of the `admin` group can read it.
 [`helper-security.md`][security] describes what the helper defends against.
 
 [security]: helper-security.md
+
+Upgrade the tools and helper together. Protocol version 9 adds requests for
+memory totals and descriptor counts without the corresponding lists. Clients and
+helpers do not negotiate versions. If the versions differ, update the launchd
+job to run the matching binary and restart any long-running clients that have
+switched to local reads. With nix-darwin, update the flake input and rebuild.
+For a standalone upgrade, unload the job as for removal, replace the binary and
+configuration, and load the job again. Keep the existing log. Check with
+`PROCPS_DARWIN_SOURCE=helper`.
+
+Installing the helper is optional and independent of the choice of
+[command names](compatibility.md#choosing-command-names). Both layouts include
+`procps-helperd`. Installing the tools alone does not enable a launchd job.
 
 ## Installing with nix-darwin
 
