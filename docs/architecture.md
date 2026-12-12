@@ -26,9 +26,10 @@ The release packages exclude the harness and the test child.
 The `libc` crate already declares `proc_pidinfo`, `proc_pid_rusage`,
 `proc_listallpids`, `proc_bsdinfo`, `proc_taskinfo`, `proc_threadinfo`,
 `proc_vnodepathinfo`, `rusage_info_v4`, `host_statistics64`, `vm_statistics64`
-and `getutxent`. `darwin-proc` adds `kinfo_proc`, `proc_regionwithpathinfo`,
+and `getutxent`. `darwin-proc` adds `kinfo_proc`, `proc_regioninfo`,
 `rusage_info_v6`, the thread-ID flavours and a parser for the `KERN_PROCARGS2`
-buffer. Tests check each added struct's size against the SDK header.
+buffer. The layout tests compare selected sizes and offsets with values from a C
+program built against the macOS 27 SDK.
 
 ## Data model and sources
 

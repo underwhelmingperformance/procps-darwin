@@ -8,6 +8,6 @@ mod child;
 mod parent;
 mod report;
 
-pub use child::run;
+pub use child::entry;
 pub use parent::{Failure, ReadyChild, StartError, start_fixture};
 pub use report::{FixtureReport, Report};
