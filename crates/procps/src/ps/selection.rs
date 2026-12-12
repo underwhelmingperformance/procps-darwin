@@ -62,9 +62,6 @@ pub(crate) enum Selector {
     ProcessGroups(Vec<i32>),
     /// Process IDs (`-p`, `p`, `--pid` and trailing pids).
     Pids(Vec<i32>),
-    /// Process IDs that `ps` reads directly, without listing every process
-    /// (`-q`, `q`, `--quick-pid`, and `-p` on its own).
-    QuickPids(Vec<i32>),
     /// Parent process IDs (`--ppid`).
     Parents(Vec<i32>),
     /// Terminals (`-t`, `t`, `T`, `--tty`).
@@ -75,15 +72,18 @@ pub(crate) enum Selector {
     Commands(Vec<Vec<u8>>),
 }
 
-/// A selection option as the parser reads it, before procps-ng decides
-/// whether `-p` reads its processes directly.
+/// A non-empty list of positive pids in command-line order, including repeats.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Listed {
-    /// A selector.
-    Selector(Selector),
-    /// The process IDs of `-p`, `p` or `--pid`, which `ps` reads directly if
-    /// no other option needs every process (`SEL_PID_TRY_QUICK`).
-    TryQuickPids(Vec<i32>),
+pub(crate) struct PidList(Vec<i32>);
+
+impl PidList {
+    pub(crate) fn parse(value: &[u8]) -> Result<Self, SyntaxError> {
+        parse_list(value, parse_pid).map(Self)
+    }
+
+    pub(crate) fn into_selector(self) -> Selector {
+        Selector::Pids(self.0)
+    }
 }
 
 bitflags::bitflags! {
@@ -122,20 +122,28 @@ bitflags::bitflags! {
     }
 }
 
-/// The processes that the options select.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Selection {
-    /// `-A`, `-e`, or BSD's `a` with `x`: select every process.
-    pub(crate) all: bool,
-    /// The tests of the selection options without values.
-    pub(crate) simple: SimpleTests,
-    /// The selection lists, in the order of the command line.
-    pub(crate) lists: Vec<Selector>,
-    /// BSD's `r`: select only running processes.
-    pub(crate) running_only: bool,
-    /// `-N` and `--deselect`: select the processes that the other options
-    /// do not select.
-    pub(crate) negate: bool,
+pub(crate) enum Selection {
+    Quick(PidList),
+    Normal {
+        predicate: Predicate,
+        /// BSD's `r` also applies to an optimised `-p`.
+        running_only: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Predicate {
+    /// A sole `-p` list, read directly in list order.
+    Direct(PidList),
+    /// The union of the explicit selectors, or the default selection.
+    Table {
+        all: bool,
+        simple: SimpleTests,
+        lists: Vec<Selector>,
+        /// `-N` inverts the result after BSD's `r`.
+        negate: bool,
+    },
 }
 
 /// What the selection needs to know about `ps` itself.
@@ -149,20 +157,46 @@ pub(crate) struct Myself {
 }
 
 impl Selection {
-    /// The pids that `ps` reads directly, in the order of the command line,
-    /// if the selection is `-q` or a `-p` that procps-ng reads directly.
-    pub(crate) fn quick_pids(&self) -> Option<&[i32]> {
-        self.lists.iter().find_map(|selector| match selector {
-            Selector::QuickPids(pids) => Some(pids.as_slice()),
-            _ => None,
-        })
+    /// Only direct reads preserve list order and repetitions.
+    pub(crate) fn direct_pids(&self) -> Option<&[i32]> {
+        match self {
+            Self::Quick(pids)
+            | Self::Normal {
+                predicate: Predicate::Direct(pids),
+                ..
+            } => Some(&pids.0),
+            Self::Normal {
+                predicate: Predicate::Table { .. },
+                ..
+            } => None,
+        }
+    }
+
+    const fn running_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Normal {
+                running_only: true,
+                ..
+            }
+        )
+    }
+
+    const fn negated(&self) -> bool {
+        matches!(
+            self,
+            Self::Normal {
+                predicate: Predicate::Table { negate: true, .. },
+                ..
+            }
+        )
     }
 
     /// The field groups that the selection needs. BSD's `r` needs the
-    /// threads, because they decide whether a process is running.
+    /// threads and the task information as a fallback.
     pub(crate) fn groups(&self) -> &'static [FieldGroup] {
-        if self.running_only {
-            &[FieldGroup::Threads]
+        if self.running_only() {
+            FieldGroup::STATE
         } else {
             &[]
         }
@@ -181,22 +215,28 @@ impl Selection {
         myself: Myself,
         charset: Charset,
     ) -> bool {
-        self.all
-            || ((self.simple.contains(SimpleTests::GIVEN) || self.lists.is_empty())
-                && self.simple_accept(task.process(), myself))
-            || self
-                .lists
+        let Self::Normal {
+            predicate: Predicate::Table {
+                all, simple, lists, ..
+            },
+            ..
+        } = self
+        else {
+            // Every direct candidate came from the pid list itself.
+            return true;
+        };
+        *all || ((simple.contains(SimpleTests::GIVEN) || lists.is_empty())
+            && Self::simple_accept(*simple, task.process(), myself))
+            || lists
                 .iter()
                 .any(|selector| selector.matches(snapshot, task, myself, charset))
     }
 
-    /// Whether the selection can accept a thread and not its process, or the
-    /// reverse. Only `-C` compares a value that a thread has for itself: its
-    /// name.
+    /// Only `-C` compares a thread's own name, and `-A` accepts every task
+    /// regardless of its name.
     pub(crate) fn depends_on_threads(&self) -> bool {
-        self.lists
-            .iter()
-            .any(|selector| matches!(selector, Selector::Commands(_)))
+        matches!(self, Self::Normal { predicate: Predicate::Table { all: false, lists, .. }, .. }
+            if lists.iter().any(|selector| matches!(selector, Selector::Commands(_))))
     }
 
     /// Whether a process might be selected, given whether the selection
@@ -204,10 +244,10 @@ impl Selection {
     /// process's state, which `selects` decides after the requested data
     /// has been read.
     pub(crate) fn may_select(&self, accepted: bool) -> bool {
-        if self.running_only {
-            accepted || self.negate
+        if self.running_only() {
+            accepted || self.negated()
         } else {
-            accepted != self.negate
+            accepted != self.negated()
         }
     }
 
@@ -218,15 +258,14 @@ impl Selection {
     pub(crate) fn selects(&self, accepted: bool, task: &LinuxTask<'_>) -> bool {
         let running = matches!(task.state_letter(), Some('R' | 'D'));
 
-        (accepted && (running || !self.running_only)) != self.negate
+        (accepted && (running || !self.running_only())) != self.negated()
     }
 
     /// Whether `process` passes the tests of the selection options without
     /// values, as procps-ng's `simple_accept` decides.
-    fn simple_accept(&self, process: &Process, myself: Myself) -> bool {
+    fn simple_accept(tests: SimpleTests, process: &Process, myself: Myself) -> bool {
         let info = &process.info;
         let terminal = info.terminal.map(|terminal| terminal.device);
-        let tests = self.simple;
 
         !(tests.contains(SimpleTests::OWN_USER) && info.credentials.euid.as_raw() != myself.euid
             || tests.contains(SimpleTests::OWN_TERMINAL) && terminal != myself.terminal
@@ -255,7 +294,7 @@ impl Selector {
             Self::RealGroups(groups) => groups.contains(&credentials.rgid.as_raw()),
             Self::EffectiveGroups(groups) => groups.contains(&credentials.egid.as_raw()),
             Self::ProcessGroups(groups) => groups.contains(&info.pgid.as_raw()),
-            Self::Pids(pids) | Self::QuickPids(pids) => pids.contains(&info.pid.as_raw()),
+            Self::Pids(pids) => pids.contains(&info.pid.as_raw()),
             Self::Parents(parents) => parents.contains(&info.ppid.as_raw()),
             Self::Sessions(sessions) => linux::session(snapshot, process)
                 .is_some_and(|session| sessions.contains(&session.as_raw())),

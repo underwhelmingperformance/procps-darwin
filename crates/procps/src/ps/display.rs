@@ -12,17 +12,17 @@ use std::{collections::BTreeSet, io::Write};
 
 use darwin_proc::{CalendarTime, Gid, Pid, Status, Uid};
 use procps_core::{
-    Charset, FieldGroup, LinuxTask, ProcessSource, Snapshot, SnapshotRequest, SourceError,
+    Charset, FieldGroup, LinuxTask, Process, ProcessSource, Snapshot, SnapshotRequest, SourceError,
     helper::Caller,
 };
 
 use crate::ps::{
-    error::{InternalError, PsError},
+    error::PsError,
     forest::{self, Branch},
-    format::{Column, Content, Order},
+    format::{Content, Order},
     layout::{self, Layout},
     names::Names,
-    options::{Modifiers, Options, ThreadFlags},
+    options::{DisplayMode, Options},
     print::{self, Cell, Context},
     selection::Myself,
     sort,
@@ -47,41 +47,31 @@ pub(crate) struct Invocation {
     pub(crate) calendar: fn(i64) -> Option<CalendarTime>,
 }
 
-/// The rows of a listing, as procps-ng's `simple_spew` and `fancy_spew`
-/// decide them from the thread display.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Rows {
-    /// A row for each process.
-    Processes,
-    /// A row for each thread: `-L`, `-T` and BSD's `H`.
-    Threads,
-    /// A row for each process, followed by a row for each of its threads:
-    /// BSD's `m` and UNIX's `-m`.
-    ProcessesAndThreads,
+/// A sortable unit. A group is never split into independently sorted rows.
+enum Unit<'a> {
+    Single(LinuxTask<'a>),
+    Group(Group<'a>),
 }
 
-impl Rows {
-    /// The rows that `options` ask for. procps-ng applies the sort options,
-    /// and shows a process tree, in `fancy_spew`, which reads the threads only
-    /// for BSD's `H`. A sorted listing with `-L`, `-T`, `m` or `-m` therefore
-    /// has a row for each process.
-    fn of(options: &Options) -> Self {
-        let threads = options.threads;
-        let fancy = options.forest.is_some() || !options.sort.is_empty();
-
-        if threads.contains(ThreadFlags::LOOSE_TASKS) {
-            return Self::Threads;
+impl<'a> Unit<'a> {
+    fn task(&self) -> LinuxTask<'a> {
+        match self {
+            Self::Single(task) => *task,
+            Self::Group(group) => group.owner.linux_task(),
         }
+    }
+}
 
-        if fancy || !threads.contains(ThreadFlags::SHOW_TASK) {
-            return Self::Processes;
-        }
+struct Group<'a> {
+    owner: &'a Process,
+    threads: Vec<LinuxTask<'a>>,
+}
 
-        if threads.contains(ThreadFlags::SHOW_PROCESS) {
-            Self::ProcessesAndThreads
-        } else {
-            Self::Threads
-        }
+impl<'a> Group<'a> {
+    fn selected(owner: &'a Process, wanted: impl Fn(&LinuxTask<'_>) -> bool) -> Option<Self> {
+        let mut threads = owner.linux_tasks();
+        threads.retain(wanted);
+        (!threads.is_empty()).then_some(Self { owner, threads })
     }
 }
 
@@ -89,6 +79,8 @@ impl Rows {
 /// shows processes and their threads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RowKind {
+    /// A standalone row shows every column.
+    Single,
     /// A process.
     Process,
     /// A thread.
@@ -107,6 +99,37 @@ impl RowKind {
     }
 }
 
+/// Apply the same column applicability to sorting as to display. With
+/// grouped rows a task-only key cannot rearrange the process summaries.
+fn sort_units(rows: &mut Vec<Unit<'_>>, options: &Options, context: &mut Context<'_>) {
+    match options.display {
+        DisplayMode::Grouped => {
+            let applicable = |kind: RowKind| {
+                options
+                    .sort
+                    .iter()
+                    .copied()
+                    .filter(|key| !kind.hides(key.specifier.print))
+                    .collect::<Vec<_>>()
+            };
+            let process_keys = applicable(RowKind::Process);
+            let thread_keys = applicable(RowKind::Thread);
+            sort::sort_by_task(rows, &process_keys, context, Unit::task);
+            for unit in rows {
+                if let Unit::Group(group) = unit {
+                    sort::sort_by_task(&mut group.threads, &thread_keys, context, |task| *task);
+                }
+            }
+        }
+        DisplayMode::Forest(_) => {
+            sort::sort_by_task(rows, &forest::sort_keys(&options.sort), context, Unit::task);
+        }
+        DisplayMode::Processes | DisplayMode::Threads => {
+            sort::sort_by_task(rows, &options.sort, context, Unit::task);
+        }
+    }
+}
+
 /// The request for the data that `options` show: the field groups that the
 /// columns, the sort keys and the selection need, the threads for rows of
 /// threads, and the system statistics for `%mem`. `ps` asks for the data only
@@ -120,10 +143,10 @@ fn data_request(options: &Options, threads_read: bool) -> SnapshotRequest {
             Content::Specifier(specifier) => Some(specifier.printer),
             Content::Text => None,
         });
-    let threads: &[FieldGroup] = match Rows::of(options) {
-        Rows::Processes => &[],
-        Rows::Threads | Rows::ProcessesAndThreads => &[FieldGroup::Threads],
-    };
+    let threads = options
+        .display
+        .needs_threads()
+        .then_some(&FieldGroup::Threads);
     let groups: BTreeSet<_> = printers
         .clone()
         .flat_map(|printer| printer.groups(options.modifiers))
@@ -203,24 +226,15 @@ fn find(snapshot: &Snapshot, pid: Pid) -> Option<usize> {
 /// Linux's `/proc` lists them. Linux does not show its idle tasks, which have
 /// pid 0, in `/proc`, so procps-ng never lists a process with pid 0. `ps`
 /// leaves out `kernel_task`, which has pid 0 on Darwin.
-///
-/// When the rows show threads, repetitions of a pid next to each other in
-/// `-q` give one listing of the process's threads, because procps-ng's
-/// `simple_nexttid` reads the threads of a process again only after another
-/// process. Another process that exists between the repetitions makes
-/// procps-ng list the threads again. For a list such as `A,X,A`, where X does
-/// not exist, procps-ng 4.0.7 crashes with `SIGSEGV`: the failed opening of
-/// X's `task` directory sets `taskdir` to `NULL`, but leaves `taskdir_user`
-/// set to A, so the second A calls `readdir(NULL)`. `ps` deliberately lists
-/// A's threads once.
+/// Each occurrence in a direct list is independent, even when a missing
+/// pid separates two occurrences of the same process.
 fn read(
     options: &Options,
     invocation: &Invocation,
     source: &impl ProcessSource,
 ) -> Result<Listing, SourceError> {
     let selection = &options.selection;
-    let rows = Rows::of(options);
-    let per_thread = rows != Rows::Processes && !selection.all && selection.depends_on_threads();
+    let per_thread = options.display.needs_threads() && selection.depends_on_threads();
     let first = if per_thread {
         SnapshotRequest::default().with(FieldGroup::Threads)
     } else {
@@ -233,7 +247,7 @@ fn read(
             .and_then(|index| identities.processes[index].info.terminal)
             .map(|terminal| terminal.device),
     };
-    let mut candidates: Vec<usize> = match selection.quick_pids() {
+    let candidates: Vec<usize> = match selection.direct_pids() {
         Some(pids) => pids
             .iter()
             .filter_map(|&pid| find(&identities, Pid::from(pid)))
@@ -242,10 +256,6 @@ fn read(
             .filter(|&index| identities.processes[index].info.pid.as_raw() != 0)
             .collect(),
     };
-
-    if rows != Rows::Processes {
-        candidates.dedup();
-    }
 
     let candidates: Vec<usize> = candidates
         .into_iter()
@@ -309,33 +319,9 @@ fn read(
     })
 }
 
-/// Selects tasks from `listing` with the selection of `options`, by the
-/// rules of procps-ng's `simple_spew` and `fancy_spew`. Each result pairs a
-/// task with its `RowKind`. The caller applies the sort keys afterwards. With
-/// rows for processes or for threads, the selection applies to the record
-/// that each row shows, as in procps-ng.
-///
-/// With rows for processes and their threads, procps-ng sorts the tasks by
-/// their process IDs. For each process, the first task that the selection
-/// selects gives the row for the process. That task and every later task of
-/// the process then give a row for a thread, without a further check of the
-/// selection.
-///
-/// When that first task is not the main thread, procps-ng 4.0.7 prints the
-/// process's row again and again and never finishes the listing. Its
-/// `simple_spew` remembers the task's `ID_PID`, which is the thread's ID. The
-/// loop of the thread rows starts at the same task and compares that ID with
-/// the task's `ID_TGID`, which is the process ID, before it moves on. The two
-/// differ, so the loop ends at once and the selection checks the same task
-/// again. `ps` deliberately prints the process's row once and then the thread
-/// rows, as procps-ng does when the first task is the main thread. procps-ng
-/// never finishes such a listing, so only unit tests check this case.
-fn select<'a>(
-    listing: &'a Listing,
-    options: &Options,
-    charset: Charset,
-    rows: Rows,
-) -> Vec<(LinuxTask<'a>, RowKind)> {
+/// Selection applies to each displayed task. In grouped mode a matching
+/// thread contributes its owner once, even if the main thread did not match.
+fn select<'a>(listing: &'a Listing, options: &Options, charset: Charset) -> Vec<Unit<'a>> {
     let data = listing.data();
     let selection = &options.selection;
     let wanted = |task: &LinuxTask<'_>| {
@@ -345,49 +331,21 @@ fn select<'a>(
     };
     let processes = listing.candidates.iter().map(|&row| &data.processes[row]);
 
-    match rows {
-        Rows::Processes => processes
-            .map(procps_core::Process::linux_task)
-            .filter(|task| wanted(task))
-            .map(|task| (task, RowKind::Process))
+    match options.display {
+        DisplayMode::Processes | DisplayMode::Forest(_) => processes
+            .map(Process::linux_task)
+            .filter(wanted)
+            .map(Unit::Single)
             .collect(),
-        Rows::Threads => processes
-            .flat_map(procps_core::Process::linux_tasks)
-            .filter(|task| wanted(task))
-            .map(|task| (task, RowKind::Thread))
+        DisplayMode::Threads => processes
+            .flat_map(Process::linux_tasks)
+            .filter(wanted)
+            .map(Unit::Single)
             .collect(),
-        Rows::ProcessesAndThreads => {
-            let mut processes: Vec<_> = processes.collect();
-            processes.sort_by_key(|process| process.info.pid);
-
-            let tasks: Vec<LinuxTask<'a>> = processes
-                .into_iter()
-                .flat_map(procps_core::Process::linux_tasks)
-                .collect();
-            let mut selected = Vec::new();
-            let mut index = 0;
-
-            while index < tasks.len() {
-                let task = tasks[index];
-
-                if !wanted(&task) {
-                    index += 1;
-                    continue;
-                }
-
-                let pid = task.process().info.pid;
-                selected.push((task, RowKind::Process));
-
-                while let Some(&thread) = tasks.get(index)
-                    && thread.process().info.pid == pid
-                {
-                    selected.push((thread, RowKind::Thread));
-                    index += 1;
-                }
-            }
-
-            selected
-        }
+        DisplayMode::Grouped => processes
+            .filter_map(|process| Group::selected(process, wanted))
+            .map(Unit::Group)
+            .collect(),
     }
 }
 
@@ -398,9 +356,7 @@ fn select<'a>(
 /// # Errors
 ///
 /// Returns an error if `source` cannot take a snapshot, or if `ps` sorts the
-/// processes or shows a process tree and the snapshot has no processes. With
-/// `--signames`, `m` or `-m` and a signal mask column, it returns the bug
-/// that procps-ng reports, before it takes a snapshot.
+/// processes or shows a process tree and the snapshot has no processes.
 pub(crate) fn list(
     options: &Options,
     invocation: &Invocation,
@@ -409,16 +365,9 @@ pub(crate) fn list(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<bool, PsError> {
-    if options.threads.contains(ThreadFlags::SHOW_BOTH)
-        && options.modifiers.contains(Modifiers::SIGNAL_NAMES)
-        && options.columns.iter().any(Column::shows_signal_mask)
-    {
-        return Err(InternalError::SignalNamesWithThreadRows.into());
-    }
-
     // procps-ng's `fancy_spew` sorts and shows process trees.
-    let fancy = options.forest.is_some() || !options.sort.is_empty();
-    let quick = options.selection.quick_pids().is_some();
+    let fancy = options.display.forest().is_some() || !options.sort.is_empty();
+    let quick = options.selection.direct_pids().is_some();
     let listing = read(options, invocation, source).map_err(|error| PsError::Source {
         quick,
         sorted: fancy,
@@ -430,7 +379,7 @@ pub(crate) fn list(
     }
 
     let data = listing.data();
-    let mut rows = select(&listing, options, invocation.charset, Rows::of(options));
+    let mut rows = select(&listing, options, invocation.charset);
     let settings = print::Settings {
         caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
         charset: invocation.charset,
@@ -438,16 +387,11 @@ pub(crate) fn list(
         date_format: options.date_format.clone(),
         page_size: invocation.page_size,
         calendar: invocation.calendar,
-        forest: options.forest,
+        forest: options.display.forest(),
     };
     let mut context = Context::new(data, &listing.identities, settings, Names::new(system));
 
-    let keys = match options.forest {
-        Some(_) => forest::sort_keys(&options.sort),
-        None => options.sort.clone(),
-    };
-
-    sort::sort(&mut rows, &keys, &mut context);
+    sort_units(&mut rows, options, &mut context);
 
     let mut layout = Layout::new(
         &options.columns,
@@ -458,33 +402,45 @@ pub(crate) fn list(
             modifiers: options.modifiers,
         },
     );
-    let both = options.threads.contains(ThreadFlags::SHOW_BOTH);
-    let order: Vec<(usize, Vec<Branch>)> = if options.forest.is_some() {
+    let mut render = |unit: &Unit<'_>, prefix: &[Branch]| {
+        context.set_forest_prefix(prefix);
+        let mut row = |task: &LinuxTask<'_>, kind: RowKind| {
+            layout.row(
+                |specifier, room| {
+                    if kind.hides(specifier.print) {
+                        return Cell::dash();
+                    }
+                    specifier.printer.print(&mut context, task, room)
+                },
+                stdout,
+                stderr,
+            );
+        };
+        match unit {
+            Unit::Single(task) => row(task, RowKind::Single),
+            Unit::Group(group) => {
+                row(&group.owner.linux_task(), RowKind::Process);
+                for thread in &group.threads {
+                    row(thread, RowKind::Thread);
+                }
+            }
+        }
+    };
+    if options.display.forest().is_some() {
         let processes: Vec<_> = rows
             .iter()
-            .map(|(task, _)| (task.process().info.pid, task.process().info.ppid))
+            .map(|unit| {
+                let info = &unit.task().process().info;
+                (info.pid, info.ppid)
+            })
             .collect();
-
-        forest::rows(&processes)
+        for (index, prefix) in forest::rows(&processes) {
+            render(&rows[index], &prefix);
+        }
     } else {
-        (0..rows.len()).map(|index| (index, Vec::new())).collect()
-    };
-
-    for (index, prefix) in order {
-        let (task, kind) = &rows[index];
-
-        context.set_forest_prefix(&prefix);
-        layout.row(
-            |specifier, room| {
-                if both && kind.hides(specifier.print) {
-                    return Cell::dash();
-                }
-
-                specifier.printer.print(&mut context, task, room)
-            },
-            stdout,
-            stderr,
-        );
+        for unit in &rows {
+            render(unit, &[]);
+        }
     }
 
     Ok(layout.finish(stdout, stderr))
@@ -495,6 +451,7 @@ mod tests {
     use std::{
         cell::RefCell,
         ffi::OsString,
+        fmt::Write as _,
         time::{Duration, SystemTime},
     };
 
@@ -511,9 +468,9 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Invocation, Rows, data_request, list, read, select};
+    use super::{Invocation, data_request, list, read, select};
     use crate::ps::{
-        error::{InternalError, PsError},
+        error::PsError,
         options::{Command, Modifiers, Options},
         parser,
         print::tests::{TAKEN, UPTIME, resources, snapshot, system, task},
@@ -647,9 +604,9 @@ mod tests {
     fn selected_rows(options: &Options, source: &impl ProcessSource) -> Vec<i32> {
         let listing = read(options, &invocation(), source).expect("the fixtures have a snapshot");
 
-        select(&listing, options, Charset::Utf8, Rows::of(options))
+        select(&listing, options, Charset::Utf8)
             .iter()
-            .map(|(task, _)| task.process().info.pid.as_raw())
+            .map(|unit| unit.task().process().info.pid.as_raw())
             .collect()
     }
 
@@ -693,10 +650,12 @@ mod tests {
     #[case::commands(&["-C", "sleep,cat"], &[60, 61])]
     #[case::parents(&["--ppid", "50"], &[60, 61, 100, 300])]
     #[case::pids_in_list_order(&["-p", "61,60"], &[61, 60])]
+    #[case::repeated_pids(&["-p", "61,60,61"], &[61,60,61])]
+    #[case::running_pids(&["r", "-p", "100,60,61,100"], &[100,61,100])]
+    #[case::trailing_pids(&["61", "60", "61"], &[60,61])]
     #[case::quick_pids_twice(&["-q", "60,60"], &[60, 60])]
     #[case::pids_with_another_list(&["-p", "61,60", "-u", "502"], &[60, 61, 200])]
     #[case::running(&["r", "-A"], &[61, 100])]
-    #[case::running_quick(&["r", "-q", "60,61"], &[61])]
     #[case::lists_and_simple_selection(&["-a", "-u", "502"], &[60, 61, 100, 200])]
     #[case::kernel_task_never(&["-u", "0"], &[1])]
     #[case::long_user(&["--user", "502"], &[200])]
@@ -713,6 +672,32 @@ mod tests {
         #[case] expected: &[i32],
     ) {
         assert_eq!(selected_pids(line), expected);
+    }
+
+    #[rstest]
+    #[case::all(&["-A", "-p", "60"], &[1,50,60,61,100,200,300])]
+    #[case::missing(&["-A", "-p", "999"], &[1,50,60,61,100,200,300])]
+    #[case::every(&["--pid=60", "-e"], &[1,50,60,61,100,200,300])]
+    #[case::bsd_all(&["ax", "p60"], &[1,50,60,61,100,200,300])]
+    #[case::terminal(&["-a", "-p", "200"], &[60,61,100,200])]
+    #[case::bsd_terminal(&["a", "-p", "200"], &[50,60,61,100,200])]
+    #[case::bsd_user(&["x", "-p", "200,999"], &[50,60,61,100,200,300])]
+    #[case::non_leaders(&["-d", "--pid=1"], &[1,60,61,100,300])]
+    #[case::negated_running(&["r", "-N", "-a", "-p", "200"], &[1,50,60,200,300])]
+    fn pid_lists_are_additive(#[case] selectors: &[&str], #[case] expected: &[i32]) {
+        for extra in [&[][..], &["--sort=pid"], &["-p", "999"]] {
+            let line = [selectors, extra, &["-o", "pid="]].concat();
+            let (stdout, stderr, result) = listed(&line);
+            let mut rows = String::new();
+            for pid in expected {
+                writeln!(rows, "{pid:5}").expect("writing to a string succeeds");
+            }
+            assert_eq!(
+                (stdout, stderr, result.ok()),
+                (rows, String::new(), Some(true)),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
@@ -827,6 +812,51 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::state(&["-A", "-o", "pid,s"], "  PID S\n   60 R\n")]
+    #[case::state_with_memory(&["-A", "-o", "pid,s,rss"], "  PID S   RSS\n   60 R 16384\n")]
+    #[case::running(&["r", "-A", "-o", "pid"], "  PID\n   60\n")]
+    #[case::running_with_state(&["r", "-A", "-o", "pid,s"], "  PID S\n   60 R\n")]
+    #[case::running_with_memory(&["r", "-A", "-o", "pid,s,rss"], "  PID S   RSS\n   60 R 16384\n")]
+    fn state_and_running_selection_use_task_info_when_the_thread_read_fails(
+        #[case] line: &[&str],
+        #[case] expected: &str,
+    ) {
+        let mut process = fixture(60, 50, "sleep", 60, 50, 501, true);
+        process.threads = Some(Field::Failed);
+        let (stdout, stderr, result) = listed_from(line, vec![process]);
+
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (expected, "", Some(true))
+        );
+    }
+
+    #[rstest]
+    #[case::state("s", "  PID\n   60\n   61\n")]
+    #[case::stack_start("start_stack", "  PID\n   61\n   60\n")]
+    fn sorting_reads_task_info_even_when_no_column_needs_it(
+        #[case] key: &str,
+        #[case] expected: &str,
+    ) {
+        let mut first = fixture(60, 50, "sleep", 60, 50, 501, true);
+        first.threads = Some(Field::Available(vec![thread(1, b"", RunState::Running)]));
+        let mut second = fixture(61, 50, "cat", 60, 50, 501, true);
+        second.threads = Some(Field::Denied);
+        second.usage.as_mut().expect("task data").task = Field::Available(darwin_proc::TaskInfo {
+            virtual_size: 0,
+            running_threads: 0,
+            ..task()
+        });
+        let (stdout, stderr, result) =
+            listed_from(&["-A", "--sort", key, "-o", "pid"], vec![first, second]);
+
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (expected, "", Some(true))
+        );
+    }
+
     #[test]
     fn without_a_selected_process_ps_prints_the_header_and_reports_it() {
         let (stdout, stderr, result) = listed(&["-p", "999"]);
@@ -889,55 +919,169 @@ mod tests {
     )]
     #[case::processes_and_threads(
         &["m", "-o", "pid,lwp,stat,time,comm", "-p", "400"],
-        "  PID   LWP STAT     TIME COMMAND\n  400     - -    00:00:01 worker\n    -   401 Sl   00:00:01 -\n    -   402 Rl   00:00:02 -\n    -   403 Sl   00:00:00 -\n"
+        "  PID   LWP STAT     TIME COMMAND\n  400     - -    00:00:02 worker\n    -   401 Sl   00:00:01 -\n    -   402 Rl   00:00:02 -\n    -   403 Sl   00:00:00 -\n"
     )]
     #[case::unix_processes_and_threads(
         &["-m", "-o", "pid,tid,comm", "-q", "400,60"],
-        "  PID   TID COMMAND\n   60     - sleep\n    -     1 -\n  400     - worker\n    -   401 -\n    -   402 -\n    -   403 -\n"
+        "  PID   TID COMMAND\n  400     - worker\n    -   401 -\n    -   402 -\n    -   403 -\n   60     - sleep\n    -     1 -\n"
     )]
     #[case::thread_by_name(&["-L", "-C", "io", "-o", "pid,lwp,comm"], "  PID   LWP COMMAND\n  400   402 io\n")]
     #[case::thread_by_name_with_its_time(&["-L", "-C", "io", "-o", "lwp,s,time"], "  LWP S     TIME\n  402 R 00:00:02\n")]
     // procps-ng 4.0.7 crashes when a pid that does not exist separates two
-    // copies of a pid. `ps` lists the pid's threads once.
-    #[case::quick_pid_after_a_missing_pid(&["-L", "-o", "lwp", "-q", "400,999,400"], "  LWP\n  401\n  402\n  403\n")]
+    // copies of a pid. Skip only the missing pid.
+    #[case::quick_pid_after_a_missing_pid(&["-L", "-o", "lwp", "-q", "400,999,400"], "  LWP\n  401\n  402\n  403\n  401\n  402\n  403\n")]
     // procps-ng 4.0.7 prints the process's row for ever when the first task
     // that the selection selects is not the main thread. `ps` prints the row
-    // once, and then the rows of that thread and of the later threads.
+    // once, then only the selected thread.
     #[case::process_whose_main_thread_is_not_selected(
         &["m", "-C", "io", "-o", "pid,lwp,comm"],
-        "  PID   LWP COMMAND\n  400     - io\n    -   402 -\n    -   403 -\n"
+        "  PID   LWP COMMAND\n  400     - worker\n    -   402 -\n"
     )]
-    // procps-ng reads the threads of a pid in the list of `-q` only when the
-    // previous pid that exists is a different process.
-    #[case::quick_pid_after_itself(&["-L", "-o", "lwp", "-q", "400,400"], "  LWP\n  401\n  402\n  403\n")]
+    #[case::quick_pid_after_itself(&["-L", "-o", "lwp", "-q", "400,400"], "  LWP\n  401\n  402\n  403\n  401\n  402\n  403\n")]
     #[case::quick_pid_after_another(
         &["-L", "-o", "lwp", "-q", "400,60,400"],
         "  LWP\n  401\n  402\n  403\n    1\n  401\n  402\n  403\n"
     )]
+    #[case::quick_groups_with_missing_and_non_adjacent_pids(
+        &["m", "-o", "pid,tid", "-q", "60,999,60,400,60"],
+        "  PID   TID\n   60     -\n    -     1\n   60     -\n    -     1\n  400     -\n    -   401\n    -   402\n    -   403\n   60     -\n    -     1\n"
+    )]
     #[case::processes_and_threads_of_a_quick_pid_after_itself(
         &["-m", "-o", "pid,tid", "-q", "400,400"],
-        "  PID   TID\n  400     -\n    -   401\n    -   402\n    -   403\n"
+        "  PID   TID\n  400     -\n    -   401\n    -   402\n    -   403\n  400     -\n    -   401\n    -   402\n    -   403\n"
+    )]
+    #[case::group_by_running_threads(
+        &["r", "-m", "-o", "pid,tid,s,comm", "-p", "60,400"],
+        "  PID   TID S COMMAND\n  400     - - worker\n    -   402 R -\n"
+    )]
+    #[case::matching_main_and_last(
+        &["m", "-C", "worker", "-o", "pid,tid,comm"],
+        "  PID   TID COMMAND\n  400     - worker\n    -   401 -\n    -   403 -\n"
     )]
     #[case::running_threads(&["r", "-L", "-o", "lwp,s", "-p", "400"], "  LWP S\n  402 R\n")]
     #[case::per_thread_values(
         &["-L", "-o", "lwp,maj_flt,min_flt,pri,cls,rtprio", "-p", "400"],
         "  LWP  MAJFL  MINFL PRI CLS RTPRIO\n  401      -      -  19  TS      -\n  402      -      -  87  RR     47\n  403      -      -  19  TS      -\n"
     )]
-    #[case::sorted_unix_threads(&["-L", "--sort=pid", "-o", "pid,lwp", "-p", "400"], "  PID   LWP\n  400   400\n")]
+    #[case::sorted_unix_threads(&["-L", "--sort=pid", "-o", "pid,lwp", "-p", "400"], "  PID   LWP\n  400   401\n  400   402\n  400   403\n")]
+    #[case::sorted_spid(&["-T", "--sort=-spid", "-o", "pid,spid", "-p", "400"], "  PID  SPID\n  400   403\n  400   402\n  400   401\n")]
+    #[case::grouped_thread_states(
+        &["m", "--sort=pid", "-o", "pid,stat,comm", "-p", "400"],
+        "  PID STAT COMMAND\n  400 -    worker\n    - Sl   -\n    - Rl   -\n    - Sl   -\n"
+    )]
     #[case::sorted_processes_and_threads(
         &["m", "--sort=pid", "-o", "pid,lwp,comm", "-p", "400"],
-        "  PID   LWP COMMAND\n  400     - worker\n"
+        "  PID   LWP COMMAND\n  400     - worker\n    -   401 -\n    -   402 -\n    -   403 -\n"
     )]
     #[case::sorted_bsd_threads(
         &["H", "--sort=-lwp", "-o", "pid,lwp,comm", "-p", "400"],
         "  PID   LWP COMMAND\n  400   403 worker\n  400   402 io\n  400   401 worker\n"
     )]
-    fn ps_lists_threads_as_procps_ng_lists_them(#[case] line: &[&str], #[case] expected: &str) {
+    fn ps_lists_the_selected_threads(#[case] line: &[&str], #[case] expected: &str) {
         let (stdout, stderr, result) = listed_from(line, threaded_fixtures());
 
         assert_eq!(
             (stdout.as_str(), stderr.as_str(), result.ok()),
             (expected, "", Some(true))
+        );
+    }
+
+    #[rstest]
+    #[case::thread_only(
+        "-tid",
+        "  400     -\n    -   403\n    -   402\n    -   401\n  500     -\n    -   502\n    -   501\n"
+    )]
+    #[case::process_only(
+        "-pid",
+        "  500     -\n    -   501\n    -   502\n  400     -\n    -   401\n    -   402\n    -   403\n"
+    )]
+    #[case::both(
+        "-time",
+        "  500     -\n    -   501\n    -   502\n  400     -\n    -   402\n    -   401\n    -   403\n"
+    )]
+    #[case::process_tie(
+        "uid,-tid",
+        "  400     -\n    -   403\n    -   402\n    -   401\n  500     -\n    -   502\n    -   501\n"
+    )]
+    #[case::multi_key(
+        "pid,-time,-tid",
+        "  400     -\n    -   402\n    -   401\n    -   403\n  500     -\n    -   502\n    -   501\n"
+    )]
+    fn grouped_sort_keeps_the_owner_and_its_threads_together(
+        #[case] keys: &str,
+        #[case] expected: &str,
+    ) {
+        let mut processes = threaded_fixtures();
+        let mut second = fixture(500, 1, "server", 500, 500, 501, false);
+        second.usage.as_mut().expect("task data").task = Field::Available(darwin_proc::TaskInfo {
+            user_time: Duration::from_secs(4),
+            ..task()
+        });
+        second.threads = Some(Field::Available(
+            [502, 501]
+                .map(|id| ThreadInfo {
+                    user_time: Duration::from_millis(1500),
+                    ..thread(id, b"", RunState::Waiting)
+                })
+                .to_vec(),
+        ));
+        processes.push(second);
+        let (stdout, stderr, result) = listed_from(
+            &["m", "-p", "400,500", "--sort", keys, "-o", "pid=,tid="],
+            processes,
+        );
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (expected, "", Some(true))
+        );
+    }
+
+    #[rstest]
+    #[case::ascending("tid", "    7\n9223372036854775808\n18446744073709551615\n")]
+    #[case::descending("-tid", "18446744073709551615\n9223372036854775808\n    7\n")]
+    fn thread_ids_use_the_full_unsigned_range(#[case] order: &str, #[case] expected: &str) {
+        let mut process = fixture(60, 50, "sleep", 60, 50, 501, true);
+        process.threads = Some(Field::Available(
+            [u64::MAX, 7, 1 << 63]
+                .map(|id| thread(id, b"", RunState::Waiting))
+                .to_vec(),
+        ));
+        let (stdout, stderr, result) = listed_from(
+            &["-L", "-p", "60", "--sort", order, "-o", "tid="],
+            vec![process],
+        );
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (expected, "", Some(true))
+        );
+    }
+
+    #[test]
+    fn a_group_needs_at_least_one_matching_thread() {
+        let (stdout, stderr, result) = listed_from(
+            &["m", "r", "-p", "60", "-o", "pid,lwp"],
+            threaded_fixtures(),
+        );
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            ("  PID   LWP\n", "", Some(false))
+        );
+    }
+
+    #[rstest]
+    #[case::denied(Field::Denied)]
+    #[case::empty(Field::Available(Vec::new()))]
+    fn a_group_without_threads_shows_the_fallback_task(#[case] threads: Field<Vec<ThreadInfo>>) {
+        let mut process = fixture(60, 50, "sleep", 60, 50, 501, true);
+        process.threads = Some(threads);
+        let (stdout, stderr, result) = listed_from(&["m", "-o", "pid,tid,comm"], vec![process]);
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (
+                "  PID   TID COMMAND\n   60     - sleep\n    -    60 -\n",
+                "",
+                Some(true)
+            )
         );
     }
 
@@ -960,6 +1104,9 @@ mod tests {
                     .filter(|process| process.info.pid == Pid::from(400))
                 {
                     process.info.status = Status::Zombie;
+                    if let Some(usage) = &mut process.usage {
+                        usage.task = Field::Unsupported;
+                    }
                     process.threads = request
                         .wants(FieldGroup::Threads)
                         .then_some(Field::Unsupported);
@@ -976,9 +1123,14 @@ mod tests {
     // task with the process's name, as a zombie is on Linux.
     #[rstest]
     #[case::thread_name(&["-L", "-C", "io", "-o", "lwp,s,nlwp,rss"], "  LWP S NLWP   RSS\n", false)]
+    #[case::grouped(
+        &["m", "-C", "worker,io", "-o", "pid,lwp,s,rss"],
+        "  PID   LWP S   RSS\n  400     - -     0\n    -   400 Z     -\n",
+        true
+    )]
     #[case::process_name(
         &["-L", "-C", "worker,io", "-o", "lwp,s,nlwp,rss"],
-        "  LWP S NLWP   RSS\n  400 Z    1 16384\n",
+        "  LWP S NLWP   RSS\n  400 Z    1     0\n",
         true
     )]
     fn a_candidate_that_becomes_a_zombie_has_no_threads(
@@ -1041,6 +1193,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::sorted_threads(&["-L", "--sort=pid", "-o", "pid"])]
     #[case::unix_threads(&["-L", "-o", "pid"])]
     #[case::bsd_threads(&["H", "-o", "pid"])]
     #[case::processes_and_threads(&["m", "-o", "pid"])]
@@ -1051,11 +1204,10 @@ mod tests {
         );
     }
 
-    // procps-ng's `fancy_spew` reads the threads only for BSD's `H`.
     #[test]
     fn a_sorted_listing_of_processes_does_not_read_the_threads() {
         assert_eq!(
-            data_request(&options(&["-L", "--sort=pid", "-o", "pid"]), false),
+            data_request(&options(&["--sort=pid", "-o", "pid"]), false),
             SnapshotRequest::default()
         );
     }
@@ -1143,21 +1295,33 @@ mod tests {
         );
     }
 
-    // procps-ng's `check_header_width` removes the flags of a signal mask
-    // column for `--signames`, and `lists_and_needs` needs them for `m`.
     #[rstest]
-    #[case::bsd(&["m", "--signames", "-o", "pid,caught"])]
-    #[case::unix(&["-m", "--signames", "s"])]
-    fn signal_names_with_rows_of_threads_are_a_bug(#[case] line: &[&str]) {
-        assert_matches!(
-            listed(line),
-            (stdout, _, Err(PsError::Internal(InternalError::SignalNamesWithThreadRows)))
-                if stdout.is_empty()
+    #[case::caught("pid,caught", "  PID CAUGHT\n12345 -\n    - HUP,BUS,SEGV,TERM\n")]
+    #[case::ignored("pid,ignored", "  PID IGNORED\n12345 -\n    - PIPE\n")]
+    #[case::blocked("pid,blocked", "  PID BLOCKED\n12345 -\n    - -\n")]
+    #[case::pending("pid,pending", "  PID PENDING\n12345 -\n    - -\n")]
+    #[case::wide(
+        "caught,pid",
+        "CAUGHT                        PID\n-                           12345\nHUP,BUS,SEGV,TERM               -\n"
+    )]
+    fn signal_names_preserve_row_applicability(
+        #[values("m", "-m")] mode: &str,
+        #[case] columns: &str,
+        #[case] expected: &str,
+    ) {
+        let mut process = fixture(12345, 1, "worker", 12345, 12345, 501, false);
+        process.info.caught_signals = darwin_proc::SignalSet::from(0x4601);
+        process.info.ignored_signals = darwin_proc::SignalSet::from(0x1000);
+        let (stdout, stderr, result) = listed_from(
+            &[mode, "--signames", "-o", columns, "-p", "12345"],
+            vec![process],
+        );
+        assert_eq!(
+            (stdout.as_str(), stderr.as_str(), result.ok()),
+            (expected, "", Some(true))
         );
     }
 
-    // procps-ng lists the rows when no column shows a signal mask, and when
-    // the rows are not processes followed by their threads.
     #[rstest]
     #[case::no_mask_column(
         &["m", "--signames", "-o", "pid,comm", "-p", "400"],
@@ -1167,10 +1331,7 @@ mod tests {
         &["-L", "--signames", "-o", "pid,caught", "-p", "400"],
         "  PID CAUGHT\n  400 -\n  400 -\n  400 -\n"
     )]
-    fn signal_names_are_no_bug_without_both_conditions(
-        #[case] line: &[&str],
-        #[case] expected: &str,
-    ) {
+    fn signal_names_leave_other_displays_unchanged(#[case] line: &[&str], #[case] expected: &str) {
         let (stdout, stderr, result) = listed_from(line, threaded_fixtures());
 
         assert_eq!(
@@ -1188,17 +1349,20 @@ mod tests {
     #[case::identity(&["-o", "pid,comm"], SnapshotRequest::default())]
     #[case::command_line(&["-o", "args"], SnapshotRequest::default().with(FieldGroup::Arguments))]
     #[case::command_names(&["c", "-o", "args"], SnapshotRequest::default())]
-    #[case::state(&["-o", "stat"], SnapshotRequest::default().with(FieldGroup::Threads))]
+    #[case::state(&["-o", "stat"], threads_and(&[FieldGroup::Usage]))]
+    #[case::state_letter(&["-o", "s"], threads_and(&[FieldGroup::Usage]))]
+    #[case::sgi_p(&["-o", "sgi_p"], threads_and(&[FieldGroup::Usage]))]
+    #[case::stack_start(&["-o", "stackp"], usage())]
     #[case::memory(
         &["-o", "%mem"],
         SnapshotRequest::default().with(FieldGroup::Usage).with_system()
     )]
-    #[case::regions(
-        &["-o", "trs"],
-        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions)
-    )]
+    #[case::regions(&["-o", "trs"], usage().with(FieldGroup::Regions))]
+    #[case::data_and_stack(&["-o", "size"], usage().with(FieldGroup::Regions))]
     #[case::sort_key(&["-o", "pid", "--sort", "cmd"], SnapshotRequest::default().with(FieldGroup::Arguments))]
-    #[case::running(&["r", "-o", "pid"], SnapshotRequest::default().with(FieldGroup::Threads))]
+    #[case::running(&["r", "-o", "pid"], threads_and(&[FieldGroup::Usage]))]
+    #[case::sort_by_state(&["-o", "pid", "--sort=state"], threads_and(&[FieldGroup::Usage]))]
+    #[case::sort_by_stack_start(&["-o", "pid", "--sort=stackp"], usage())]
     #[case::environment(&["-o", "environ"], SnapshotRequest::default().with(FieldGroup::Environment))]
     #[case::command_line_and_environment(
         &["e", "-o", "args"],
@@ -1213,7 +1377,7 @@ mod tests {
     )]
     #[case::unique(
         &["-o", "uss"],
-        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions)
+        usage().with(FieldGroup::Regions)
     )]
     #[case::identity_values(&["-o", "exe,supgid,supgrp,lim"], SnapshotRequest::default())]
     #[case::read_bytes(&["-o", "rbytes"], SnapshotRequest::default().with(FieldGroup::Usage))]
@@ -1225,7 +1389,7 @@ mod tests {
     )]
     #[case::sort_by_unique(
         &["-o", "pid", "--sort", "uss"],
-        SnapshotRequest::default().with(FieldGroup::Usage).with(FieldGroup::Regions)
+        usage().with(FieldGroup::Regions)
     )]
     #[case::sort_by_code(
         &["-o", "pid", "--sort", "vm_exe"],
@@ -1278,7 +1442,7 @@ mod tests {
     )]
     #[case::running(
         &["r", "-u", "502", "-o", "pid"],
-        vec![for_pids(SnapshotRequest::default().with(FieldGroup::Threads), &[200])]
+        vec![for_pids(threads_and(&[FieldGroup::Usage]), &[200])]
     )]
     #[case::command_name_without_thread_rows(
         &["-C", "sleep", "-o", "pid,trs"],
@@ -1290,7 +1454,7 @@ mod tests {
     #[case::running_negated(
         &["r", "-N", "-u", "502", "-o", "pid"],
         vec![for_pids(
-            SnapshotRequest::default().with(FieldGroup::Threads),
+            threads_and(&[FieldGroup::Usage]),
             &[1, 50, 60, 61, 100, 200, 300]
         )]
     )]
@@ -1335,6 +1499,10 @@ mod tests {
     #[rstest]
     #[case::thread_name(
         &["-L", "-C", "io", "-o", "pid,lwp,trs"],
+        vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
+    )]
+    #[case::sorted_group(
+        &["m", "--sort=pid", "-C", "io", "-o", "pid,lwp,trs"],
         vec![threads_and(&[]), for_pids(only(&[FieldGroup::Usage, FieldGroup::Regions]), &[400])]
     )]
     #[case::main_thread_name(

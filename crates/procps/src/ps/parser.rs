@@ -22,12 +22,13 @@ use crate::{
         format::{FormatError, Formats, Settings, SortFormat, Source},
         help::Section,
         options::{
-            Command, Forest, FormatFlags, FormatModifiers, Header, Info, Modifiers, Options,
-            Screen, ThreadFlags,
+            Command, DisplayMode, Forest, FormatFlags, FormatModifiers, Header, Info, Modifiers,
+            Options, Screen, ThreadFlags,
         },
         personality::{self, Personality},
         selection::{
-            self, Listed, Selection, Selector, SimpleSelect, SimpleTests, Terminal, parse_list,
+            self, PidList, Predicate, Selection, Selector, SimpleSelect, SimpleTests, Terminal,
+            parse_list,
         },
         system::System,
     },
@@ -141,6 +142,13 @@ const LONG_OPTIONS: [&str; 37] = [
     "width",
 ];
 
+/// Only an explicit pid option (not trailing pids) can use a direct read.
+#[derive(Clone, Debug)]
+enum Listed {
+    Selector(Selector),
+    TryQuickPids(PidList),
+}
+
 /// The selection options of one parse of the command line.
 #[derive(Clone, Debug, Default)]
 struct Selecting {
@@ -148,6 +156,7 @@ struct Selecting {
     negate: bool,
     running_only: bool,
     lists: Vec<Listed>,
+    quick: Vec<PidList>,
     simple: SimpleSelect,
 }
 
@@ -194,6 +203,7 @@ impl State {
 
 /// What a successful parse gives, apart from the state.
 struct Outcome {
+    display: DisplayMode,
     formats: Formats,
     simple: SimpleTests,
 }
@@ -369,7 +379,7 @@ impl<S: System> Parser<'_, S> {
     /// One parse of the command line.
     fn pass(&mut self) -> Result<Outcome, Stop> {
         self.parse_all_options()?;
-        self.thread_option_check()?;
+        let display = self.thread_option_check()?;
 
         let ps_format = self.system.variable("PS_FORMAT");
         let state = &mut self.state;
@@ -401,7 +411,11 @@ impl<S: System> Parser<'_, S> {
             state.screen.columns = OUTBUF_SIZE;
         }
 
-        Ok(Outcome { formats, simple })
+        Ok(Outcome {
+            display,
+            formats,
+            simple,
+        })
     }
 
     /// Reads each argument, as procps-ng's `parse_all_options` does.
@@ -559,14 +573,13 @@ impl<S: System> Parser<'_, S> {
             }
             b'o' => self.state.sort_format.defer(value, Source::UnixO),
             b'p' => {
-                let pids = parse_list(value, selection::parse_pid)?;
-
-                self.state.selection.lists.push(Listed::TryQuickPids(pids));
+                self.state
+                    .selection
+                    .lists
+                    .push(Listed::TryQuickPids(PidList::parse(value)?));
             }
             b'q' => {
-                let pids = parse_list(value, selection::parse_pid)?;
-
-                self.select(Selector::QuickPids(pids));
+                self.state.selection.quick.push(PidList::parse(value)?);
             }
             b's' => {
                 let sessions = parse_list(value, selection::parse_pid)?;
@@ -689,14 +702,13 @@ impl<S: System> Parser<'_, S> {
             b'k' => self.state.sort_format.defer(value, Source::GnuSort),
             b'o' => self.state.sort_format.defer(value, Source::BsdO),
             b'p' => {
-                let pids = parse_list(value, selection::parse_pid)?;
-
-                self.state.selection.lists.push(Listed::TryQuickPids(pids));
+                self.state
+                    .selection
+                    .lists
+                    .push(Listed::TryQuickPids(PidList::parse(value)?));
             }
             _ => {
-                let pids = parse_list(value, selection::parse_pid)?;
-
-                self.select(Selector::QuickPids(pids));
+                self.state.selection.quick.push(PidList::parse(value)?);
             }
         }
 
@@ -852,13 +864,17 @@ impl<S: System> Parser<'_, S> {
             "User" => Selector::RealUsers(self.users(value)?),
             "group" => Selector::EffectiveGroups(self.groups(value)?),
             "pid" => {
-                let pids = parse_list(value, selection::parse_pid)?;
-
-                self.state.selection.lists.push(Listed::TryQuickPids(pids));
+                self.state
+                    .selection
+                    .lists
+                    .push(Listed::TryQuickPids(PidList::parse(value)?));
                 return Ok(());
             }
             "ppid" => Selector::Parents(parse_list(value, selection::parse_ppid)?),
-            "quick-pid" => Selector::QuickPids(parse_list(value, selection::parse_pid)?),
+            "quick-pid" => {
+                self.state.selection.quick.push(PidList::parse(value)?);
+                return Ok(());
+            }
             "sid" => Selector::Sessions(parse_list(value, selection::parse_pid)?),
             "tty" => Selector::Terminals(self.terminals(value)?),
             _ => Selector::EffectiveUsers(self.users(value)?),
@@ -957,13 +973,14 @@ impl<S: System> Parser<'_, S> {
 
     /// Checks the thread options and decides how threads are shown, as
     /// procps-ng's `thread_option_check` does.
-    fn thread_option_check(&mut self) -> Result<(), SyntaxError> {
+    fn thread_option_check(&mut self) -> Result<DisplayMode, SyntaxError> {
         let state = &mut self.state;
         let threads = state.threads;
 
         if threads.is_empty() {
-            state.threads = ThreadFlags::SHOW_PROCESS;
-            return Ok(());
+            return Ok(state
+                .forest
+                .map_or(DisplayMode::Processes, DisplayMode::Forest));
         }
 
         if state.forest.is_some() {
@@ -984,50 +1001,34 @@ impl<S: System> Parser<'_, S> {
             return Err(SyntaxError::LWithT);
         }
 
-        if threads.contains(ThreadFlags::B_H) {
-            state.threads |= ThreadFlags::SHOW_PROCESS | ThreadFlags::LOOSE_TASKS;
+        if threads.intersects(ThreadFlags::U_T | ThreadFlags::U_L)
+            && threads.intersects(m | ThreadFlags::B_H)
+        {
+            state.threads |= ThreadFlags::MUST_USE;
         }
 
-        if threads.intersects(m) {
-            state.threads |=
-                ThreadFlags::SHOW_PROCESS | ThreadFlags::SHOW_TASK | ThreadFlags::SHOW_BOTH;
-        }
-
-        if threads.intersects(ThreadFlags::U_T | ThreadFlags::U_L) {
-            if threads.intersects(m | ThreadFlags::B_H) {
-                state.threads |= ThreadFlags::MUST_USE;
-            } else {
-                state.threads |= ThreadFlags::SHOW_TASK;
-            }
-        }
-
-        Ok(())
+        Ok(if threads.intersects(m) {
+            DisplayMode::Grouped
+        } else {
+            DisplayMode::Threads
+        })
     }
 
     /// The command for a successful parse, after the checks of procps-ng's
     /// `arg_check_conflicts`.
     fn command(&self, outcome: Outcome) -> Result<Command, QuickPidConflict> {
         let state = &self.state;
-        let selection = &state.selection;
-        let lists = quick_pids(
-            &selection.lists,
-            state.forest.is_some(),
+        let selection = state.selection.resolve(
+            outcome.simple,
+            outcome.display.forest().is_some(),
             !outcome.formats.sort.is_empty(),
-            selection.negate,
         )?;
 
         Ok(Command::Run(Box::new(Options {
-            selection: Selection {
-                all: selection.all,
-                simple: outcome.simple,
-                lists,
-                running_only: selection.running_only,
-                negate: selection.negate,
-            },
+            selection,
             columns: outcome.formats.columns,
             sort: outcome.formats.sort,
-            threads: state.threads,
-            forest: state.forest,
+            display: outcome.display,
             header: state.header,
             modifiers: state.modifiers,
             date_format: state.date_format.clone(),
@@ -1037,58 +1038,57 @@ impl<S: System> Parser<'_, S> {
     }
 }
 
-/// Decides whether `-p`, `p` and `--pid` read their processes directly, and
-/// checks the uses of `-q`, as procps-ng's `arg_check_conflicts` does.
-fn quick_pids(
-    listed: &[Listed],
-    forest: bool,
-    sorted: bool,
-    negate: bool,
-) -> Result<Vec<Selector>, QuickPidConflict> {
-    let count = |quick: fn(&Listed) -> bool| listed.iter().filter(|listed| quick(listed)).count();
-    let mut quick = count(|listed| matches!(listed, Listed::Selector(Selector::QuickPids(_))));
-    let try_quick = count(|listed| matches!(listed, Listed::TryQuickPids(_)));
-    let direct =
-        try_quick == 1 && quick == 0 && listed.len() == try_quick && !forest && !sorted && !negate;
+impl Selecting {
+    /// Resolve the selection after both parser passes and format checks.
+    fn resolve(
+        &self,
+        simple: SimpleTests,
+        forest: bool,
+        sorted: bool,
+    ) -> Result<Selection, QuickPidConflict> {
+        let additive = self.all || simple.contains(SimpleTests::GIVEN);
+        if let Some(pids) = self.quick.first() {
+            if self.quick.len() > 1 {
+                return Err(QuickPidConflict::Twice);
+            }
+            if !self.lists.is_empty() || additive || self.running_only {
+                return Err(QuickPidConflict::Selection);
+            }
+            if forest {
+                return Err(QuickPidConflict::Forest);
+            }
+            if sorted {
+                return Err(QuickPidConflict::Sort);
+            }
+            if self.negate {
+                return Err(QuickPidConflict::Negation);
+            }
+            return Ok(Selection::Quick(pids.clone()));
+        }
 
-    if direct {
-        quick += try_quick;
-    }
-
-    let lists: Vec<Selector> = listed
-        .iter()
-        .map(|listed| match listed {
-            Listed::Selector(selector) => selector.clone(),
-            Listed::TryQuickPids(pids) if direct => Selector::QuickPids(pids.clone()),
-            Listed::TryQuickPids(pids) => Selector::Pids(pids.clone()),
+        let predicate = match self.lists.as_slice() {
+            [Listed::TryQuickPids(pids)] if !additive && !forest && !sorted && !self.negate => {
+                Predicate::Direct(pids.clone())
+            }
+            lists => Predicate::Table {
+                all: self.all,
+                simple,
+                lists: lists
+                    .iter()
+                    .cloned()
+                    .map(|list| match list {
+                        Listed::Selector(selector) => selector,
+                        Listed::TryQuickPids(pids) => pids.into_selector(),
+                    })
+                    .collect(),
+                negate: self.negate,
+            },
+        };
+        Ok(Selection::Normal {
+            predicate,
+            running_only: self.running_only,
         })
-        .collect();
-
-    if quick > 1 {
-        return Err(QuickPidConflict::Twice);
     }
-
-    if quick == 0 {
-        return Ok(lists);
-    }
-
-    if lists.len() > quick {
-        return Err(QuickPidConflict::Selection);
-    }
-
-    if forest {
-        return Err(QuickPidConflict::Forest);
-    }
-
-    if sorted {
-        return Err(QuickPidConflict::Sort);
-    }
-
-    if negate {
-        return Err(QuickPidConflict::Negation);
-    }
-
-    Ok(lists)
 }
 
 /// The error for the UNIX option `option` without its argument.
@@ -1152,9 +1152,9 @@ mod tests {
         error::{InternalError, PsError, QuickPidConflict, SyntaxError, Warning},
         format::{Column, Content, Order, SortKey},
         help::Section,
-        options::{Command, Forest, Header, Info, Modifiers, Options, Screen, ThreadFlags},
+        options::{Command, DisplayMode, Forest, Header, Info, Modifiers, Options, Screen},
         personality::Personality,
-        selection::{Selection, Selector, SimpleTests, Terminal},
+        selection::{PidList, Predicate, Selection, Selector, SimpleTests, Terminal},
         specifier,
         system::{Letters, WindowSize, testing::FakeSystem},
     };
@@ -1224,8 +1224,7 @@ mod tests {
             selection,
             columns,
             sort: Vec::new(),
-            threads: ThreadFlags::SHOW_PROCESS,
-            forest: None,
+            display: DisplayMode::Processes,
             header: Header::Single,
             modifiers: Modifiers::empty(),
             date_format: None,
@@ -1237,21 +1236,31 @@ mod tests {
         }
     }
 
-    fn selection(simple: SimpleTests, lists: Vec<Selector>) -> Selection {
-        Selection {
-            all: false,
-            simple,
-            lists,
+    fn table(all: bool, simple: SimpleTests, lists: Vec<Selector>, negate: bool) -> Selection {
+        Selection::Normal {
+            predicate: Predicate::Table {
+                all,
+                simple,
+                lists,
+                negate,
+            },
             running_only: false,
-            negate: false,
+        }
+    }
+
+    fn selection(simple: SimpleTests, lists: Vec<Selector>) -> Selection {
+        table(false, simple, lists, false)
+    }
+
+    fn direct(pid: &[u8]) -> Selection {
+        Selection::Normal {
+            predicate: Predicate::Direct(PidList::parse(pid).expect("a valid pid list")),
+            running_only: false,
         }
     }
 
     fn all() -> Selection {
-        Selection {
-            all: true,
-            ..selection(SimpleTests::empty(), Vec::new())
-        }
+        table(true, SimpleTests::empty(), Vec::new(), false)
     }
 
     fn run(options: Options) -> (Vec<Warning>, Outcome) {
@@ -1306,13 +1315,12 @@ mod tests {
             run(Options {
                 modifiers: Modifiers::FULL,
                 ..options(
-                    Selection {
-                        all: true,
-                        ..selection(
-                            SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL,
-                            Vec::new()
-                        )
-                    },
+                    table(
+                        true,
+                        SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL,
+                        Vec::new(),
+                        false
+                    ),
                     columns(&[
                         "uid_hack", "pid", "ppid", "c", "stime", "tname", "time", "cmd"
                     ])
@@ -1342,13 +1350,7 @@ mod tests {
 
         assert_eq!(
             parsed(&["-p", "1", "-o", "pid=,comm="], &[]),
-            run(options(
-                selection(
-                    SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL,
-                    vec![Selector::QuickPids(vec![1])]
-                ),
-                columns
-            ))
+            run(options(direct(b"1"), columns))
         );
     }
 
@@ -1402,7 +1404,7 @@ mod tests {
                     specifier: ppid,
                     order: Order::Descending,
                 }],
-                forest: Some(Forest::Gnu),
+                display: DisplayMode::Forest(Forest::Gnu),
                 header: Header::None,
                 modifiers: Modifiers::COMMAND_NAMES
                     | Modifiers::ENVIRONMENT
@@ -1530,7 +1532,7 @@ mod tests {
         &["-p", "1", "f"],
         &[],
         Options {
-            forest: Some(Forest::Bsd),
+            display: DisplayMode::Forest(Forest::Bsd),
             ..options(bsd(vec![Selector::Pids(vec![1])]), columns(&BSD_DEFAULT))
         }
     )]
@@ -1538,11 +1540,11 @@ mod tests {
         &["-p", "1", "-N"],
         &[],
         options(
-            Selection { negate: true, ..unix(vec![Selector::Pids(vec![1])]) },
+            table(false, SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL, vec![Selector::Pids(vec![1])], true),
             columns(&UNIX_DEFAULT)
         )
     )]
-    #[case::binary_pid(&["-p", "0b11"], &[], options(unix(vec![Selector::QuickPids(vec![3])]), columns(&UNIX_DEFAULT)))]
+    #[case::binary_pid(&["-p", "0b11"], &[], options(direct(b"3"), columns(&UNIX_DEFAULT)))]
     #[case::sessions_before_groups(&["-g", "20"], &[], options(unix(vec![Selector::Sessions(vec![20])]), columns(&UNIX_DEFAULT)))]
     #[case::groups(&["-g", "staff"], &[], options(unix(vec![Selector::EffectiveGroups(vec![20])]), columns(&UNIX_DEFAULT)))]
     #[case::trailing_pid(&["1"], &[], options(bsd(vec![Selector::Pids(vec![1])]), columns(&BSD_DEFAULT)))]
@@ -1575,7 +1577,7 @@ mod tests {
     #[case::running(
         &["r"],
         &[],
-        options(Selection { running_only: true, ..bsd(Vec::new()) }, columns(&BSD_DEFAULT))
+        options(Selection::Normal { running_only: true, predicate: Predicate::Table { all: false, simple: SimpleTests::OWN_USER | SimpleTests::HAS_TERMINAL, lists: Vec::new(), negate: false } }, columns(&BSD_DEFAULT))
     )]
     #[case::y_with_bsd_long(
         &["-y", "l"],
@@ -1589,12 +1591,7 @@ mod tests {
         &["-m", "-L", "u"],
         &[],
         Options {
-            threads: ThreadFlags::U_M
-                | ThreadFlags::U_L
-                | ThreadFlags::SHOW_PROCESS
-                | ThreadFlags::SHOW_TASK
-                | ThreadFlags::SHOW_BOTH
-                | ThreadFlags::MUST_USE,
+            display: DisplayMode::Grouped,
             ..options(
                 bsd(Vec::new()),
                 columns(&[
@@ -1790,13 +1787,12 @@ mod tests {
         assert_eq!(
             parsed(&["-N", "-u", "x"], &[]),
             run(Options {
-                selection: Selection {
-                    negate: true,
-                    ..selection(
-                        SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL,
-                        vec![Selector::EffectiveUsers(vec![u32::MAX])]
-                    )
-                },
+                selection: table(
+                    false,
+                    SimpleTests::OWN_USER | SimpleTests::OWN_TERMINAL,
+                    vec![Selector::EffectiveUsers(vec![u32::MAX])],
+                    true
+                ),
                 ..options(all(), columns(&UNIX_DEFAULT))
             })
         );
@@ -1805,6 +1801,12 @@ mod tests {
     #[rstest]
     #[case::twice(&["-q", "1", "-q", "2"], QuickPidConflict::Twice)]
     #[case::selection(&["-q", "1", "-p", "2"], QuickPidConflict::Selection)]
+    #[case::running(&["r", "-q", "60,61"], QuickPidConflict::Selection)]
+    #[case::all(&["-A", "q1"], QuickPidConflict::Selection)]
+    #[case::every(&["--quick-pid=1", "-e"], QuickPidConflict::Selection)]
+    #[case::simple(&["-a", "-q", "1"], QuickPidConflict::Selection)]
+    #[case::bsd(&["x", "q1"], QuickPidConflict::Selection)]
+    #[case::bsd_all(&["ax", "q1"], QuickPidConflict::Selection)]
     #[case::forest(&["-q", "1", "f"], QuickPidConflict::Forest)]
     #[case::sort(&["-q", "1", "--sort", "pid"], QuickPidConflict::Sort)]
     #[case::negation(&["-q", "1", "-N"], QuickPidConflict::Negation)]
@@ -1882,7 +1884,7 @@ mod tests {
         assert_eq!(
             parsed(&["-ef"], &[("PS_PERSONALITY", "bsd")]),
             run(Options {
-                forest: Some(Forest::Bsd),
+                display: DisplayMode::Forest(Forest::Bsd),
                 modifiers: Modifiers::ENVIRONMENT,
                 ..options(
                     selection(

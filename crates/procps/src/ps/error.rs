@@ -341,13 +341,6 @@ pub(crate) enum InternalError {
     /// `-c` with a format that has no `PRI` column.
     #[error("internal error: no PRI for -c option")]
     NoPriForC,
-    /// `--signames`, BSD's `m` or UNIX's `-m`, and a signal mask column.
-    /// procps-ng's `check_header_width` replaces the column's flags with
-    /// `CF_UNLIMITED` for `--signames`, which removes the flags that say
-    /// whether a process's row or a thread's row shows the column, and
-    /// `lists_and_needs` then reports a bug.
-    #[error("please report this bug")]
-    SignalNamesWithThreadRows,
 }
 
 impl InternalError {
@@ -356,7 +349,6 @@ impl InternalError {
         match self {
             Self::NoPidForJ => "src/ps/sortformat.c:902",
             Self::NoPriForC => "src/ps/sortformat.c:917",
-            Self::SignalNamesWithThreadRows => "src/ps/display.c:252",
         }
     }
 }
@@ -535,6 +527,10 @@ mod tests {
     #[case::internal(
         PsError::Internal(InternalError::NoPriForC),
         &b"/tmp/ps:src/ps/sortformat.c:917: internal error: no PRI for -c option\n"[..]
+    )]
+    #[case::quick_selection(
+        PsError::QuickPid(QuickPidConflict::Selection),
+        &b"q/-q/--quick-pid cannot be combined with other selection options.\n"[..]
     )]
     #[case::quick_pid(
         PsError::QuickPid(QuickPidConflict::Sort),

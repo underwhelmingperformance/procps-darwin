@@ -169,7 +169,7 @@ impl Value {
     /// The order of `self` and `other`, which come from the same item.
     pub(crate) fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Self::Missing, Self::Missing) => Ordering::Equal,
+            (Self::Missing, Self::Missing) | (Self::Same, Self::Same) => Ordering::Equal,
             (Self::Missing, _) => Ordering::Less,
             (_, Self::Missing) => Ordering::Greater,
             (Self::Signed(left), Self::Signed(right)) => left.cmp(right),
@@ -177,22 +177,37 @@ impl Value {
             (Self::Real(left), Self::Real(right)) => left.total_cmp(right),
             (Self::Text(left), Self::Text(right)) => left.cmp(right),
             (Self::Version(left), Self::Version(right)) => version_order::compare(left, right),
-            _ => Ordering::Equal,
+            (
+                Self::Signed(_)
+                | Self::Unsigned(_)
+                | Self::Real(_)
+                | Self::Text(_)
+                | Self::Version(_)
+                | Self::Same,
+                _,
+            ) => {
+                unreachable!("mixed sort key families")
+            }
         }
     }
 }
 
 impl Item {
     /// The field groups that the value comes from.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the table must explicitly cover identity-only and unsupported sort items"
+    )]
     pub(crate) const fn groups(self) -> &'static [FieldGroup] {
-        use FieldGroup::{FileDescriptors, Regions, Threads, Usage};
+        use FieldGroup::{FileDescriptors, Regions, Usage};
 
         match self {
             Self::Cmdline => &[FieldGroup::Arguments],
-            Self::State => &[Threads],
+            Self::State => FieldGroup::STATE,
             Self::OpenFiles => &[FileDescriptors],
             Self::SmapPrvTotal | Self::VmExe => &[Usage, Regions],
-            Self::FltMaj
+            Self::AddrStackStart
+            | Self::FltMaj
             | Self::FltMin
             | Self::IoReadBytes
             | Self::IoWriteBytes
@@ -219,7 +234,88 @@ impl Item {
             | Self::Instructions
             | Self::MaxFootprint
             | Self::Wired => &[Usage],
-            _ => &[],
+            Self::AddrCodeEnd
+            | Self::AddrCodeStart
+            | Self::AddrCurrEip
+            | Self::AddrCurrEsp
+            | Self::Architecture
+            | Self::AutogrpId
+            | Self::AutogrpNice
+            | Self::CapsPermitted
+            | Self::Cgname
+            | Self::Cgroup
+            | Self::Cmd
+            | Self::DockerId
+            | Self::Exe
+            | Self::Flags
+            | Self::IdEgid
+            | Self::IdEgroup
+            | Self::IdEuid
+            | Self::IdEuser
+            | Self::IdFgid
+            | Self::IdFgroup
+            | Self::IdFuid
+            | Self::IdFuser
+            | Self::IdLogin
+            | Self::IdPgrp
+            | Self::IdPid
+            | Self::IdPpid
+            | Self::IdRgid
+            | Self::IdRgroup
+            | Self::IdRuid
+            | Self::IdRuser
+            | Self::IdSession
+            | Self::IdSgid
+            | Self::IdSgroup
+            | Self::IdSuid
+            | Self::IdSuser
+            | Self::IdTgid
+            | Self::IdTpgid
+            | Self::IoReadChars
+            | Self::IoReadOps
+            | Self::IoWriteCbytes
+            | Self::IoWriteChars
+            | Self::IoWriteOps
+            | Self::Lxcname
+            | Self::MemShrPgs
+            | Self::Nice
+            | Self::Noop
+            | Self::NsCgroup
+            | Self::NsIpc
+            | Self::NsMnt
+            | Self::NsNet
+            | Self::NsPid
+            | Self::NsTime
+            | Self::NsUser
+            | Self::NsUts
+            | Self::OomAdj
+            | Self::OomScore
+            | Self::Processor
+            | Self::ProcessorNode
+            | Self::RssRlim
+            | Self::SdMach
+            | Self::SdOuid
+            | Self::SdSeat
+            | Self::SdSess
+            | Self::SdSlice
+            | Self::SdUnit
+            | Self::SdUunit
+            | Self::Sigblocked
+            | Self::Sigcatch
+            | Self::Sigignore
+            | Self::Signals
+            | Self::Sigpending
+            | Self::SmapHugeTlbprv
+            | Self::SmapPss
+            | Self::Supgids
+            | Self::Supgroups
+            | Self::TicsBegan
+            | Self::TimeElapsed
+            | Self::TtyName
+            | Self::VmData
+            | Self::VmLib
+            | Self::VmStack
+            | Self::WchanName => &[],
         }
     }
 
@@ -323,7 +419,7 @@ impl Item {
                 Value::Text(context.names().group(credentials.svgid.as_raw()).to_vec())
             }
             Self::IdPgrp => Value::Signed(info.pgid.as_raw().into()),
-            Self::IdPid => i64::try_from(task.id()).map_or(Value::Missing, Value::Signed),
+            Self::IdPid => Value::Unsigned(task.id()),
             Self::IdPpid => Value::Signed(info.ppid.as_raw().into()),
             Self::IdSession => linux::session(context.identities(), process)
                 .map_or(Value::Missing, |session| {
@@ -421,13 +517,17 @@ impl Item {
 /// Sorts `rows` by the tasks' values for each of `keys` in turn, as
 /// procps-ng's `fancy_spew` does. Each sort is stable, so the last key is the
 /// most significant, and rows that every key finds equal keep their order. A
-/// key whose order is [`Order::Ignored`] does not sort. Each row has a task
-/// and a value, such as the kind of row, that moves with it.
-pub(crate) fn sort<'a, T>(
-    rows: &mut Vec<(LinuxTask<'a>, T)>,
+/// key whose order is [`Order::Ignored`] does not sort. `task` identifies
+/// the task that supplies each row's sort value.
+pub(crate) fn sort_by_task<'a, T>(
+    rows: &mut Vec<T>,
     keys: &[SortKey],
     context: &mut Context<'_>,
+    task: impl Fn(&T) -> LinuxTask<'a>,
 ) {
+    if rows.len() < 2 {
+        return;
+    }
     for key in keys {
         let descending = match key.order {
             Order::Ascending => false,
@@ -435,9 +535,23 @@ pub(crate) fn sort<'a, T>(
             Order::Ignored => continue,
         };
         let item = key.specifier.sort;
-        let mut valued: Vec<(Value, (LinuxTask<'a>, T))> = rows
+        // All non-missing observations for an item must use one comparator.
+        // Check this while gathering keys, not just for pairs the sort visits.
+        let mut family = None;
+        let mut valued: Vec<(Value, T)> = rows
             .drain(..)
-            .map(|row| (item.value(context, &row.0), row))
+            .map(|row| {
+                let value = item.value(context, &task(&row));
+                if !matches!(value, Value::Missing) {
+                    let kind = std::mem::discriminant(&value);
+                    assert_eq!(
+                        *family.get_or_insert(kind),
+                        kind,
+                        "mixed sort key families for {item:?}"
+                    );
+                }
+                (value, row)
+            })
             .collect();
 
         valued.sort_by(|(left, _), (right, _)| {
@@ -470,7 +584,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Value, sort};
+    use super::{Value, sort_by_task};
     use crate::ps::{
         format::{Order, SortKey},
         names::Names,
@@ -515,17 +629,13 @@ mod tests {
             settings(Modifiers::empty()),
             Names::new(&system),
         );
-        let mut tasks: Vec<_> = snapshot
-            .processes
-            .iter()
-            .map(|process| (process.linux_task(), ()))
-            .collect();
+        let mut tasks: Vec<_> = snapshot.processes.iter().map(Process::linux_task).collect();
 
-        sort(&mut tasks, &keys, &mut context);
+        sort_by_task(&mut tasks, &keys, &mut context, |task| *task);
 
         let pids: Vec<i32> = tasks
             .iter()
-            .map(|(task, ())| task.process().info.pid.as_raw())
+            .map(|task| task.process().info.pid.as_raw())
             .collect();
 
         assert_eq!(pids, expected);
@@ -629,17 +739,13 @@ mod tests {
         let system = system();
         let snapshot = snapshot(processes);
         let mut context = Context::new(&snapshot, &snapshot, settings, Names::new(&system));
-        let mut tasks: Vec<_> = snapshot
-            .processes
-            .iter()
-            .map(|process| (process.linux_task(), ()))
-            .collect();
+        let mut tasks: Vec<_> = snapshot.processes.iter().map(Process::linux_task).collect();
 
-        sort(&mut tasks, &[key], &mut context);
+        sort_by_task(&mut tasks, &[key], &mut context, |task| *task);
 
         tasks
             .iter()
-            .map(|(task, ())| task.process().info.pid.as_raw())
+            .map(|task| task.process().info.pid.as_raw())
             .collect()
     }
 
@@ -968,24 +1074,61 @@ mod tests {
             settings(Modifiers::empty()),
             Names::new(&system),
         );
-        let mut tasks: Vec<_> = snapshot
-            .processes
-            .iter()
-            .map(|process| (process.linux_task(), ()))
-            .collect();
+        let mut tasks: Vec<_> = snapshot.processes.iter().map(Process::linux_task).collect();
 
-        sort(
+        sort_by_task(
             &mut tasks,
             &[key("pid", Order::Descending), key("ni", Order::Ascending)],
             &mut context,
+            |task| *task,
         );
 
         let pids: Vec<i32> = tasks
             .iter()
-            .map(|(task, ())| task.process().info.pid.as_raw())
+            .map(|task| task.process().info.pid.as_raw())
             .collect();
 
         assert_eq!(pids, expected);
+    }
+
+    #[rstest]
+    #[case::ascending(Order::Ascending, [10, 30, 20])]
+    #[case::descending(Order::Descending, [20, 10, 30])]
+    fn missing_keys_tie_and_reverse_with_the_sort(
+        #[case] order: Order,
+        #[case] expected: [i32; 3],
+    ) {
+        let mut processes = three();
+        processes[0].usage = None;
+        processes[2].usage = None;
+        assert_eq!(sorted(processes, key("time", order)), expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "mixed sort key families")]
+    fn different_key_families_cannot_compare_equal() {
+        let _ = Value::Text(Vec::new()).compare(&Value::Signed(0));
+    }
+
+    #[rstest]
+    #[case::signed(vec![Value::Signed(-1), Value::Signed(-1), Value::Signed(0)])]
+    #[case::unsigned(vec![Value::Unsigned(0), Value::Unsigned(1 << 63), Value::Unsigned(u64::MAX)])]
+    #[case::real(vec![Value::Real(-0.0), Value::Real(0.0), Value::Real(f64::INFINITY), Value::Real(f64::NAN)])]
+    #[case::text(vec![Value::Text(b"a".to_vec()), Value::Text(b"b".to_vec())])]
+    #[case::version(vec![Value::Version(b"tty2".to_vec()), Value::Version(b"tty10".to_vec())])]
+    #[case::same(vec![Value::Same, Value::Same])]
+    fn each_key_family_gives_a_total_order(#[case] mut values: Vec<Value>) {
+        values.insert(0, Value::Missing);
+        for a in &values {
+            for b in &values {
+                assert_eq!(a.compare(b), b.compare(a).reverse());
+                for c in &values {
+                    if a.compare(b).is_le() && b.compare(c).is_le() {
+                        assert!(a.compare(c).is_le());
+                    }
+                }
+            }
+        }
     }
 
     #[rstest]
