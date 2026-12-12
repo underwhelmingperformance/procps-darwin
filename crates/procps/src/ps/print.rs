@@ -234,6 +234,7 @@ pub(crate) struct Context<'a> {
     /// The identity of every process, which the session columns search for
     /// another member of a zombie's process group.
     identities: &'a Snapshot,
+    snapshot: &'a Snapshot,
     caller: Caller,
     clock: Clock,
     /// The time that `ps` started listing, in seconds since the Unix epoch
@@ -294,6 +295,7 @@ impl<'a> Context<'a> {
 
         Self {
             identities,
+            snapshot,
             caller: settings.caller,
             clock: Clock::new(snapshot),
             now,
@@ -332,6 +334,12 @@ impl<'a> Context<'a> {
     /// The identity of every process.
     pub(crate) const fn identities(&self) -> &'a Snapshot {
         self.identities
+    }
+
+    /// Prefer the sampled group members when a later lookup supplies extra
+    /// peers.
+    pub(crate) fn session(&self, process: &Process) -> Option<darwin_proc::Pid> {
+        linux::session(self.snapshot, process).or_else(|| linux::session(self.identities, process))
     }
 
     /// The snapshot's clock.

@@ -903,7 +903,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::alias(&["/opt/bin/pkill-ng", "sleep", "-0"], "", vec![(Pid::from(10), 0), (Pid::from(20), 0)])]
+    #[case::alias(&["/opt/bin/pkill-ng", "-0", "sleep"], "", vec![(Pid::from(10), 0), (Pid::from(20), 0)])]
     #[case::cluster(&["pkill", "-cp10", "-31"], "1\n", vec![(Pid::from(10), 31)])]
     #[case::abbreviated(&["pkill", "--sig=0", "--older=0", "-p10"], "", vec![(Pid::from(10), 0)])]
     #[case::default_signal(&["pkill", "sleep"], "", vec![(Pid::from(10), libc::SIGTERM), (Pid::from(20), libc::SIGTERM)])]
@@ -1181,6 +1181,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unresolved_terminal(&["-t", "ttys001"], false)]
+    #[case::unresolved_terminal_and_wrong_pid(&["-t", "ttys001", "-p", "20"], true)]
     #[case::environment(&["--env", "A"], false)]
     #[case::state(&["-r", "R"], false)]
     #[case::session(&["-s", "20"], false)]
@@ -1197,6 +1199,10 @@ mod tests {
         target.arguments = Some(Field::Denied);
         target.threads = Some(Field::Failed);
         target.environment = Some(Field::Denied);
+        target.info.terminal = Some(darwin_proc::Terminal {
+            device: -1,
+            foreground_group: Pid::from(10),
+        });
         let processes = vec![process(0, "kernel_task"), process(1, "self"), target];
         assert_eq!(
             pgrep_output(

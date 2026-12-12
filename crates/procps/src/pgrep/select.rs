@@ -228,10 +228,6 @@ fn passes_filters(
         && filters
             .older
             .is_none_or(|older| clock.elapsed_seconds(info.start_time) >= i64::from(older))
-        && filters
-            .terminals
-            .as_ref()
-            .is_none_or(|terminals| terminals.contains(&terminal_name(process)))
         && options
             .operation
             .handler()
@@ -240,6 +236,15 @@ fn passes_filters(
         return Decision::NoMatch;
     }
     let mut decision = Decision::Match;
+    if let Some(terminals) = &filters.terminals {
+        let name = match (options.operation.mode(), info.terminal) {
+            (Mode::Pkill, Some(terminal)) => terminal.name(),
+            _ => Some(terminal_name(process)),
+        };
+        decision = name.map_or(Decision::Unknown, |name| {
+            Decision::known(terminals.contains(&name))
+        });
+    }
     if let Some(sessions) = &filters.sessions {
         decision = decision.and(session(snapshot, process).map_or(Decision::Unknown, |id| {
             Decision::known(sessions.contains(&Id::Value(Session(id))))

@@ -460,7 +460,13 @@ pub(crate) fn run(
                 .iter()
                 .any(|process| linux::session(&snapshot, process).is_none())
         {
-            Some(source.snapshot(&SnapshotRequest::default())?)
+            match source.snapshot(&SnapshotRequest::default()) {
+                Ok(peers) => Some(peers),
+                Err(error) => {
+                    tracing::debug!(%error, "cannot read additional process group members");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -623,7 +629,7 @@ mod tests {
         render(options, &source)
     }
 
-    fn render(options: &Options, source: &Sequence) -> Result<String, SourceError> {
+    fn render(options: &Options, source: &impl ProcessSource) -> Result<String, SourceError> {
         let system = system();
         let invocation = Invocation {
             program: "top".as_ref(),
@@ -896,6 +902,62 @@ mod tests {
                 pids
             ),
             (true, true, 1, 1, vec![20, 10])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::vanished_peer(false, "   30    40\n   10    20\n   20    20")]
+    #[case::failed_read(true, "   10    20\n   20    20\n   30     -")]
+    fn a_supplemental_read_only_fills_missing_sessions(
+        #[case] fail: bool,
+        #[case] expected: &str,
+    ) -> Result<(), SourceError> {
+        struct Peers {
+            selected: Sequence,
+            fail: bool,
+        }
+
+        impl ProcessSource for Peers {
+            fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
+                if request.selected().is_some() {
+                    return self.selected.snapshot(request);
+                }
+                if self.fail {
+                    return Err(SourceError::TimedOut);
+                }
+                let mut peer = busy(40, 0, 0, 0);
+                peer.info.pgid = Pid::from(30);
+                peer.session = procps_core::Field::Available(Pid::from(40));
+                Sequence::new(vec![snapshot(101.0, vec![peer], host(&[ticks(0, 0, 0)]))])
+                    .snapshot(request)
+            }
+        }
+
+        let mut first = busy(10, 0, 0, 0);
+        first.info.status = Status::Zombie;
+        let mut live = busy(20, 0, 0, 0);
+        live.info.pgid = Pid::from(10);
+        live.session = procps_core::Field::Available(Pid::from(20));
+        let mut second = busy(30, 0, 0, 0);
+        second.info.status = Status::Zombie;
+        let source = Peers {
+            selected: Sequence::new(vec![snapshot(
+                100.0,
+                vec![first, live, second],
+                host(&[ticks(0, 0, 0)]),
+            )]),
+            fail,
+        };
+        let mut options = once();
+        options.filter = Filter::Pids(vec![Pid::from(10), Pid::from(20), Pid::from(30)]);
+        options.window.flags.remove(WindowFlags::SHOW_FOREST);
+        options.window.fields = vec![(Field::Pid, true), (Field::Sid, true)];
+        options.window.sort = Field::Sid;
+        let output = render(&options, &source)?;
+        assert_eq!(
+            output.split_once("  PID   SID\n").map(|(_, rows)| rows),
+            Some(format!("{expected}\n\n").as_str())
         );
         Ok(())
     }
