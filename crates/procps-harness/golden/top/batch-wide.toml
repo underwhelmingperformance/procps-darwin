@@ -5,7 +5,7 @@ Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie
 [top summary]
 
   PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND
-{session} ********* 20   0 ***************  0.0 *************** S session-leader --procps-harness-session
+{parent} ********* 20   0 ***************  0.0 *************** S harness-parent --procps-harness-fixture --parent
 {a1} ********* 20   0 ***************  0.0 *************** S  `- harness-alpha --procps-harness-fixture
 
 """
@@ -13,3 +13,4 @@ stderr = ""
 
 [fixtures]
 a1 = "running"
+parent = "running"

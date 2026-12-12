@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-w gives the command line the rest of a wide line"
-command = ["top", "-b", "-n", "1", "-w", "150", "-p", "{session},{a1}"]
+command = ["top", "-b", "-n", "1", "-w", "150", "-p", "{parent},{a1}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"

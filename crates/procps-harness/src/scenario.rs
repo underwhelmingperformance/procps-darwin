@@ -136,6 +136,7 @@ pub struct Scenario {
     pending: bool,
     pub(crate) command: Vec<Argument>,
     pub(crate) fixtures: Vec<FixtureSpec>,
+    fixture_tree: bool,
     /// Variables for the command's environment. The session leader adds them
     /// after the harness's own variables, so a variable named `TZ` replaces the
     /// harness's value. The leader sets `LC_ALL=C` only if the table sets no
@@ -162,6 +163,13 @@ impl Scenario {
     #[must_use]
     pub fn is_pending(&self) -> bool {
         self.pending
+    }
+
+    /// In a `top` tree the first fixture starts the others, then sleeps. The
+    /// session leader can be running when `top` reads it, so it cannot be the
+    /// root.
+    pub(crate) fn fixture_tree(&self) -> Option<(&FixtureSpec, &[FixtureSpec])> {
+        self.fixtures.split_first().filter(|_| self.fixture_tree)
     }
 
     /// Whether the `[environment]` table sets a locale variable: `LANG` or any
@@ -194,6 +202,12 @@ pub(crate) struct ScenarioDocument {
     command: Vec<String>,
     #[serde(default, rename = "fixture", skip_serializing_if = "Vec::is_empty")]
     fixtures: Vec<FixtureSpec>,
+    #[serde(
+        default,
+        rename = "fixture-tree",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    fixture_tree: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     environment: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Mask::is_empty")]
@@ -205,6 +219,8 @@ pub(crate) struct ScenarioDocument {
 pub(crate) enum ScenarioError {
     #[error("the command is empty")]
     NoCommand,
+    #[error("fixture-tree requires top and at least two fixtures")]
+    FixtureTree,
     #[error(
         "fixture name {0:?} must be letters, digits, `-` and `_`, and not {SESSION:?} or \
          {COMMAND:?}"
@@ -259,8 +275,9 @@ impl TryFrom<ScenarioDocument> for Scenario {
     type Error = ScenarioError;
 
     fn try_from(document: ScenarioDocument) -> Result<Self, Self::Error> {
-        if document.command.is_empty() {
-            return Err(ScenarioError::NoCommand);
+        let tool = document.command.first().ok_or(ScenarioError::NoCommand)?;
+        if document.fixture_tree && (tool != "top" || document.fixtures.len() < 2) {
+            return Err(ScenarioError::FixtureTree);
         }
 
         if let Some(reserved) = ["PATH", "HOME"]
@@ -354,6 +371,7 @@ impl TryFrom<ScenarioDocument> for Scenario {
             pending: document.pending,
             command,
             fixtures: document.fixtures,
+            fixture_tree: document.fixture_tree,
             environment: document.environment,
             mask: document.mask,
         })
@@ -367,6 +385,7 @@ impl From<Scenario> for ScenarioDocument {
             pending: scenario.pending,
             command: scenario.command.iter().map(ToString::to_string).collect(),
             fixtures: scenario.fixtures,
+            fixture_tree: scenario.fixture_tree,
             environment: scenario.environment,
             mask: scenario.mask,
         }
@@ -648,6 +667,7 @@ comm = "harness-beta"
                 .into_iter()
                 .map(str::parse)
                 .collect::<Result<_, _>>()?,
+            fixture_tree: false,
             fixtures: vec![
                 FixtureSpec {
                     name: "a1".to_owned(),
@@ -706,6 +726,43 @@ comm = "harness-beta"
         assert_eq!(toml::to_string(&scenario)?.parse::<Scenario>()?, scenario);
 
         Ok(())
+    }
+
+    #[test]
+    fn a_top_fixture_tree_round_trips_through_toml() -> Result<(), Box<dyn std::error::Error>> {
+        let text = BY_NAME.replace(
+            r#"command = ["pgrep", "-s", "0", "harness-alpha"]"#,
+            r#"command = ["top", "-b", "-p", "{a1},{b1}"]
+fixture-tree = true"#,
+        );
+        let scenario: Scenario = text.parse()?;
+
+        let fixtures = by_name()?.fixtures;
+        assert_eq!(scenario.fixture_tree(), fixtures.split_first());
+        assert_eq!(toml::to_string(&scenario)?.parse::<Scenario>()?, scenario);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_child("top", "")]
+    #[case::not_top("pkill", "[[fixture]]\nname = \"child\"\ncomm = \"test\"")]
+    fn a_fixture_tree_needs_top_and_a_child(#[case] tool: &str, #[case] child: &str) {
+        let text = format!(
+            r#"
+description = "invalid fixture tree"
+command = ["{tool}"]
+fixture-tree = true
+[[fixture]]
+name = "root"
+comm = "test"
+{child}
+"#
+        );
+
+        assert_matches!(
+            text.parse::<Scenario>(),
+            Err(error) if error.message() == ScenarioError::FixtureTree.to_string()
+        );
     }
 
     #[test]

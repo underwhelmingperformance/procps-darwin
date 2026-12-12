@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "the forest view shows children under their parent"
-command = ["top", "-b", "-n", "1", "-p", "{session},{a1},{a2}"]
+command = ["top", "-b", "-n", "1", "-p", "{parent},{a1},{a2}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"

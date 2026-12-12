@@ -138,7 +138,7 @@ impl PidNames {
 
 /// A decimal number that is not part of a longer word.
 static NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d+\b").expect("the pattern is valid"));
+    LazyLock::new(|| Regex::new(r"\b(?:0|[1-9][0-9]*)\b").expect("the pattern is valid"));
 
 impl FromIterator<(String, u32)> for PidNames {
     fn from_iter<T: IntoIterator<Item = (String, u32)>>(iter: T) -> Self {
@@ -166,6 +166,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case::noncanonical("012345 12345 x12345 45678x\n", "012345 {a} x12345 45678x\n")]
     #[case::bare_pids("12345\n45678\n", "{a}\n{b}\n")]
     #[case::padded_column(
         "    PID COMMAND\n  12345 alpha\n  45678 beta\n",

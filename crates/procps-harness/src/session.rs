@@ -167,7 +167,7 @@ fn lead() -> Result<Report, Error> {
         return Ok(Report::PidOutOfRange { pid: session });
     }
 
-    let fixtures = Fixtures::start(&request.scenario.fixtures, &request.programs, None)?;
+    let fixtures = Fixtures::in_session(&request.scenario, &request.programs)?;
     let mut names: PidNames = fixtures.pids().collect();
 
     for pid in fixtures.pids().map(|(_, pid)| pid) {

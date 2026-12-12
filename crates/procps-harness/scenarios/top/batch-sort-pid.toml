@@ -3,7 +3,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 description = "-o sorts by a field from high to low and turns off the forest view"
-command = ["top", "-b", "-n", "1", "-o", "PID", "-p", "{a1},{session},{a2}"]
+command = ["top", "-b", "-n", "1", "-o", "PID", "-p", "{a1},{parent},{a2}"]
+fixture-tree = true
+
+[[fixture]]
+name = "parent"
+comm = "harness-parent"
 
 [[fixture]]
 name = "a1"
