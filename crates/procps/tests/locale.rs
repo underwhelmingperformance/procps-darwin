@@ -6,29 +6,21 @@
 //! has only the C, POSIX and C.UTF-8 locales, so these tests cover locales such
 //! as en_US.UTF-8 and ISO 8859-1.
 
-use std::{
-    ffi::CStr,
-    io::{self, BufRead, BufReader, Write},
-    process::{Child, Command, ExitStatus, Stdio},
-};
+use std::{ffi::CStr, io, process::Command};
 
 use pretty_assertions::assert_eq;
+use procps_test_child::ReadyChild;
 use rstest::rstest;
 
-/// The line that a child writes once it runs.
-const READY: &str = "procps-locale ready";
-
-/// The variable that makes [`child`] run as a child. Without the variable, the
-/// ignored test returns at once.
-const CHILD: &str = "PROCPS_DARWIN_LOCALE_CHILD";
+const CHILD: &str = env!("CARGO_BIN_EXE_procps-test-child");
 
 /// Why a test could not run.
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error("cannot start a process or read its output")]
     Io(#[from] io::Error),
-    #[error("the child exited before it was ready, with {status}, after writing {written:?}")]
-    NotReady { status: ExitStatus, written: String },
+    #[error(transparent)]
+    Start(#[from] procps_test_child::StartError),
     #[error(
         "the test needs darwin_proc::set_locale to give {name:?} the codeset {codeset:?}, but it \
          gave {found:?}"
@@ -60,81 +52,11 @@ fn require(locales: &[(&CStr, Option<&'static str>)]) -> Result<(), TestError> {
     Ok(())
 }
 
-/// A child process that has written [`READY`]. The child is killed and reaped
-/// when the value is dropped.
-struct Running(Child);
-
-impl Running {
-    /// Starts `command` with pipes for its standard input and output, and
-    /// returns once it has written [`READY`].
-    fn start(command: &mut Command) -> Result<Self, TestError> {
-        let mut child = Self(
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
-        let stdout = child
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
-        let mut stdout = BufReader::new(stdout);
-        let mut written = String::new();
-
-        loop {
-            let mut line = String::new();
-
-            if stdout.read_line(&mut line)? == 0 {
-                let status = child.0.wait()?;
-                return Err(TestError::NotReady { status, written });
-            }
-
-            written.push_str(&line);
-
-            if line.trim_end() == READY {
-                return Ok(child);
-            }
-        }
-    }
-
-    /// A shell whose last argument ends with `é`.
-    fn shell(marker: &str) -> Result<Self, TestError> {
-        Self::start(Command::new("/bin/sh").args([
-            "-c",
-            &format!("echo {READY}; read line"),
-            &format!("{marker}é"),
-        ]))
-    }
-
-    fn pid(&self) -> u32 {
-        self.0.id()
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Runs as a child of [`a_name_keeps_the_locale_s_printable_bytes`]: writes
-/// [`READY`], then waits for its standard input to close.
-#[test]
-#[ignore = "a_name_keeps_the_locale_s_printable_bytes runs it as a child"]
-fn child() -> io::Result<()> {
-    if std::env::var_os(CHILD).is_none() {
-        return Ok(());
-    }
-
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{READY}")?;
-    stdout.flush()?;
-
-    io::copy(&mut io::stdin().lock(), &mut io::sink())?;
-
-    Ok(())
+/// A child whose final argument ends with `é`.
+fn marked_child(marker: &str) -> Result<ReadyChild, TestError> {
+    Ok(ReadyChild::start(
+        Command::new(CHILD).arg(format!("{marker}é")),
+    )?)
 }
 
 /// Runs `pgrep -f '<marker><ending>$'` with only the locale variables `locale`
@@ -156,10 +78,10 @@ fn pgrep_in(
     ))
 }
 
-/// What [`pgrep_in`] returns when it selects `shell`, or selects nothing.
-fn selection(shell: &Running, selected: bool) -> (Option<i32>, String) {
+/// What [`pgrep_in`] returns when it selects `child`, or selects nothing.
+fn selection(child: &ReadyChild, selected: bool) -> (Option<i32>, String) {
     if selected {
-        return (Some(0), format!("{}\n", shell.pid()));
+        return (Some(0), format!("{}\n", child.pid()));
     }
 
     (Some(1), String::new())
@@ -207,14 +129,14 @@ fn the_pattern_is_read_in_the_locale(
 ) -> Result<(), TestError> {
     require(locales)?;
     let marker = format!("procps-locale-{}-{name}-", std::process::id());
-    let shell = Running::shell(&marker)?;
+    let child = marked_child(&marker)?;
 
     assert_eq!(
         (
             pgrep_in(locale, &marker, ".")?,
             pgrep_in(locale, &marker, "é")?
         ),
-        (selection(&shell, selected.0), selection(&shell, selected.1))
+        (selection(&child, selected.0), selection(&child, selected.1))
     );
 
     Ok(())
@@ -227,11 +149,11 @@ fn the_pattern_is_read_in_the_locale(
 fn a_range_outside_ascii_selects_in_a_locale_with_collation_rules() -> Result<(), TestError> {
     require(&[(c"en_US.UTF-8", Some("UTF-8"))])?;
     let marker = format!("procps-locale-{}-range-", std::process::id());
-    let shell = Running::shell(&marker)?;
+    let child = marked_child(&marker)?;
 
     assert_eq!(
         pgrep_in(&[("LC_ALL", "en_US.UTF-8")], &marker, "[à-ü]")?,
-        selection(&shell, true)
+        selection(&child, true)
     );
 
     Ok(())
@@ -239,20 +161,16 @@ fn a_range_outside_ascii_selects_in_a_locale_with_collation_rules() -> Result<()
 
 // In a single-byte locale, procps-ng keeps the bytes that glibc's `isprint`
 // accepts in the locale. In ISO 8859-1, both bytes of a UTF-8 `é` are
-// printable, so the name `café` stays as it is. The process is a copy of this
-// test binary, because macOS kills a copy of a system binary, such as
+// printable, so the name `café` stays as it is. The process is a copy of the
+// test child, because macOS kills a copy of a system binary, such as
 // `/bin/sh`, that runs from another directory.
 #[test]
 fn a_name_keeps_the_locale_s_printable_bytes() -> Result<(), TestError> {
     require(&[(c"en_GB.ISO8859-1", Some("ISO8859-1"))])?;
     let directory = tempfile::tempdir()?;
     let program = directory.path().join("café");
-    std::fs::copy(std::env::current_exe()?, &program)?;
-    let child = Running::start(
-        Command::new(&program)
-            .args(["--ignored", "--exact", "--quiet", "child"])
-            .env(CHILD, "1"),
-    )?;
+    std::fs::copy(CHILD, &program)?;
+    let child = ReadyChild::start(&mut Command::new(&program))?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_pgrep"))
         .args(["-P", &std::process::id().to_string(), "-x", "café"])
