@@ -1,0 +1,261 @@
+.\" SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+.\" SPDX-FileCopyrightText: 2004-2025 Craig Small <csmall@dropbear.xyz>
+.\" SPDX-FileCopyrightText: 2013-2024 Jim Warner <james.warner@comcast.net>
+.\" SPDX-FileCopyrightText: 2011-2012 Sami Kerola <kerolasa@iki.fi>
+.\" SPDX-FileCopyrightText: 2002-2004 Albert Cahalan
+.\" SPDX-FileCopyrightText: 2000 Kjetil Torgrim Homme
+.\"
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\"
+.\" Adapted from procps-ng v4.0.7 man/pgrep.1 (GPL-2.0-or-later),
+.\" which man/pkill.1 includes by reference.
+.Dd December 12, 2026
+.Dt PKILL 1
+.Os
+.Sh NAME
+.Nm pkill ,
+.Nm pkill-ng
+.Nd signal macOS processes selected by name and other attributes
+.Sh SYNOPSIS
+.Nm pkill
+.Op Fl Ns Ar signal
+.Op Ar option ...
+.Op Ar pattern
+.Nm pkill-ng
+.Op Fl Ns Ar signal
+.Op Ar option ...
+.Op Ar pattern
+.Sh DESCRIPTION
+.Nm pkill
+sends a signal, by default SIGTERM, to each matching process.
+It does not wait for processes to exit.
+Use
+.Nm pgrep-ng
+with the same positive selection criteria to inspect matches first.
+The process table can change between commands.
+.Pp
+The default procps-darwin package installs
+.Nm pkill-ng .
+Update scripts to use this name or put the plain package's bin directory
+first in
+.Ev PATH
+for the script only.
+Both names use procps-ng 4.0.7 syntax.
+Apple's
+.Pa /usr/bin/pkill
+has different options and excludes ancestors by default.
+Here ancestors are eligible unless excluded with
+.Fl A .
+Neither the command itself nor PID 0
+.Pq Li kernel_task
+is eligible, even with inverse selection.
+.Sh SIGNALS
+.Bl -tag -width Ds
+.It Fl Ns Ar signal , Fl Fl signal Ar signal
+Give one signal by name, with or without the SIG prefix, or by Darwin number
+from 1 to 31.
+Zero checks whether signalling would succeed without sending a signal.
+Use names in portable scripts:
+.Fl USR1
+means SIGUSR1, but
+.Fl 10
+means SIGBUS on Darwin and SIGUSR1 on Linux.
+For Darwin's SIGINFO and SIGEMT use
+.Fl Fl signal Cm INFO
+and
+.Fl Fl signal Cm EMT .
+.It Fl H , Fl Fl require-handler
+Require a handler for the chosen signal in the target's caught-signal mask.
+.El
+.Pp
+Put the signal before the pattern.
+A short signal must be in option position, not an option value or an
+operand after
+.Fl Fl .
+Unlike procps-ng, this command rejects ambiguous signal arguments,
+multiple signal specifications and malformed signal numbers rather than
+letting them change the action.
+.Pp
+Immediately before each call to
+.Fn kill ,
+.Nm pkill
+checks the target's full start time with the local kernel.
+It skips a process that disappeared or whose PID has been reused since
+selection, and reports other failures.
+Reuse between this check and the call is still possible.
+.Sh SELECTION
+Supply at least one criterion: a single extended regular expression or a
+selector such as
+.Fl p .
+All criteria must match.
+Within one comma-separated list any entry suffices.
+The pattern matches part of the command name by default.
+Darwin names are cut to 15 bytes and can name the interpreter of a script
+or the executable behind a symbolic link.
+.Bl -tag -width Ds
+.It Fl x , Fl Fl exact
+Require the regular expression to match the whole name or command line.
+.It Fl i , Fl Fl ignore-case
+Ignore case when matching the pattern.
+Repeating this option displays help instead of signalling.
+.It Fl f , Fl Fl full
+Test the command line, including arguments, rather than the short name.
+If arguments are unreadable, test the name in brackets, followed by
+.Li <defunct>
+for a zombie.
+This fallback is a known value, not an unknown result.
+.It Fl A , Fl Fl ignore-ancestors
+Exclude the caller's chain of parent processes before matching.
+This alone is not a criterion.
+.It Fl p , Fl Fl pid Ar list
+Match process IDs.
+.It Fl P , Fl Fl parent Ar list
+Match direct children of the given PIDs.
+.It Fl F , Fl Fl pidfile Ar file
+Read one PID at the start of the file, or from standard input if given
+.Sq - .
+Do not combine with
+.Fl p .
+.It Fl L , Fl Fl logpidfile
+Require another process to hold a lock on the
+.Fl F
+file.
+.It Fl g , Fl Fl pgroup Ar list
+Match process group IDs; 0 means the caller's group.
+.It Fl s , Fl Fl session Ar list
+Match session IDs; 0 means the caller's session.
+.It Fl t , Fl Fl terminal Ar list
+Match controlling terminals without the
+.Pa /dev/
+prefix, or a quoted
+.Sq \&?
+for no terminal.
+.It Fl u , Fl Fl euid Ar list
+Match effective users by name or ID.
+.It Fl U , Fl Fl uid Ar list
+Match real users by name or ID.
+.It Fl G , Fl Fl group Ar list
+Match real groups by name or ID.
+.It Fl r , Fl Fl runstates Ar states
+Match any listed state: R (running), S (sleeping), D (uninterruptible wait),
+T (stopped), t (tracing stop) or Z (zombie).
+.It Fl Fl env Ar list
+Match an environment variable by name or an exact
+.Ar name Ns = Ns Ar value
+entry.
+The kernel can withhold the environment even for a process owned by the caller.
+.It Fl O , Fl Fl older Ar seconds
+Require at least this many whole seconds of age.
+Use decimal digits only, from 0 to 2147483647.
+.Fl O Cm 0
+alone selects every eligible process.
+.It Fl n , Fl Fl newest
+Choose only the newest match, breaking ties in favour of the highest PID.
+.It Fl o , Fl Fl oldest
+Choose only the oldest match, breaking ties in favour of the lowest PID.
+Both options compare start times in 10 ms ticks.
+.It Fl Fl inverse
+Invert the entire test, not just the pattern.
+.Sy A process outside a supplied PID list therefore matches.
+A definite mismatch on any criterion suffices.
+If all available criteria match but a state, session or environment is
+unknown, the unknown result never authorises a signal, unlike the ordinary
+inversion used for listing by
+.Nm pgrep .
+There is no short
+.Fl v
+form.
+Use at most one of
+.Fl Fl inverse , Fl n
+and
+.Fl o .
+.El
+.Sh OUTPUT
+.Bl -tag -width Ds
+.It Fl e , Fl Fl echo
+Print each successful target's name and PID.
+The word
+.Dq killed
+means that the call succeeded, even for signal zero, not that the process died.
+Use
+.Fl Fl list-full
+for the target's command line instead of its name.
+.It Fl Q , Fl Fl shell-quote
+Quote the name or individual arguments in echo output.
+.It Fl c , Fl Fl count
+Print the number selected after any echo lines, not the number of successes.
+.Sy This still sends signals.
+.It Fl h , Fl Fl help
+Print help and exit.
+.It Fl V , Fl Fl version
+Print the version and exit.
+.El
+.Sh UNSUPPORTED OPTIONS
+Linux control groups and namespaces
+.Pq Fl Fl cgroup , Fl Fl ns , Fl Fl nslist ,
+queued values
+.Pq Fl q , Fl Fl queue ,
+immediate memory release
+.Pq Fl m , Fl Fl mrelease
+and Linux-only signals such as real-time signals are rejected.
+.Fl q
+does not mean quiet.
+Thread targeting
+.Pq Fl w , Fl Fl lightweight
+is not supported either.
+Never use the output of
+.Nm pgrep Fl w
+as PIDs: a Darwin thread ID can equal the PID of an unrelated process.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev POSIXLY_CORRECT
+If set, the first operand ends option processing.
+.It Ev PROCPS_DARWIN_SOURCE
+Set to
+.Cm local
+for direct reads or
+.Cm helper
+to require the optional read-only
+.Nm procps-helperd .
+By default root reads locally; other users try the helper if its socket
+exists and fall back to local reads on failure.
+The source can affect matches, particularly with
+.Fl f .
+The helper never sends signals or grants permission to send them.
+.Nm pkill
+always signals as the invoking user.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width 2n -compact
+.It 0
+At least one signal or probe succeeded, or help or version was printed.
+Other targets may have failed.
+.It 1
+No successful calls, including no matches; also PID file failures,
+conflicting PID sources or output errors.
+.It 2
+Invalid syntax, pattern, age or signal, or an unsupported selector or action.
+.It 3
+A fatal error choosing or reading the process source.
+.El
+.Sh EXAMPLES
+Check permission to signal the calling shell without delivering a signal:
+.Bd -literal -offset indent
+pkill-ng --signal 0 -p "$$"
+.Ed
+.Pp
+Inspect children of this shell named worker, then request termination of
+those still matching the same criteria:
+.Bd -literal -offset indent
+pgrep-ng -a -P "$$" -x worker
+pkill-ng -TERM -e -P "$$" -x worker
+.Ed
+.Sh SEE ALSO
+.Bl -tag -width "pgrep-ng, pgrep" -compact
+.It Nm pgrep-ng , Nm pgrep
+Find matching processes without signalling them.
+.It Nm ps-ng , Nm ps
+List processes with a choice of columns.
+.It Nm top-ng , Nm top
+Monitor activity in batch mode.
+.El
