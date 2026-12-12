@@ -1,0 +1,350 @@
+.\" SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+.\" SPDX-FileCopyrightText: 2004-2025 Craig Small <csmall@dropbear.xyz>
+.\" SPDX-FileCopyrightText: 2011-2023 Jim Warner <james.warner@comcast.net>
+.\" SPDX-FileCopyrightText: 2011-2012 Sami Kerola <kerolasa@iki.fi>
+.\" SPDX-FileCopyrightText: 1998-2003 Albert Cahalan
+.\"
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\"
+.\" Adapted from procps-ng v4.0.7 man/ps.1 (GPL-2.0-or-later).
+.Dd December 12, 2026
+.Dt PS 1
+.Os
+.Sh NAME
+.Nm ps ,
+.Nm ps-ng
+.Nd list macOS processes and threads in procps-ng format
+.Sh SYNOPSIS
+.Nm ps
+.Op Ar option ...
+.Op Ar pid ...
+.Nm ps-ng
+.Op Ar option ...
+.Op Ar pid ...
+.Sh DESCRIPTION
+With no options,
+.Nm ps
+lists processes with the caller's effective user ID and controlling terminal.
+It prints the process ID, terminal, CPU time and command name in PID order.
+PID 0
+.Pq Li kernel_task
+is always omitted.
+.Pp
+The procps-darwin default package installs
+.Nm ps-ng .
+For scripts written for
+.Nm ps ,
+use that name from the plain package by putting its bin directory first in
+.Ev PATH
+for the script only, or change the script to call
+.Nm ps-ng .
+Both use procps-ng 4.0.7 syntax, not that of Apple's
+.Pa /bin/ps .
+.Pp
+UNIX options start with a dash, BSD options have no dash, and long options
+start with two.
+BSD options normally change the default selection to the caller's processes
+on any terminal and add state and arguments to the default display.
+Use
+.Cm aux ,
+not
+.Fl aux :
+the latter can select a user named
+.Sq x .
+.Sh SELECTION
+An explicit list replaces the default selection.
+Separate entries with commas or quote a blank-separated list as one argument.
+Different lists and additional selectors add matches rather than narrowing them.
+In particular,
+.Fl A Fl p Ar pid
+selects every process, even if the PID does not exist.
+Do not rely on procps-ng's shortcut for a single PID list in that combination.
+.Bl -tag -width Ds
+.It Fl A , Fl e
+Select all processes.
+.It Fl a
+Select processes with a terminal, except session leaders.
+.It Fl d
+Select all except session leaders.
+.It Cm a , x , ax
+Select all processes with a terminal, the caller's processes with or without
+a terminal, or all processes, respectively.
+.It Fl p , Cm p , Fl Fl pid Ar list
+Select process IDs.
+A single list without other selectors, a sort or a tree keeps its order
+and repetitions.
+.It Fl q , Cm q , Fl Fl quick-pid Ar list
+Use one PID list in the given order, skipping missing processes.
+Every occurrence produces its own rows, including any thread rows.
+Do not repeat this option or combine it with other selection, negation,
+sorting or a tree.
+.It Fl Fl ppid Ar list
+Select children of the listed PIDs.
+.It Fl C Ar list
+Match command names, not arguments.
+In thread displays this can match a thread name.
+.It Fl u , Cm U , Fl Fl user Ar list
+Match effective user IDs or names.
+.It Fl U , Fl Fl User Ar list
+Match real user IDs or names.
+.It Fl Fl group Ar list
+Match effective group IDs or names.
+.It Fl G , Fl Fl Group Ar list
+Match real group IDs or names.
+.It Fl s , Fl Fl sid Ar list
+Match session IDs.
+.Fl g
+matches sessions for a numeric list and effective groups otherwise.
+.It Fl t , Cm t , Fl Fl tty Ar list
+Match terminals such as
+.Cm ttys001 .
+Use
+.Sq \&?
+for no terminal or BSD
+.Cm T
+for this terminal.
+.It Cm r
+After selection, keep only running tasks and those in uninterruptible waits.
+Use with
+.Fl p
+rather than
+.Fl q
+to filter a PID list.
+.It Fl N , Fl Fl deselect
+Invert the result last, after any
+.Cm r
+filter.
+.El
+.Pp
+Trailing numbers select PIDs.
+Prefix a number with
+.Sq +
+for a session ID or
+.Sq -
+for a process group ID.
+.Sh OUTPUT
+.Bl -tag -width Ds
+.It Fl f , Fl F , Fl l , Fl j
+Choose full, extra full, long or job information.
+With
+.Fl l ,
+.Fl y
+replaces the address with resident size and omits flags;
+.Fl c
+shows scheduling class.
+.It Cm j , l , s , u , v , X
+Choose BSD job, long, signal, user, virtual memory or register output.
+.It Fl o , Cm o , Fl Fl format Ar format
+Choose columns by name, separated by commas or blanks.
+Append a width with a colon or a heading with an equals sign.
+Repeat
+.Fl o
+for separate headings.
+If all headings are empty the default header disappears.
+Put
+.Cm args
+last to use the remaining line width.
+.Fl O Ar format
+adds standard columns around the requested ones.
+Avoid BSD
+.Cm O
+in scripts: it can also specify a sort order.
+.It Cm L
+List column names and headings, including the Darwin columns below.
+Unlike Apple's command, this takes no dash.
+.It Cm k , Fl Fl sort Ar keys
+Sort on comma-separated field names, most significant first.
+Prefix a key with
+.Sq -
+for descending order or
+.Sq +
+for ascending order (the default).
+Sorting uses underlying values rather than formatted cells.
+Unavailable values sort low and text normally sorts by byte.
+.It Cm f , Fl Fl forest , Fl H
+Show the process hierarchy, using branches for the first two forms
+and indentation for the last.
+Trees cannot show threads.
+.It Fl L , Fl T , Cm H
+List individual threads.
+.Fl L
+and
+.Fl T
+can add LWP and SPID columns respectively;
+.Cm H
+treats threads as processes.
+Sorting retains the thread rows.
+.It Fl m , Cm m
+Group matching threads under their process summary, even when only one
+thread matches.
+Sort processes by process keys, then the matching threads within each
+process by applicable thread keys.
+A thread-only key does not move the process.
+.It Cm c , e , n
+Show command names instead of arguments, append any readable environment,
+or use numeric IDs, respectively.
+.It Cm S , Fl Fl cumulative
+Include reaped children's usage in fields such as
+.Cm %cpu
+and
+.Cm bsdtime ,
+not in
+.Cm time .
+.It Fl D , Fl Fl date-format Ar format
+Set the date format for
+.Cm lstart
+using
+.Fn strftime
+conversions.
+.It Fl P
+Add the last processor column, unavailable on Darwin.
+.It Fl M , Cm Z , Fl Fl context
+Request a security label or context format.
+Darwin has no SELinux labels, so the label is a dash.
+.It Fl Fl signames
+Use names in signal masks such as
+.Cm caught
+and
+.Cm ignored .
+Masks use Darwin numbering.
+In grouped output the mask belongs on the thread rows, not the summary.
+.It Fl Fl delimiter Ar byte
+Separate unpadded columns with one byte.
+Values can contain the delimiter; this is not CSV quoting.
+.It Fl Fl headers , Fl Fl no-headers
+Repeat the heading on each page or suppress it altogether.
+Prefer these to BSD
+.Cm h ,
+whose meaning depends on the personality.
+.It Fl w , Cm w
+Allow at least 132 columns.
+Repeat for the widest output.
+.It Fl Fl cols , Fl Fl columns , Fl Fl width Ar number
+Set the screen width.
+.It Fl Fl lines , Fl Fl rows Ar number
+Set the page height.
+.It Fl Fl help Op Ar section
+Show help for
+.Cm simple , list , output , threads , misc
+or
+.Cm all .
+.It Fl Fl info
+Print settings and system information.
+.It Fl V , Cm V , Fl Fl version
+Print the version.
+.El
+.Sh COLUMN VALUES
+.Bl -tag -width Ds
+.It Cm pid , ppid , pgid , sid
+Process, parent, process group and session IDs.
+.It Cm lwp , tid , spid , nlwp
+The first three show the Darwin thread ID on a thread row;
+.Cm nlwp
+counts threads.
+Thread IDs are 64-bit numbers, not PIDs for signalling.
+If no threads can be read, a single fallback row uses the PID.
+.It Cm comm , args , exe
+Short command name, command line and executable path.
+Names use up to 15 bytes of the Darwin name, often the interpreter for
+a script and the resolved executable for a symbolic link.
+Unreadable arguments give a bracketed name, with
+.Li <defunct>
+for a zombie.
+.It Cm state , stat
+The state is running (R), sleeping (S), waiting uninterruptibly (D),
+stopped (T), stopped under tracing (t), zombie (Z) or unknown (-).
+.Cm stat
+can append < or N for negative or positive nice, s for a session leader,
+l for multiple threads and + for the foreground process group.
+.It Cm etimes , time , %cpu
+Elapsed seconds, accumulated CPU time and CPU usage over the lifetime
+of the process, not the most recent sampling interval.
+Thread rows use the process's start time.
+.It Cm rss , vsz , %mem , uss
+Resident and virtual size in KiB, resident share of physical memory in
+per cent and private resident size in KiB.
+Virtual size includes large Darwin address reservations.
+Computing
+.Cm uss
+requires a slow walk of memory regions.
+.El
+.Ss Darwin columns
+.Bl -tag -width maxfootprint -compact
+.It Cm arch
+.Cm arm64
+or, under Rosetta,
+.Cm x86_64 .
+.It Cm footprint
+Physical footprint in KiB, as in Activity Monitor.
+.It Cm maxfootprint
+Peak physical footprint in KiB since start.
+.It Cm wired
+Wired memory in KiB.
+.It Cm csw
+Context switches.
+.It Cm cycles
+CPU cycles.
+.It Cm instrs
+Instructions retired.
+.It Cm energy
+Energy used in millijoules.
+.El
+.Pp
+A dash normally means a missing or restricted value, not zero.
+Linux-only columns such as
+.Cm cgroup
+and
+.Cm psr
+are accepted but show a dash.
+Hardware counters can report zero in a virtual machine.
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev PS_FORMAT
+Default column list when no format is specified.
+.It Ev PS_PERSONALITY , Ev CMD_ENV
+Choose parsing and output conventions, for example
+.Cm bsd .
+The first non-empty setting wins.
+.It Ev COLUMNS , Ev LINES
+Override the detected screen dimensions.
+.It Ev PROCPS_DARWIN_SOURCE
+Set to
+.Cm local
+to read directly or
+.Cm helper
+to require the optional read-only
+.Nm procps-helperd .
+By default root reads locally; other users try the helper if its socket
+exists and fall back to local reads on failure.
+Without it, other users' CPU times, sizes, threads and arguments may be missing.
+The helper still restricts private data such as environments and
+.Cm uss .
+.El
+.Sh EXIT STATUS
+Exit 0 for a listing with at least one match or a successful information
+request, and 1 on error or no match.
+An empty result can still have a header.
+.Sh EXAMPLES
+List processes by decreasing footprint, breaking ties by PID:
+.Bd -literal -offset indent
+ps-ng -eo pid,user,arch,footprint,comm --sort=-footprint,pid
+.Ed
+.Pp
+Inspect the calling shell's threads:
+.Bd -literal -offset indent
+ps-ng -L -p "$$" -o pid,tid,stat,time,comm
+.Ed
+.Pp
+Print only the shell's PID and elapsed seconds, without headings:
+.Bd -literal -offset indent
+ps-ng -p "$$" -o pid= -o etimes=
+.Ed
+.Sh SEE ALSO
+.Bl -tag -width "pgrep-ng, pgrep" -compact
+.It Nm pgrep-ng , Nm pgrep
+Find processes by pattern.
+.It Nm pkill-ng , Nm pkill
+Signal matching processes.
+.It Nm top-ng , Nm top
+Monitor activity in batch mode.
+.El
