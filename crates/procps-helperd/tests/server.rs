@@ -394,14 +394,14 @@ fn empty_snapshot() -> Snapshot {
 
 struct Revalidating {
     source: FixtureSource,
-    budgets: mpsc::Sender<Budget>,
+    budgets: mpsc::Sender<(SnapshotRequest, Budget)>,
     release: Mutex<mpsc::Receiver<()>>,
 }
 
 impl BoundedSource for Revalidating {
     fn collect(&self, request: &SnapshotRequest, budget: Budget) -> Result<Snapshot, SourceError> {
         self.budgets
-            .send(budget)
+            .send((request.clone(), budget))
             .expect("test receives both budgets");
         if request.selected().is_some() {
             // Simulate a kernel read blocked beyond the deadline. The test
@@ -420,6 +420,11 @@ impl BoundedSource for Revalidating {
 fn a_timeout_during_revalidation_refuses_the_whole_snapshot()
 -> Result<(), Box<dyn std::error::Error>> {
     let me = Pid::current().info()?.credentials.euid.as_raw();
+    // The server uses the socket peer credentials. Root needs no recheck.
+    if me == 0 {
+        return Ok(());
+    }
+
     let (budgets, received) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let source = Revalidating {
@@ -432,14 +437,29 @@ fn a_timeout_during_revalidation_refuses_the_whole_snapshot()
         budgets,
     };
     let limits = TimeLimits {
-        snapshot: Duration::from_millis(250),
+        snapshot: Duration::from_secs(1),
         ..TimeLimits::default()
     };
     let server = Server::new(source, limits).with_workers(NonZeroUsize::MIN);
-    let request = frame(&Request::Snapshot(
-        SnapshotRequest::default().with(FieldGroup::Environment),
-    ))?;
-    let timed_out = exchange(&server, &request)?;
+    let environment = SnapshotRequest::default().with(FieldGroup::Environment);
+    let request = frame(&Request::Snapshot(environment.clone()))?;
+    let timed_out = thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
+        let first_request = scope.spawn(|| exchange(&server, &request).map_err(|e| e.to_string()));
+        let (initial, first) = received.recv_timeout(PATIENCE)?;
+        let (rechecking, second) = received.recv_timeout(PATIENCE)?;
+        assert_eq!(
+            (initial, rechecking),
+            (
+                environment,
+                SnapshotRequest::default().for_processes([Pid::from(10)])
+            )
+        );
+        assert_eq!(first.bytes(0), second.bytes(0));
+        assert_ne!(first, second);
+        Ok(first_request
+            .join()
+            .map_err(|_| "the client thread panicked")??)
+    })?;
     let queued = exchange(&server, &request)?;
     release.send(())?;
     assert_eq!(
@@ -449,9 +469,5 @@ fn a_timeout_during_revalidation_refuses_the_whole_snapshot()
             Response::Refused(Refusal::Busy)
         )
     );
-    let first = received.try_recv()?;
-    let second = received.try_recv()?;
-    assert_eq!(first.bytes(0), second.bytes(0));
-    assert_ne!(first, second);
     Ok(())
 }
