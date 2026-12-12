@@ -21,11 +21,11 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The tool that procps-ng runs as when its short program name is
-    /// `program`: `pkill` for `pkill` or `lt-pkill` (libtool's name for an
-    /// uninstalled `pkill`), and `pgrep` for any other name. This project does
-    /// not implement procps-ng's `pidwait`, which runs under the name
-    /// `pidwait` or `lt-pidwait`.
+    /// The tool selected by the short program name
+    /// `program`: `pkill` for `pkill`, `pkill-ng` or `lt-pkill` (libtool's name
+    /// for an uninstalled `pkill`), and `pgrep` for any other name. This
+    /// project does not implement procps-ng's `pidwait`, which runs under the
+    /// name `pidwait` or `lt-pidwait`.
     ///
     /// ```
     /// use procps::pgrep::Mode;
@@ -34,7 +34,7 @@ impl Mode {
     /// ```
     #[must_use]
     pub fn from_program(program: &OsStr) -> Self {
-        if program == "pkill" || program == "lt-pkill" {
+        if program == "pkill" || program == "pkill-ng" || program == "lt-pkill" {
             return Self::Pkill;
         }
 
@@ -59,6 +59,10 @@ mod tests {
 
     #[rstest]
     #[case::pkill("pkill", Mode::Pkill)]
+    #[case::pkill_ng("pkill-ng", Mode::Pkill)]
+    #[case::pgrep_ng("pgrep-ng", Mode::Pgrep)]
+    #[case::not_an_alias("lt-pkill-ng", Mode::Pgrep)]
+    #[case::suffix("pkill-ng2", Mode::Pgrep)]
     #[case::libtool("lt-pkill", Mode::Pkill)]
     #[case::pgrep("pgrep", Mode::Pgrep)]
     #[case::other("pkill2", Mode::Pgrep)]
