@@ -65,9 +65,11 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     ("record", "echo \"$1\" >\"$2\"\n"),
     ("record-and-fail", "echo \"$1\" >\"$2\"\nexit 3\n"),
+    // The test can close the release writer as soon as it reads the PID.
+    // Opening the FIFO after that would block until another writer arrived.
     (
         "record-and-wait-for",
-        "echo \"$1\" >\"$2\"\nread line <\"$3\"\n",
+        "exec 3<\"$3\"\necho \"$1\" >\"$2\"\nread line <&3\n",
     ),
     ("fail", "echo oops >&2\nexit 3\n"),
     (
