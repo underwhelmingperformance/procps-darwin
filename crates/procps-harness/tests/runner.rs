@@ -76,6 +76,10 @@ const TOOLS: &[(&str, &str)] = &[
         "environment",
         "echo \"LANG=$LANG LC_ALL=$LC_ALL LC_CTYPE=$LC_CTYPE TZ=$TZ\"\n",
     ),
+    (
+        "top",
+        "if [ -f \"$HOME/.toprc\" ]; then /bin/cat \"$HOME/.toprc\"; else echo absent; fi\n",
+    ),
     ("terminate", "kill -TERM $$\n"),
 ];
 
@@ -178,6 +182,30 @@ fn a_scenario_records_what_its_command_did(
 
     assert_eq!(tools.runner.run(&scenario(command, FIXTURES)?)?, expected);
 
+    Ok(())
+}
+
+#[test]
+fn toprc_is_literal_and_private_to_one_run() -> Result<(), Box<dyn std::error::Error>> {
+    let tools = Tools::new()?;
+    for (settings, stdout) in [
+        (
+            r#"toprc = "first line\n{literal}""#,
+            "first line\n{literal}",
+        ),
+        ("", "absent\n"),
+        (r#"toprc = """#, ""),
+    ] {
+        assert_eq!(
+            tools.runner.run(&scenario(&["top"], settings)?)?,
+            Outcome {
+                status: 0,
+                stdout: stdout.to_owned(),
+                stderr: String::new(),
+                fixtures: BTreeMap::new(),
+            }
+        );
+    }
     Ok(())
 }
 

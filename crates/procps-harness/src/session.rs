@@ -4,7 +4,10 @@
 
 use std::{
     io::{Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::{
+        fs::OpenOptionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::PathBuf,
     process::{Command, ExitCode, ExitStatus, Stdio},
 };
@@ -38,6 +41,30 @@ pub(crate) struct Request {
     pub(crate) home: PathBuf,
     /// The scenario.
     pub(crate) scenario: Scenario,
+}
+
+impl Request {
+    fn write_command_files(&self, names: &PidNames) -> Result<(), Error> {
+        if let Some(contents) = &self.scenario.pidfile {
+            let path = self.home.join("pids");
+            std::fs::write(&path, contents.with_pids(names)?)
+                .map_err(|source| Error::Io { path, source })?;
+        }
+
+        if let Some(contents) = &self.scenario.toprc {
+            let path = self.home.join(".toprc");
+            std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(contents.as_bytes()))
+                .map_err(|source| Error::Io { path, source })?;
+        }
+
+        Ok(())
+    }
 }
 
 /// What a session leader reports on its standard output.
@@ -186,11 +213,7 @@ fn lead() -> Result<Report, Error> {
 
     names.extend([(SESSION.to_owned(), session)]);
 
-    if let Some(contents) = &request.scenario.pidfile {
-        let path = request.home.join("pids");
-        std::fs::write(&path, contents.with_pids(&names)?)
-            .map_err(|source| Error::Io { path, source })?;
-    }
+    request.write_command_files(&names)?;
 
     let arguments = request
         .scenario
