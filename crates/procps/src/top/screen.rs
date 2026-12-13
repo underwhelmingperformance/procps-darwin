@@ -150,6 +150,7 @@ pub(crate) struct Renderer<'a> {
     palette: Palette,
     screen: Option<Screen>,
     previous: Vec<Line>,
+    last_row_width: usize,
 }
 
 impl<'a> Renderer<'a> {
@@ -159,6 +160,7 @@ impl<'a> Renderer<'a> {
             palette: Palette::new(caps, flags),
             screen: None,
             previous: Vec::new(),
+            last_row_width: 0,
         }
     }
 
@@ -200,7 +202,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn changes(
-        &self,
+        &mut self,
         lines: &[Line],
         rows: usize,
         columns: usize,
@@ -211,6 +213,7 @@ impl<'a> Renderer<'a> {
         let mut out = Vec::new();
         let mut cleared = false;
         if fresh {
+            self.last_row_width = 0;
             out.extend(caps.reset());
             if !caps.clear_screen().is_empty() {
                 out.extend(caps.clear_screen());
@@ -231,7 +234,6 @@ impl<'a> Renderer<'a> {
             0
         };
         let blank = Line::default();
-        let mut last = 0;
         for (row, line) in lines
             .iter()
             .chain(std::iter::repeat_n(&blank, blanks))
@@ -252,7 +254,7 @@ impl<'a> Renderer<'a> {
                 out.extend(std::iter::repeat_n(b' ', columns - width));
             }
             if row + 1 == rows {
-                last = width;
+                self.last_row_width = width;
             }
         }
         if !cleared && stale > 0 && !caps.clear_eos().is_empty() {
@@ -261,7 +263,7 @@ impl<'a> Renderer<'a> {
         }
         let (row, column) = match cursor {
             Cursor::Monitor if lines.len() < rows => (lines.len(), 0),
-            Cursor::Monitor => (rows - 1, last),
+            Cursor::Monitor => (rows - 1, self.last_row_width),
             Cursor::Hidden { row, column }
             | Cursor::Normal { row, column }
             | Cursor::Visible { row, column } => (row, column),
@@ -436,6 +438,38 @@ mod tests {
         output.clear();
         renderer.render(&mut output, SCREEN, &lines[..1], Cursor::Monitor)?;
         assert_eq!(output, b"<1,0>ed<1,0>hide");
+        Ok(())
+    }
+
+    #[test]
+    fn the_monitor_cursor_follows_the_cached_final_row() -> io::Result<()> {
+        let caps = addressed();
+        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut output = Vec::new();
+        let mut lines = [
+            Line::default(),
+            Line::default(),
+            Line::new(Style::Task, "A日"),
+        ];
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, "offclear<2,0>A日<2,3>hide".as_bytes());
+        output.clear();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"<2,3>hide");
+
+        lines[2].push(Style::Bold, "本語");
+        output.clear();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, "<2,0>elA日bold本off<2,5>hide".as_bytes());
+        output.clear();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"<2,5>hide");
+
+        renderer.invalidate();
+        lines[2] = Line::default();
+        output.clear();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"offclear<2,0>hide");
         Ok(())
     }
 
