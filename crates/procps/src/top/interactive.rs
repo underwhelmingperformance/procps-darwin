@@ -141,6 +141,8 @@ struct Monitor<'a> {
     display: Display,
     input: Input,
     file: ConfigFile,
+    startup_message: Option<String>,
+    redraw: bool,
     sampler: Sampler,
     processors: Option<usize>,
     generation: u64,
@@ -164,6 +166,8 @@ impl<'a> Monitor<'a> {
             display: Display::default(),
             input: Input::with_terminal(options, caps),
             file,
+            startup_message: None,
+            redraw: false,
             sampler: Sampler::default(),
             processors: None,
             generation: 0,
@@ -177,6 +181,7 @@ impl<'a> Monitor<'a> {
     }
 
     fn paint(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        self.redraw = false;
         // The snapshot worker can log to the same terminal. Read the count
         // first so the next paint notices writes during this one.
         let writes = crate::observability::terminal_log_writes();
@@ -205,7 +210,6 @@ impl<'a> Monitor<'a> {
         match action {
             Action::Quit => return Ok(true),
             Action::None => (),
-            Action::Save if self.count == 0 => return Ok(false),
             Action::Save => {
                 let settings = Config::for_save(self.options, self.input.delay());
                 let path = self.file.destination.display();
@@ -216,9 +220,13 @@ impl<'a> Monitor<'a> {
                         crate::strerror::describe(&error)
                     ),
                 };
+                if self.count == 0 {
+                    self.startup_message = Some(message);
+                    return Ok(false);
+                }
                 self.input.message(message, Instant::now());
                 self.due = None;
-                self.paint(stdout)?;
+                self.redraw = true;
             }
             Action::Redraw => {
                 self.due = None;
@@ -298,9 +306,13 @@ impl<'a> Monitor<'a> {
         let mut frames = Frames::new(self.options, self.invocation, self.screen, processors);
         self.display
             .update(&mut frames, &mut self.sampler, self.options, &reading);
+        if let Some(message) = self.startup_message.take() {
+            self.input.message(message, Instant::now());
+            self.due = None;
+        }
         self.paint(stdout)?;
         self.count += 1;
-        if self.due.is_none() {
+        if !self.display.overlay_visible && self.due.is_none() {
             self.due = Instant::now().checked_add(self.input.delay());
         }
         Ok(self
@@ -356,7 +368,6 @@ impl<'a> Monitor<'a> {
         })?;
         let stdin = io::stdin();
         let mut finished = false;
-        let mut redraw = false;
         loop {
             // Do not collect more frames while a pipe is full. Keep polling
             // input and signals, even during setup and the last frame of -n.
@@ -365,7 +376,7 @@ impl<'a> Monitor<'a> {
                 if finished {
                     return Ok(());
                 }
-                if std::mem::take(&mut redraw) {
+                if self.redraw {
                     self.paint(stdout)?;
                     continue;
                 }
@@ -410,7 +421,7 @@ impl<'a> Monitor<'a> {
             };
             if writing && action == Action::Redraw {
                 self.due = None;
-                redraw = true;
+                self.redraw = true;
             } else if self.action(action, stdout)? {
                 return Ok(());
             }
@@ -594,17 +605,58 @@ mod tests {
     }
 
     #[test]
-    fn a_write_before_the_first_frame_does_not_cancel_priming() -> std::io::Result<()> {
+    fn a_write_before_the_first_frame_does_not_cancel_priming()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options::default();
+        let home = tempfile::tempdir()?;
+        let file = super::ConfigFile {
+            destination: home.path().join(".toprc"),
+            ..super::ConfigFile::default()
+        };
+        let path = file.destination.clone();
+        let mut monitor = Monitor::new(&options, &invocation, &caps, file);
+        let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
+        let mut output = Vec::new();
+        let due = monitor.due;
+        let key = monitor.input.feed(b"W", Instant::now(), false, 80);
+        assert!(!monitor.action(key, &mut output)?);
+        assert_eq!((monitor.due, output.as_slice()), (due, &[][..]));
+        assert_eq!(std::fs::read(path)?, super::Config::default().encode());
+
+        for _ in 0..2 {
+            monitor.request(&mut worker)?;
+            waiting.recv_timeout(Duration::from_secs(3))?;
+            resume.send(Ok(()))?;
+            wait_for_reply(&worker)?;
+            assert!(!monitor.complete(&mut worker, &mut output)?);
+            if monitor.count == 0 {
+                assert_eq!(output, Vec::<u8>::new());
+                monitor.due = Some(Instant::now());
+            }
+        }
+        assert_eq!((monitor.count, monitor.due), (1, None));
+        assert!(String::from_utf8(output)?.contains("Wrote configuration"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_writes_need_only_one_paint_after_the_pipe_drains() -> std::io::Result<()> {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
         let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
-        monitor.processors = Some(1);
-        let due = monitor.due;
-        let key = monitor.input.feed(b"W", Instant::now(), false, 80);
+        monitor.count = 1;
+        monitor.display.lines = vec![Line::default()];
         let mut output = Vec::new();
-        assert!(!monitor.action(key, &mut output)?);
-        assert_eq!((monitor.due, output), (due, Vec::<u8>::new()));
+        for _ in 0..3 {
+            assert!(!monitor.action(super::Action::Save, &mut output)?);
+        }
+        assert_eq!((monitor.redraw, output.as_slice()), (true, &[][..]));
+        monitor.paint(&mut output)?;
+        assert!(!monitor.redraw);
+        assert_ne!(output, Vec::<u8>::new());
         Ok(())
     }
 
