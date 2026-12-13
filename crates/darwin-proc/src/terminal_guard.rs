@@ -149,10 +149,19 @@ struct Session {
     writer: UnixStream,
 }
 
+fn wake(writer: &UnixStream) {
+    if rustix::io::retry_on_intr(|| rustix::io::write(writer, &[1])) != Ok(1) {
+        // A pending event suppresses later wakeups. EOF must wake the
+        // reader even when the kernel cannot allocate a socket buffer.
+        // SAFETY: shutdown is async-signal-safe and the socket is open.
+        unsafe { libc::shutdown(writer.as_raw_fd(), libc::SHUT_WR) };
+    }
+}
+
 impl Session {
     fn notify(&self, event: TerminalEvent) {
         if event.queue(&self.pending) {
-            catch::write_bytes(self.writer.as_raw_fd(), &[1]);
+            wake(&self.writer);
         }
     }
 
@@ -436,11 +445,13 @@ impl TerminalGuard {
         }
         // A failed re-entry must not disarm an earlier successful entry.
         let was_active = self.session.active.swap(true, Ordering::AcqRel);
-        let result = tcflush(&self.session.stdin, QueueSelector::IFlush)
-            .and_then(|()| tcsetattr(&self.session.stdin, OptionalActions::Now, &mode));
-        if result.is_err() {
-            self.session.active.store(was_active, Ordering::Release);
-        }
+        let result = match tcsetattr(&self.session.stdin, OptionalActions::Now, &mode) {
+            Ok(()) => tcflush(&self.session.stdin, QueueSelector::IFlush),
+            Err(error) => {
+                self.session.active.store(was_active, Ordering::Release);
+                Err(error)
+            }
+        };
         self.session.finish_entry();
         Ok(result?)
     }
@@ -485,6 +496,7 @@ impl TerminalGuard {
         // the events *after* consuming the byte so the next event wakes us.
         loop {
             match self.reader.read(&mut [0]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(_) => break,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Vec::new()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -522,7 +534,11 @@ impl Drop for TerminalGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU8;
+    use std::{
+        io::{self, Read, Write},
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicU8,
+    };
 
     use pretty_assertions::assert_eq;
 
@@ -530,6 +546,25 @@ mod tests {
         Entry,
         TerminalEvent::{Continue, Quit, Resize, Suspend},
     };
+
+    #[test]
+    fn a_failed_wakeup_makes_the_reader_observe_eof() -> io::Result<()> {
+        let (mut reader, mut writer) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        reader.set_nonblocking(true)?;
+        loop {
+            match writer.write(&[0]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(_) => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        super::wake(&writer);
+        let mut bytes = [0; 4096];
+        while reader.read(&mut bytes)? != 0 {}
+        Ok(())
+    }
 
     #[test]
     fn a_worker_can_prevent_entry_or_leave_exit_to_the_owner() {
