@@ -267,9 +267,9 @@ impl SourceChoice {
         }
     }
 
-    /// Chooses a source as [`Self::choose`] does, but allows one second for
-    /// each helper attempt and a separate second for local reads. A deadline
-    /// cannot interrupt a single kernel read.
+    /// Chooses a source as [`Self::choose`] does, but limits each helper
+    /// attempt to one second. Local reads have no deadline, including when
+    /// the helper fails.
     ///
     /// Keep the source across refreshes. In automatic mode a temporary helper
     /// failure delays the next attempt by one second. Each further failure
@@ -297,7 +297,7 @@ impl SourceChoice {
     }
 }
 
-const INTERACTIVE_ALLOWANCE: Duration = Duration::from_secs(1);
+const INTERACTIVE_HELPER_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
@@ -325,10 +325,12 @@ impl InteractiveSource {
         helper: impl FnOnce(&HelperSource, Instant) -> Result<Snapshot, HelperError>,
         local: impl FnOnce(Budget) -> Result<Snapshot, SourceError>,
     ) -> Result<Snapshot, SourceError> {
-        let read_local = || local(Budget::UNLIMITED.until(now() + INTERACTIVE_ALLOWANCE));
+        let read_local = || local(Budget::UNLIMITED);
         let automatic = match &self.source {
             Source::Local(_) => return read_local(),
-            Source::Helper(source) => return Ok(helper(source, now() + INTERACTIVE_ALLOWANCE)?),
+            Source::Helper(source) => {
+                return Ok(helper(source, now() + INTERACTIVE_HELPER_TIMEOUT)?);
+            }
             Source::HelperOrLocal(source) => source,
         };
         let retry = self.retry.get();
@@ -337,7 +339,7 @@ impl InteractiveSource {
             return read_local();
         }
 
-        match helper(&automatic.helper, start + INTERACTIVE_ALLOWANCE) {
+        match helper(&automatic.helper, start + INTERACTIVE_HELPER_TIMEOUT) {
             Ok(snapshot) => {
                 self.retry.set(None);
                 return Ok(snapshot);
@@ -394,7 +396,7 @@ mod tests {
 
     use super::{HelperOrLocal, InteractiveSource, Source, SourceChoice};
     use crate::{
-        Budget, FixtureSource, ProcessSource, SnapshotRequest, SourceError,
+        Budget, FixtureSource, LocalSource, ProcessSource, SnapshotRequest, SourceError,
         helper::{
             Deadline, HelperError, HelperSource, ProtocolError, ReadMessage, Refusal, Request,
             Response, WriteMessage,
@@ -408,6 +410,23 @@ mod tests {
     }
 
     #[test]
+    fn interactive_local_collection_has_no_deadline() -> Result<(), SourceError> {
+        let source = InteractiveSource::new(Source::Local(LocalSource));
+        let local = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![])?;
+        let request = SnapshotRequest::default();
+        let snapshot = source.collect(
+            Instant::now,
+            |_, _| panic!("local collection must not contact the helper"),
+            |budget| {
+                assert_eq!(budget, Budget::UNLIMITED);
+                local.snapshot_within(&request, budget)
+            },
+        )?;
+        assert_eq!(snapshot, local.snapshot(&request)?);
+        Ok(())
+    }
+
+    #[test]
     fn retries_start_at_failure_and_reset_after_success() -> Result<(), SourceError> {
         let source = automatic();
         let now = Cell::new(Instant::now());
@@ -415,11 +434,8 @@ mod tests {
         let local = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![])?;
         let helper = FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::from_secs(3), vec![])?;
         let fallback = |budget| {
-            assert_eq!(
-                budget,
-                Budget::UNLIMITED.until(now.get() + Duration::from_secs(1))
-            );
-            local.snapshot(&request)
+            assert_eq!(budget, Budget::UNLIMITED);
+            local.snapshot_within(&request, budget)
         };
         let fail = || {
             source.collect(

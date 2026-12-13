@@ -1787,10 +1787,11 @@ commands. The system policy in `/etc/toprc` applies before option parsing. The
 real UID 0 bypasses that file, but `-s` also restricts root.
 
 One worker collects snapshots. Interactive helper requests have a one-second
-deadline and automatic retries back off to 30 seconds. Batch mode still reads
-synchronously. The main thread restores the terminal before suspension and on
-exit. Private PTYs test the lifecycle and compare visible cells, attributes and
-cursor state with the Linux reference. See [verification][terminal-tests].
+deadline and automatic retries back off to 30 seconds. Local collection has no
+deadline, even after a helper failure. Batch mode still reads synchronously. The
+main thread restores the terminal before suspension and on exit. Private PTYs
+test the lifecycle and compare visible cells, attributes and cursor state with
+the Linux reference. See [verification][terminal-tests].
 
 [terminal-tests]: docs/verification.md#interactive-top
 

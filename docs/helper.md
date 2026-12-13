@@ -43,11 +43,14 @@ leave gaps in `top` and change what `pgrep -f` or `pkill -f` matches. See
 
 After a temporary failure such as a refused connection, busy helper or timeout,
 the next snapshot tries the helper again, except in interactive `top`. There,
-the client allows one second for connection, request and reply together. An
-automatic fallback gets a separate second for local collection. The worker
-checks that budget between reads but cannot interrupt a kernel call. Automatic
-retries wait 1, 2, 4, 8, 16 and then 30 seconds after successive failures. A
-success resets the delay. Forced helper mode reports the first error.
+the client allows one second for connection, request and reply together.
+Automatic retries wait 1, 2, 4, 8, 16 and then 30 seconds after successive
+failures. A success resets the delay. Forced helper mode reports the first
+error.
+
+Local collection has no deadline, including after a helper failure. A worker
+reads the process table, so the terminal still responds to input while a
+snapshot is in progress.
 
 [fallback]: mappings.md
 
