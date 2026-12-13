@@ -307,7 +307,7 @@ pub(crate) mod tests {
     };
     use pretty_assertions::assert_eq;
     use procps_core::{
-        Field, LinuxCpu, Process, Snapshot, System, Usage,
+        Field, LinuxCpu, LinuxMemory, LinuxSwap, Process, Snapshot, System, Usage,
         testing::{process, thread},
     };
     use rstest::rstest;
@@ -777,13 +777,39 @@ pub(crate) mod tests {
         missing.system = None;
 
         assert_eq!(
-            [first, second, missing].map(|snapshot| {
-                sampler
-                    .sample(&snapshot, &ALL, CpuMode::Irix)
-                    .memory
-                    .map(|(memory, swap)| (memory.free, swap.used))
-            }),
-            [Some((2 << 30, 1 << 30)), Some((4 << 30, 3 << 30)), None]
+            [first, second, missing]
+                .map(|snapshot| { sampler.sample(&snapshot, &ALL, CpuMode::Irix).memory }),
+            [
+                Some((
+                    LinuxMemory {
+                        total: MEMORY,
+                        free: 2 << 30,
+                        used: 10 << 30,
+                        buff_cache: 4 << 30,
+                        available: 6 << 30,
+                    },
+                    LinuxSwap {
+                        total: 4 << 30,
+                        free: 3 << 30,
+                        used: 1 << 30,
+                    },
+                )),
+                Some((
+                    LinuxMemory {
+                        total: MEMORY,
+                        free: 4 << 30,
+                        used: 8 << 30,
+                        buff_cache: 4 << 30,
+                        available: 8 << 30,
+                    },
+                    LinuxSwap {
+                        total: 4 << 30,
+                        free: 1 << 30,
+                        used: 3 << 30,
+                    },
+                )),
+                None,
+            ]
         );
     }
 
