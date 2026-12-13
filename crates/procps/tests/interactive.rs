@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Checks how interactive `top` leaves its terminal on suspension and exit.
+//! Checks how interactive `top` uses and restores its terminal.
 
 use std::{
     fs::File,
@@ -25,9 +25,10 @@ use rustix::{
     },
 };
 
-fn has_task_header(output: &[u8]) -> bool {
-    const HEADER: &[u8] = b"COMMAND";
-    output.windows(HEADER.len()).any(|text| text == HEADER)
+fn contains(output: &[u8], text: &str) -> bool {
+    output
+        .windows(text.len())
+        .any(|bytes| bytes == text.as_bytes())
 }
 
 struct Top {
@@ -41,14 +42,15 @@ struct Top {
 
 impl Top {
     fn start(args: &[&str], source: &str, logging: bool) -> io::Result<Self> {
-        Self::with_output(args, source, logging, None)
+        Self::with_terminal(args, source, logging, None, None)
     }
 
-    fn with_output(
+    fn with_terminal(
         args: &[&str],
         source: &str,
         logging: bool,
         output: Option<File>,
+        erase: Option<u8>,
     ) -> io::Result<Self> {
         let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
         rustix::io::fcntl_setfd(&controller, rustix::io::FdFlags::CLOEXEC)?;
@@ -74,6 +76,9 @@ impl Top {
         let mut settings = tcgetattr(&terminal)?;
         settings.special_codes[SpecialCodeIndex::VMIN] = 4;
         settings.special_codes[SpecialCodeIndex::VTIME] = 7;
+        if let Some(byte) = erase {
+            settings.special_codes[SpecialCodeIndex::VERASE] = byte;
+        }
         tcsetattr(&terminal, OptionalActions::Now, &settings)?;
         let original = tcgetattr(&terminal)?;
 
@@ -129,11 +134,11 @@ impl Top {
         Ok(())
     }
 
-    fn frame(&mut self) -> io::Result<()> {
+    fn wait_for_text(&mut self, text: &str) -> io::Result<()> {
         let mut output = Vec::new();
-        wait_for("the task header", || {
+        wait_for(text, || {
             self.drain(&mut output)?;
-            if has_task_header(&output) {
+            if contains(&output, text) {
                 return Ok(Some(()));
             }
             if let Some(status) = self.child.try_wait()? {
@@ -143,7 +148,11 @@ impl Top {
                 )));
             }
             Ok(None)
-        })?;
+        })
+    }
+
+    fn frame(&mut self) -> io::Result<()> {
+        self.wait_for_text("COMMAND")?;
         let active = tcgetattr(&self.terminal)?;
         assert_eq!(
             (
@@ -222,9 +231,37 @@ fn quit_restores_the_terminal(#[case] logging: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::control(0x1d, "123457")]
+#[case::printable(b'#', "123456#7")]
+fn delay_prompt_uses_the_original_erase_setting(
+    #[case] erase: u8,
+    #[case] expected: &str,
+) -> io::Result<()> {
+    let mut top = Top::with_terminal(&["-d", "60"], "local", false, None, Some(erase))?;
+    top.frame()?;
+    top.controller.write_all(b"d")?;
+    top.wait_for_text("Change delay from")?;
+    top.controller.write_all(b"123456")?;
+    top.wait_for_text("123456")?;
+    top.controller.write_all(&[erase])?;
+    top.wait_for_text("12345")?;
+    top.controller.write_all(b"7")?;
+    top.wait_for_text(expected)?;
+    top.signal(Signal::TERM)?;
+    top.exit(0)?;
+    Ok(())
+}
+
 #[test]
 fn a_failed_setup_write_restores_the_terminal() -> io::Result<()> {
-    let mut top = Top::with_output(&["-n", "1"], "local", false, Some(File::open("/dev/null")?))?;
+    let mut top = Top::with_terminal(
+        &["-n", "1"],
+        "local",
+        false,
+        Some(File::open("/dev/null")?),
+        None,
+    )?;
     top.exit(1)?;
     assert_eq!(
         top.diagnostics()?,
@@ -239,7 +276,7 @@ fn a_failed_setup_write_restores_the_terminal() -> io::Result<()> {
 fn the_iteration_limit_restores_the_terminal(#[case] args: &[&str]) -> io::Result<()> {
     let mut top = Top::start(args, "local", false)?;
     let output = top.exit(0)?;
-    assert!(has_task_header(&output));
+    assert!(contains(&output, "COMMAND"));
     Ok(())
 }
 

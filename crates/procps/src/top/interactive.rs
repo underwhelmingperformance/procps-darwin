@@ -365,6 +365,7 @@ pub(super) fn run(
 ) -> Result<(), TopError> {
     let mut monitor = Monitor::new(options, invocation, caps);
     let mut guard = TerminalGuard::install(signals(responses), caps.teardown(monitor.rows()))?;
+    monitor.input.set_erase_byte(guard.erase_byte());
     guard.enter()?;
     let result = emit(stdout, &caps.setup())
         .map_err(TopError::from)
