@@ -549,9 +549,8 @@ impl TerminalGuard {
             if self.session.pending.load(Ordering::Acquire) & cancel != 0 {
                 return Ok(());
             }
-            // Also honour a SIGCONT waiting in the kernel at the point
-            // we commit to stopping. Restoring the mask lets the handler
-            // queue Continue, just as it does after a normal resumption.
+            // A blocked SIGCONT can still be pending in the kernel.
+            // Restoring the mask lets the handler queue Continue.
             let mut pending = 0;
             // SAFETY: sigpending writes one Darwin sigset_t on success.
             if unsafe { libc::sigpending(&raw mut pending) } == -1 {
