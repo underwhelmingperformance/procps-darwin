@@ -6,6 +6,8 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`task_show`), and from the
 // parts of library/pids.c that give the values and their sort types.
+// Zero suppression follows procps-ng v4.0.8 src/top/top.c (`task_show`,
+// `make_num`, `scale_mem`, `scale_num`, `scale_pcnt` and `scale_tics`).
 
 use std::{
     collections::HashMap,
@@ -39,6 +41,10 @@ pub(crate) struct Settings {
     pub(crate) flags: WindowFlags,
     /// The unit of the memory sizes (`task_mscale`).
     pub(crate) scale: Scale,
+    /// Leave zero scaled values and a zero nice value blank.
+    pub(crate) zero_suppress: bool,
+    /// The minimum unit of the time fields (`Tics_scaled`).
+    pub(crate) time_unit: TimeUnit,
     /// The factor that turns ticks into `%CPU` (`Frame_etscale`).
     pub(crate) cpu_scale: f32,
     /// The highest `%CPU` (`Cpu_pmax`).
@@ -257,6 +263,14 @@ pub(crate) fn cell(
     let credentials = &info.credentials;
     let numbers = settings.flags.contains(WindowFlags::SHOW_JRNUMS);
     let strings = settings.flags.contains(WindowFlags::SHOW_JRSTRS);
+    let blank = || text::justify(b"", width, numbers);
+    let percentage = |value: f32, extra| {
+        if settings.zero_suppress && value <= 0.0 {
+            blank()
+        } else {
+            text::percentage(value, width, numbers, extra)
+        }
+    };
     let number = |value: Option<i64>| {
         or_dash(
             value.map(|value| text::number(value, width, numbers)),
@@ -276,6 +290,9 @@ pub(crate) fn cell(
         reason = "procps-ng converts the KiB to a float"
     )]
     let memory = |kibibytes: Option<u64>| {
+        if settings.zero_suppress && kibibytes == Some(0) {
+            return blank();
+        }
         or_dash(
             kibibytes.map(|kibibytes| text::memory(scale, kibibytes as f32, width, numbers)),
             width,
@@ -291,7 +308,11 @@ pub(crate) fn cell(
                 )]
                 let value = value as f32;
 
-                text::count(value, width, numbers)
+                if settings.zero_suppress && value <= 0.0 {
+                    blank()
+                } else {
+                    text::count(value, width, numbers)
+                }
             }),
             width,
             numbers,
@@ -307,8 +328,11 @@ pub(crate) fn cell(
         value
     };
     let time = |ticks: Option<u64>, unit: TimeUnit| {
+        if settings.zero_suppress && ticks == Some(0) {
+            return blank();
+        }
         or_dash(
-            ticks.map(|ticks| text::time(ticks, width, numbers, unit)),
+            ticks.map(|ticks| text::time(ticks, width, numbers, unit.max(settings.time_unit))),
             width,
             numbers,
         )
@@ -343,6 +367,7 @@ pub(crate) fn cell(
                 .thread_count()
                 .map(|count| i64::try_from(count).unwrap_or(i64::MAX)),
         ),
+        Field::Nice if settings.zero_suppress && info.nice == 0 => blank(),
         Field::Nice => text::number(i64::from(info.nice), width, numbers),
         Field::Priority => {
             let priority = task.linux_priority().priority;
@@ -354,7 +379,7 @@ pub(crate) fn cell(
             }
         }
         Field::Cpu => or_dash(
-            cpu(row, settings).map(|cpu| text::percentage(cpu, width, numbers, false)),
+            cpu(row, settings).map(|cpu| percentage(cpu, false)),
             width,
             numbers,
         ),
@@ -373,7 +398,7 @@ pub(crate) fn cell(
                     )]
                     let utilization = utilization as f32;
 
-                    text::percentage(utilization, width, numbers, true)
+                    percentage(utilization, true)
                 }),
                 width,
                 numbers,
@@ -434,9 +459,9 @@ pub(crate) fn cell(
                         clippy::cast_precision_loss,
                         reason = "procps-ng computes the percentage as a float"
                     )]
-                    let percentage = resident as f32 * 100.0 / total as f32;
+                    let percent = resident as f32 * 100.0 / total as f32;
 
-                    text::percentage(percentage, width, numbers, false)
+                    percentage(percent, false)
                 }
                 _ => dash(width, numbers),
             }
@@ -693,6 +718,7 @@ mod tests {
                 Delta,
                 tests::{busy, snapshot, system as host},
             },
+            text::TimeUnit,
         },
         values::{Frame, tests::frame},
     };
@@ -768,6 +794,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 0.5,
             cpu_maximum: 999.9,
             memory_total: Some(16 << 20),
@@ -782,7 +810,7 @@ mod tests {
             level: 0,
         };
         let width = match field.spec().width {
-            Width::Fixed(width) => width,
+            Width::Fixed(width) | Width::Widenable(width) => width,
             Width::Pid => PID_WIDTH,
             Width::Processor => 2,
             Width::Variable => 17,
@@ -816,6 +844,8 @@ mod tests {
         let settings = Settings {
             flags,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
@@ -927,6 +957,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
@@ -971,6 +1003,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
@@ -1041,6 +1075,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
@@ -1072,6 +1108,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 999.9,
             memory_total: None,
@@ -1092,6 +1130,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
@@ -1131,6 +1171,8 @@ mod tests {
         let settings = Settings {
             flags: WindowFlags::DEFAULT,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: scale,
             cpu_maximum: maximum,
             memory_total: None,

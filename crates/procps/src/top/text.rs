@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/top/top.c ("Special UTF-8 Multi-Byte
-// support" and "Basic Formatting support").
+// support" and "Basic Formatting support"). The time scale follows
+// procps-ng v4.0.8 src/top/top.c (`scale_tics`).
 
 use crate::{ctype::width as glibc_width, top::options::Scale};
 
@@ -284,6 +285,29 @@ pub(crate) enum TimeUnit {
     Minutes,
     /// Hours and minutes.
     Hours,
+    /// Days and hours.
+    DaysHours,
+    /// Whole days.
+    Days,
+    /// Weeks and days.
+    WeeksDays,
+    /// Whole weeks.
+    Weeks,
+}
+
+impl TimeUnit {
+    /// The minimum scale for all four time fields (`Tics_scaled`).
+    pub(super) const fn from_scale(scale: u8) -> Self {
+        match scale {
+            1 => Self::Minutes,
+            2 => Self::Hours,
+            3 => Self::DaysHours,
+            4 => Self::Days,
+            5 => Self::WeeksDays,
+            6 => Self::Weeks,
+            _ => Self::Seconds,
+        }
+    }
 }
 
 /// A time in clock ticks, in the unit `target` or a coarser one that fits in
@@ -311,11 +335,18 @@ pub(crate) fn time(ticks: u64, width: usize, right: bool, target: TimeUnit) -> V
         candidates.push(format!("{hours},{:02}", minutes % 60));
     }
 
-    if days < 15 {
+    // The TICS_AS_DAY2 case label is inside the fourteen-day check:
+    // choosing whole days explicitly bypasses that limit.
+    if target <= TimeUnit::DaysHours && days < 15 {
         candidates.extend([format!("{days}d+{}h", hours % 24), format!("{days}d")]);
+    } else if target == TimeUnit::Days {
+        candidates.push(format!("{days}d"));
     }
 
-    candidates.extend([format!("{weeks}w+{}d", days % 7), format!("{weeks}w")]);
+    if target <= TimeUnit::WeeksDays {
+        candidates.push(format!("{weeks}w+{}d", days % 7));
+    }
+    candidates.push(format!("{weeks}w"));
 
     let found = first_fitting(width, candidates);
 

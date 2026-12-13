@@ -262,6 +262,9 @@ pub(crate) struct Options {
     pub(crate) task_scale: Scale,
     /// `I`: what `%CPU` is relative to.
     pub(crate) cpu_mode: CpuMode,
+    pub(crate) fixed_widest: i32,
+    pub(crate) zero_suppress: bool,
+    pub(crate) tics_scaled: u8,
 }
 
 impl Default for Options {
@@ -280,6 +283,9 @@ impl Default for Options {
             summary_scale: Scale::Gibibytes,
             task_scale: Scale::Mebibytes,
             cpu_mode: CpuMode::Irix,
+            fixed_widest: 0,
+            zero_suppress: false,
+            tics_scaled: 0,
         }
     }
 }

@@ -27,6 +27,7 @@ use crate::{
         row::{Row, Settings},
         sample::{Sample, Selection},
         summary::{Counts, Facts, Screen},
+        text::TimeUnit,
         window::{Columns, Scroll, TaskArea},
     },
     values::Frame,
@@ -303,7 +304,8 @@ impl<'a> Frames<'a> {
         processors: usize,
     ) -> Self {
         let window = finished(&options.window, processors);
-        let columns = Columns::new(&window, screen.columns, processors);
+        let columns =
+            Columns::with_fixed_widest(&window, screen.columns, processors, options.fixed_widest);
         Self {
             options,
             invocation,
@@ -382,6 +384,8 @@ impl<'a> Frames<'a> {
         let settings = Settings {
             flags: self.window.flags,
             scale: self.options.task_scale,
+            zero_suppress: self.options.zero_suppress,
+            time_unit: TimeUnit::from_scale(self.options.tics_scaled),
             cpu_scale: sample.scale,
             cpu_maximum: self.cpu_maximum,
             memory_total: sample.memory.map(|(memory, _)| memory.total / 1024),
@@ -402,5 +406,141 @@ impl<'a> Frames<'a> {
             .collect();
 
         draw(&facts, &area, rows, &mut self.scroll, &mut context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use darwin_proc::{CalendarTime, Pid, Uid};
+    use pretty_assertions::assert_eq;
+    use procps_core::{Charset, Process};
+    use rstest::rstest;
+
+    use super::{Frames, Invocation, Screen, selection};
+    use crate::{
+        system::testing::system,
+        top::{
+            fields::Field,
+            options::{Options, Window},
+            sample::{
+                Sampler,
+                tests::{busy, snapshot, system as host},
+            },
+        },
+    };
+
+    fn window(fields: &[Field]) -> Window {
+        Window {
+            fields: fields.iter().map(|&field| (field, true)).collect(),
+            ..Window::default()
+        }
+    }
+
+    fn tasks(options: &Options, columns: usize, process: Process) -> String {
+        let system = system();
+        let invocation = Invocation {
+            program: "top".as_ref(),
+            euid: 501,
+            egid: 20,
+            charset: Charset::Utf8,
+            calendar: CalendarTime::utc,
+            system: &system,
+        };
+        let screen = Screen { columns, rows: 24 };
+        let mut frames = Frames::new(options, &invocation, screen, 1);
+        let snapshot = snapshot(3_723.0, vec![process], host(&[]));
+        let sample = Sampler::default().sample(&snapshot, &selection(options), options.cpu_mode);
+        let bytes = frames.render(sample, None, |_, area, rows, scroll, context| {
+            area.write(rows, screen.rows, scroll, context)
+        });
+        String::from_utf8(bytes).expect("ASCII task area")
+    }
+
+    #[rstest]
+    #[case::automatic_first_frame(-1, "\n  UID USER       PID COMMAND\n  501 laney       10 [busy]")]
+    #[case::wider(2, "\n    UID USER         PID\n    501 laney         10")]
+    #[case::too_wide(512, "\n\n")]
+    fn fixed_widest_applies_before_fitting_columns(
+        #[case] fixed_widest: i32,
+        #[case] expected: &str,
+    ) {
+        let options = Options {
+            fixed_widest,
+            window: window(&[Field::Euid, Field::Euser, Field::Pid, Field::Command]),
+            ..Options::default()
+        };
+        assert_eq!(tasks(&options, 32, busy(10, 0, 0, 0)), expected);
+    }
+
+    #[test]
+    fn zero_suppress_keeps_ids_missing_values_and_positive_values_that_round_to_zero() {
+        let options = Options {
+            zero_suppress: true,
+            tics_scaled: 6,
+            window: window(&[
+                Field::Ppid,
+                Field::Euid,
+                Field::Nice,
+                Field::Cpu,
+                Field::DirtyPages,
+                Field::MajorFaults,
+                Field::TimeHundredths,
+                Field::ReadBytes,
+                Field::Elapsed,
+            ]),
+            ..Options::default()
+        };
+        let mut process = busy(10, 0, 0, 0);
+        process.info.ppid = Pid::from(0);
+        process.info.credentials.euid = Uid::from(0);
+        assert_eq!(
+            tasks(&options, 80, process),
+            "\n PPID   UID  NI  %CPU nDRT nMaj     TIME+    ioR ELAPSED\n    0     0                                    -      0w"
+        );
+    }
+
+    #[rstest]
+    #[case::days_and_hours(3, "    2w+6d")]
+    #[case::days(4, "      20d")]
+    fn only_explicit_days_bypass_the_fourteen_day_limit(
+        #[case] tics_scaled: u8,
+        #[case] expected: &str,
+    ) {
+        let options = Options {
+            tics_scaled,
+            window: window(&[Field::TimeHundredths]),
+            ..Options::default()
+        };
+        assert_eq!(
+            tasks(&options, 80, busy(10, 20 * 24 * 360_000, 0, 0)),
+            format!("\n    TIME+\n{expected}")
+        );
+    }
+
+    #[rstest]
+    #[case::minutes(1, "  1:02      1:02    0:00    1,02")]
+    #[case::hours(2, "  0,01      0,01    0,00    1,02")]
+    #[case::days_and_hours(3, " 0d+0h     0d+0h   0d+0h   0d+1h")]
+    #[case::days(4, "    0d        0d      0d      0d")]
+    #[case::weeks_and_days(5, " 0w+0d     0w+0d   0w+0d   0w+0d")]
+    #[case::weeks(6, "    0w        0w      0w      0w")]
+    fn tics_scaled_sets_a_minimum_for_all_four_times(
+        #[case] tics_scaled: u8,
+        #[case] expected: &str,
+    ) {
+        let options = Options {
+            tics_scaled,
+            window: window(&[
+                Field::Time,
+                Field::TimeHundredths,
+                Field::Started,
+                Field::Elapsed,
+            ]),
+            ..Options::default()
+        };
+        assert_eq!(
+            tasks(&options, 80, busy(10, 6_234, 0, 0)),
+            format!("\n  TIME     TIME+ STARTED ELAPSED\n{expected}")
+        );
     }
 }

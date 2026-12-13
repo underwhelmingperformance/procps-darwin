@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/top/top.h, src/top/top.c and
-// src/top/top_nls.c.
+// src/top/top_nls.c. Widenable fields follow procps-ng v4.0.8 src/top/top.c
+// (`zap_fieldstab` without WIDEN_COLUMN).
 
 /// A field of `top`'s task area, in the order of procps-ng's `enum pflag`,
 /// followed by the Darwin fields.
@@ -117,6 +118,8 @@ pub(crate) enum Alignment {
 pub(crate) enum Width {
     /// A fixed number of screen cells.
     Fixed(usize),
+    /// A base width to which `Fixed_widest` adds screen cells.
+    Widenable(usize),
     /// The width of the process ID fields, which procps-ng sets at start-up
     /// from the number of digits of the largest pid.
     Pid,
@@ -251,21 +254,21 @@ impl Field {
     /// `Head_nlstab`), or this project's for a Darwin field.
     pub(crate) const fn spec(self) -> Spec {
         use Alignment::{Number, Text};
-        use Width::{Fixed, Pid, Processor, Variable};
+        use Width::{Fixed, Pid, Processor, Variable, Widenable};
 
         let (name, width, alignment, scaled) = match self {
             Self::Pid => ("PID", Pid, Number, false),
             Self::Ppid => ("PPID", Pid, Number, false),
-            Self::Euid => ("UID", Fixed(5), Number, false),
-            Self::Euser => ("USER", Fixed(8), Text, false),
-            Self::Ruid => ("RUID", Fixed(5), Number, false),
-            Self::Ruser => ("RUSER", Fixed(8), Text, false),
-            Self::Suid => ("SUID", Fixed(5), Number, false),
-            Self::Suser => ("SUSER", Fixed(8), Text, false),
-            Self::Egid => ("GID", Fixed(5), Number, false),
-            Self::Egroup => ("GROUP", Fixed(8), Text, false),
+            Self::Euid => ("UID", Widenable(5), Number, false),
+            Self::Euser => ("USER", Widenable(8), Text, false),
+            Self::Ruid => ("RUID", Widenable(5), Number, false),
+            Self::Ruser => ("RUSER", Widenable(8), Text, false),
+            Self::Suid => ("SUID", Widenable(5), Number, false),
+            Self::Suser => ("SUSER", Widenable(8), Text, false),
+            Self::Egid => ("GID", Widenable(5), Number, false),
+            Self::Egroup => ("GROUP", Widenable(8), Text, false),
             Self::Pgrp => ("PGRP", Pid, Number, false),
-            Self::Tty => ("TTY", Fixed(8), Text, false),
+            Self::Tty => ("TTY", Widenable(8), Text, false),
             Self::Tpgid => ("TPGID", Pid, Number, false),
             Self::Sid => ("SID", Pid, Number, false),
             Self::Priority => ("PR", Fixed(3), Number, false),
@@ -287,7 +290,7 @@ impl Field {
             Self::DirtyPages => ("nDRT", Fixed(4), Number, false),
             Self::State => ("S", Fixed(1), Number, false),
             Self::Command => ("COMMAND", Variable, Text, false),
-            Self::Wchan => ("WCHAN", Fixed(10), Text, false),
+            Self::Wchan => ("WCHAN", Widenable(10), Text, false),
             Self::Flags => ("Flags", Fixed(8), Text, false),
             Self::Cgroups => ("CGROUPS", Variable, Text, false),
             Self::SupplementaryGids => ("SUPGIDS", Variable, Text, false),
@@ -299,13 +302,13 @@ impl Field {
             Self::MajorFaultsDelta => ("vMj", Fixed(3), Number, false),
             Self::MinorFaultsDelta => ("vMn", Fixed(3), Number, false),
             Self::Used => ("USED", Fixed(6), Number, true),
-            Self::NamespaceIpc => ("nsIPC", Fixed(10), Number, false),
-            Self::NamespaceMount => ("nsMNT", Fixed(10), Number, false),
-            Self::NamespaceNet => ("nsNET", Fixed(10), Number, false),
-            Self::NamespacePid => ("nsPID", Fixed(10), Number, false),
-            Self::NamespaceUser => ("nsUSER", Fixed(10), Number, false),
-            Self::NamespaceUts => ("nsUTS", Fixed(10), Number, false),
-            Self::Lxc => ("LXC", Fixed(8), Text, false),
+            Self::NamespaceIpc => ("nsIPC", Widenable(10), Number, false),
+            Self::NamespaceMount => ("nsMNT", Widenable(10), Number, false),
+            Self::NamespaceNet => ("nsNET", Widenable(10), Number, false),
+            Self::NamespacePid => ("nsPID", Widenable(10), Number, false),
+            Self::NamespaceUser => ("nsUSER", Widenable(10), Number, false),
+            Self::NamespaceUts => ("nsUTS", Widenable(10), Number, false),
+            Self::Lxc => ("LXC", Widenable(8), Text, false),
             Self::ResidentAnonymous => ("RSan", Fixed(6), Number, true),
             Self::ResidentFile => ("RSfd", Fixed(6), Number, true),
             Self::ResidentLocked => ("RSlk", Fixed(6), Number, true),
@@ -330,10 +333,10 @@ impl Field {
             Self::Elapsed => ("ELAPSED", Fixed(7), Number, false),
             Self::Utilization => ("%CUU", Fixed(6), Number, false),
             Self::UtilizationWithChildren => ("%CUC", Fixed(7), Number, false),
-            Self::NamespaceCgroup => ("nsCGROUP", Fixed(10), Number, false),
-            Self::NamespaceTime => ("nsTIME", Fixed(10), Number, false),
+            Self::NamespaceCgroup => ("nsCGROUP", Widenable(10), Number, false),
+            Self::NamespaceTime => ("nsTIME", Widenable(10), Number, false),
             Self::Class => ("CLS", Fixed(3), Text, false),
-            Self::Docker => ("Docker", Fixed(8), Text, false),
+            Self::Docker => ("Docker", Widenable(8), Text, false),
             Self::OpenFiles => ("nFD", Fixed(3), Number, false),
             Self::Architecture => ("ARCH", Fixed(6), Text, false),
             Self::ContextSwitches => ("CSW", Fixed(6), Number, false),
