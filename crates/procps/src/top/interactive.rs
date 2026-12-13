@@ -237,7 +237,21 @@ impl<'a> Monitor<'a> {
     }
 
     fn complete(&mut self, worker: &mut Worker, stdout: &mut impl Write) -> Result<bool, TopError> {
-        let (generation, reading) = worker.receive()?;
+        let (generation, result) = worker.receive()?;
+        let monitoring = matches!(self.input.view(self.screen.columns), View::Monitor);
+        if !monitoring
+            && self.display.terminal_log_writes != crate::observability::terminal_log_writes()
+        {
+            self.paint(stdout)?;
+        }
+        // A resize invalidates a frame request, but not the priming read.
+        if self.processors.is_some() && generation != self.generation {
+            if monitoring {
+                self.due = Some(Instant::now());
+            }
+            return Ok(false);
+        }
+        let reading = result?;
         let Some(processors) = self.processors else {
             self.processors = Some(
                 reading
@@ -254,14 +268,7 @@ impl<'a> Monitor<'a> {
             self.due = Some(Instant::now() + PRIMING);
             return Ok(false);
         };
-        if !matches!(self.input.view(self.screen.columns), View::Monitor) {
-            if self.display.terminal_log_writes != crate::observability::terminal_log_writes() {
-                self.paint(stdout)?;
-            }
-            return Ok(false);
-        }
-        if generation != self.generation {
-            self.due = Some(Instant::now());
+        if !monitoring {
             return Ok(false);
         }
         let mut frames = Frames::new(self.options, self.invocation, self.screen, processors);
@@ -398,12 +405,13 @@ pub(super) fn run(
 mod tests {
     use std::time::{Duration, Instant};
 
+    use assert_matches::assert_matches;
     use darwin_proc::CalendarTime;
     use pretty_assertions::assert_eq;
-    use procps_core::Charset;
+    use procps_core::{Charset, SourceError};
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    use super::{Line, Monitor, Style, TerminalEvent, Worker, after_restore};
+    use super::{Line, Monitor, Style, TerminalEvent, TopError, Worker, after_restore};
 
     #[rstest::rstest]
     #[case::resume(&[TerminalEvent::Continue], TerminalEvent::Continue)]
@@ -417,7 +425,7 @@ mod tests {
         assert_eq!(after_restore(pending), expected);
     }
     use crate::{
-        system::testing::system,
+        system::testing::{FakeSystem, system},
         top::{
             frame::{Invocation, Plan},
             options::Options,
@@ -476,21 +484,8 @@ mod tests {
     #[case::warning_over_help(true)]
     fn help_during_collection(#[case] warning: bool) -> Result<(), Box<dyn std::error::Error>> {
         let mut system = system();
-        system.variables.insert("TERM", "dumb");
-        let caps = terminfo::load(&system, &|_, _| Some(terminfo::tests::legacy(&[0, 1])))
-            .expect("test terminal");
-        let invocation = Invocation {
-            program: "top".as_ref(),
-            euid: 501,
-            egid: 20,
-            charset: Charset::Utf8,
-            calendar: CalendarTime::utc,
-            system: &system,
-        };
-        let options = Options {
-            delay: Duration::MAX,
-            ..Options::default()
-        };
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options::default();
         let mut monitor = Monitor::new(&options, &invocation, &caps);
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
@@ -511,12 +506,8 @@ mod tests {
         if warning {
             monitor.display.terminal_log_writes =
                 crate::observability::terminal_log_writes().wrapping_sub(1);
-            resume.send(())?;
-            let limit = Timespec::try_from(timeout)?;
-            assert_eq!(
-                poll(&mut [PollFd::new(&worker, PollFlags::IN)], Some(&limit))?,
-                1
-            );
+            resume.send(Ok(()))?;
+            wait_for_reply(&worker)?;
             assert!(!monitor.complete(&mut worker, &mut output)?);
             assert_eq!(
                 (output, monitor.count, monitor.due),
@@ -527,7 +518,7 @@ mod tests {
 
         let quit = monitor.input.feed(b"q", Instant::now(), true, 80);
         assert!(!monitor.action(quit, &mut output)?);
-        resume.send(())?;
+        resume.send(Ok(()))?;
         assert_eq!(
             (output, monitor.count, monitor.due.is_some()),
             (separated(&cached), 1, true)
@@ -535,12 +526,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn resize_during_collection_repaints_and_discards_the_old_request()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut system = system();
+    fn dumb_terminal(system: &mut FakeSystem) -> (Invocation<'_>, terminfo::Capabilities) {
         system.variables.insert("TERM", "dumb");
-        let caps = terminfo::load(&system, &|_, _| Some(terminfo::tests::legacy(&[0, 1])))
+        let caps = terminfo::load(system, &|_, _| Some(terminfo::tests::legacy(&[0, 1])))
             .expect("test terminal");
         let invocation = Invocation {
             program: "top".as_ref(),
@@ -548,8 +536,63 @@ mod tests {
             egid: 20,
             charset: Charset::Utf8,
             calendar: CalendarTime::utc,
-            system: &system,
+            system,
         };
+        (invocation, caps)
+    }
+
+    fn wait_for_reply(worker: &Worker) -> Result<(), Box<dyn std::error::Error>> {
+        let limit = Timespec::try_from(Duration::from_secs(3))?;
+        assert_eq!(
+            poll(&mut [PollFd::new(worker, PollFlags::IN)], Some(&limit))?,
+            1
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::priming_after_resize(None, false)]
+    #[case::current_frame(Some(1), false)]
+    #[case::current_frame_during_help(Some(1), true)]
+    fn priming_and_current_frame_errors_reach_the_monitor(
+        #[case] processors: Option<usize>,
+        #[case] help: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options::default();
+        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        monitor.processors = processors;
+        let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
+        let mut output = Vec::new();
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        if processors.is_none() {
+            monitor.resize(&mut output, worker.busy())?;
+        }
+        if help {
+            let action = monitor
+                .input
+                .feed(b"h", Instant::now(), true, monitor.screen.columns);
+            monitor.action(action, &mut output)?;
+        }
+        resume.send(Err(SourceError::TimedOut))?;
+        wait_for_reply(&worker)?;
+        assert_matches!(
+            monitor.complete(&mut worker, &mut output),
+            Err(TopError::Source(SourceError::TimedOut))
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::success(Ok(()))]
+    #[case::timeout(Err(SourceError::TimedOut))]
+    fn resize_during_collection_repaints_and_discards_the_old_request(
+        #[case] obsolete: Result<(), SourceError>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options {
             delay: Duration::MAX,
             ..Options::default()
@@ -560,26 +603,23 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let finish = |monitor: &mut Monitor<'_>,
                       worker: &mut Worker,
-                      output: &mut Vec<u8>|
+                      output: &mut Vec<u8>,
+                      result|
          -> Result<(), Box<dyn std::error::Error>> {
-            resume.send(())?;
-            let limit = Timespec::try_from(timeout)?;
-            assert_eq!(
-                poll(&mut [PollFd::new(worker, PollFlags::IN)], Some(&limit))?,
-                1
-            );
+            resume.send(result)?;
+            wait_for_reply(worker)?;
             assert!(!monitor.complete(worker, output)?);
             Ok(())
         };
 
         worker.request(Plan::prime(&options), 0)?;
         waiting.recv_timeout(timeout)?;
-        finish(&mut monitor, &mut worker, &mut output)?;
+        finish(&mut monitor, &mut worker, &mut output, Ok(()))?;
         assert_eq!(output, Vec::<u8>::new());
         monitor.due = Some(Instant::now());
         monitor.request(&mut worker)?;
         waiting.recv_timeout(timeout)?;
-        finish(&mut monitor, &mut worker, &mut output)?;
+        finish(&mut monitor, &mut worker, &mut output, Ok(()))?;
         let first = std::mem::take(&mut output);
         assert!(first.windows(3).any(|bytes| bytes == b"PID"));
 
@@ -591,11 +631,17 @@ mod tests {
             monitor.request(&mut worker)?;
             assert_eq!(std::mem::take(&mut output), first);
         }
-        finish(&mut monitor, &mut worker, &mut output)?;
+        finish(&mut monitor, &mut worker, &mut output, obsolete)?;
         assert_eq!(
             (monitor.count, output, monitor.due.is_some()),
             (1, vec![], true)
         );
+
+        let mut replacement = Vec::new();
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(timeout)?;
+        finish(&mut monitor, &mut worker, &mut replacement, Ok(()))?;
+        assert_eq!((monitor.count, replacement), (2, first));
         Ok(())
     }
 }

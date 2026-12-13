@@ -80,11 +80,11 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) fn receive(&mut self) -> Result<(u64, Reading), TopError> {
+    pub(super) fn receive(&mut self) -> io::Result<(u64, Result<Reading, TopError>)> {
         self.wake.read_exact(&mut [0])?;
         let generation = self.generation.take().ok_or_else(disconnected)?;
-        let reading = self.replies.try_recv().map_err(|_| disconnected())??;
-        Ok((generation, reading))
+        let result = self.replies.try_recv().map_err(|_| disconnected())?;
+        Ok((generation, result))
     }
 }
 
@@ -110,7 +110,7 @@ pub(super) mod tests {
 
     struct Blocked {
         started: mpsc::Sender<()>,
-        resume: mpsc::Receiver<()>,
+        resume: mpsc::Receiver<Result<(), SourceError>>,
     }
 
     impl ProcessSource for Blocked {
@@ -118,13 +118,14 @@ pub(super) mod tests {
             self.started.send(()).expect("the test is waiting");
             self.resume
                 .recv_timeout(Duration::from_secs(5))
-                .expect("the UI must not wait for the worker");
+                .expect("the UI must not wait for the worker")?;
             FixtureSource::new(SystemTime::UNIX_EPOCH, Duration::ZERO, vec![])?.snapshot(request)
         }
     }
 
-    pub(in crate::top) fn delayed()
-    -> std::io::Result<(Worker, mpsc::Receiver<()>, mpsc::Sender<()>)> {
+    type Resume = mpsc::Sender<Result<(), SourceError>>;
+
+    pub(in crate::top) fn delayed() -> std::io::Result<(Worker, mpsc::Receiver<()>, Resume)> {
         let (started, waiting) = mpsc::channel();
         let (resume, blocked) = mpsc::channel();
         let worker = Worker::start(move || {
@@ -143,7 +144,7 @@ pub(super) mod tests {
         waiting.recv_timeout(Duration::from_secs(3))?;
         assert!(worker.busy());
         drop(worker);
-        resume.send(())?;
+        resume.send(Ok(()))?;
         assert_eq!(
             waiting.recv_timeout(Duration::from_secs(3)),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -161,7 +162,8 @@ pub(super) mod tests {
             poll(&mut [PollFd::new(&worker, PollFlags::IN)], Some(&timeout))?,
             1
         );
-        let (generation, _) = worker.receive()?;
+        let (generation, result) = worker.receive()?;
+        result?;
         assert_eq!((generation, worker.busy()), (5, false));
         Ok(())
     }
