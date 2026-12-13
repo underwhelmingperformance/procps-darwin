@@ -60,6 +60,12 @@ Linux reference, both `TERM=dumb` and `TERM=xterm-256color` allowed redirected
 stdout with terminal input. Both rejected non-terminal stdin with
 `failed tty get` and status 1.
 
+The `toprc-current-window` and `toprc-option-overrides` scenarios supply
+configuration files saved by procps-ng 4.0.8 in private home directories. They
+check the selected window, field order, sorting, hidden swap row and option
+precedence. The interactive test suite writes Darwin settings, restarts the
+monitor and replaces an existing file without a backup.
+
 ## Comparing uutils/procps
 
 Generate the Linux goldens and run the Darwin reference tests as above. Then run
@@ -77,10 +83,10 @@ capabilities in a private PID namespace. The TSV gives each scenario's
 classification and details of mismatches. Compare the first four columns: live
 values in failure diagnostics can vary.
 
-Two runs agreed on all 402 classifications. Exclude four unscoped `pkill`
+Two runs agreed on all 404 classifications. Exclude four unscoped `pkill`
 invocations from both scores: `help`, `help-after-unsupported-option`,
-`no-criteria` and `signal-without-criteria`. On the remaining **398 cases**,
-Darwin matched **389** exactly and uutils matched **54**. This measures only
+`no-criteria` and `signal-without-criteria`. On the remaining **400 cases**,
+Darwin matched **391** exactly and uutils matched **54**. This measures only
 these fixtures, not platform support. The nine Darwin differences comprise the
 seven paired outcomes and the extra Darwin fields in `ps L` and `top -O`. Darwin
 had no failures or unsupported cases on this corpus. No deliberate uutils
@@ -106,16 +112,18 @@ messages, count as failures.
 | `ps`    | selection           |           15 |          0 |            1 |           5 |      9 |        0 |
 | `ps`    | threads-signals     |           15 |          5 |            0 |          16 |      4 |        0 |
 | `top`   | batch               |           21 |          0 |            0 |          21 |      0 |        0 |
+| `top`   | configuration       |            2 |          0 |            0 |           2 |      0 |        0 |
 | `top`   | diagnostics         |           22 |          0 |            1 |           0 |     21 |        0 |
 | `top`   | help                |            2 |          1 |            0 |           0 |      3 |        0 |
 | `top`   | pty                 |            4 |          1 |            0 |           5 |      0 |        0 |
 | `top`   | terminal-validation |            5 |          0 |            0 |           0 |      5 |        0 |
-| Total   | All                 |          389 |          9 |           54 |          93 |    251 |        4 |
+| Total   | All                 |          391 |          9 |           54 |          95 |    251 |        4 |
 
-The uutils `top` rejected `-b` in all 21 batch cases and `-1` before the first
-frame in all five PTY cases. Those results do not test its key handling. The
-uutils `ps` rejected 14 ordering cases and 16 thread or signal cases. The uutils
-`pgrep` matched five of the 30 regular expression cases.
+The uutils `top` rejected `-b` in all 21 batch cases and both configuration
+cases. It rejected `-1` before the first frame in all five PTY cases. Those
+results do not test its key handling. The uutils `ps` rejected 14 ordering cases
+and 16 thread or signal cases. The uutils `pgrep` matched five of the 30 regular
+expression cases.
 
 ## Measurement procedure
 

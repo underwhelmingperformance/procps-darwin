@@ -129,6 +129,7 @@ fn feature(file: &ScenarioFile, expected: &Outcome, pty: bool) -> &'static str {
     let name = file.name.as_str();
     match file.tool.as_str() {
         "top" if pty => "pty",
+        "top" if name.starts_with("toprc-") => "configuration",
         "top" if name.starts_with("batch") => "batch",
         "top" if name.starts_with("interactive-") => "terminal-validation",
         "pgrep" if name.starts_with("regex-") => "regex",

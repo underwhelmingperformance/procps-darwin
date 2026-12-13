@@ -31,10 +31,16 @@ nix run .#top -- -b -n 1 -p "$$"
 
 To try the interactive window, run `nix run .#top -- -1` in a terminal. Press
 Enter or Space to refresh, `d` or `s` to edit the delay, and `h` or `?` for
-help. Press `q` to leave help or quit the monitor. Personal configuration, field
-editing and process actions are [later milestones][interactive]. The first
-release still targets batch mode.
+help. Press `q` to leave help or quit the monitor. Field editing and process
+actions are [later milestones][interactive]. The first release still targets
+batch mode.
 
+Press `W` to save settings, including the delay and sort field. Both commands
+can read Linux configuration files, but **saving replaces the personal file with
+a Darwin file** without prompting or keeping a backup. Linux `top` cannot read
+that file. See [configuration paths and formats][settings].
+
+[settings]: docs/compatibility.md#top-configuration
 [interactive]: PLAN.md#phase-8-interactive-top
 
 ![ps-ng listing three controlled processes in descending thread-count order][recording]

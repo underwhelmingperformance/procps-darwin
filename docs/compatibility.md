@@ -219,9 +219,32 @@ missing intervals. See the [Darwin sampling rules](mappings.md#fields-of-top).
 Compare the visible cells, styles, colours and cursor state. Terminal control
 sequences can differ. Help lists only working commands, so it is shorter than
 the Linux page. The comparison keeps the title, settings and return prompt, and
-checks the shorter list and cursor position separately. Personal configuration,
-field changes, filtering commands and process actions remain outside milestone
-8.1.
+checks the shorter list and cursor position separately.
+
+### `top` configuration
+
+Both batch and interactive mode read the settings for the invocation basename.
+For `top`, try `~/.toprc` before `$XDG_CONFIG_HOME/procps/toprc`. For `top-ng`,
+try `~/.top-ngrc` before `$XDG_CONFIG_HOME/procps/top-ngrc`. A missing or
+relative `HOME` selects the real user's home directory from the account
+database. A missing or relative `XDG_CONFIG_HOME` selects `~/.config`. If
+neither file opens, try `/etc/topdefaultrc`. The first file that opens must
+parse, even with `-A` or `-V`. The separate secure-mode policy in `/etc/toprc`
+takes precedence over a personal delay.
+
+Import Linux versions `a` and `f` through `o`. The monitor displays the selected
+window and preserves the other three. It keeps filter and inspection records
+without applying or executing them. It preserves the alternate-screen and
+core-type settings for later milestones. Automatic widening (`Fixed_widest=-1`)
+uses the initial widths.
+
+`W` replaces the personal file with a private file in the same directory. It
+does not prompt or create a backup. Files are limited to 1 MiB. A failed save
+leaves the original file in place. The Darwin v1 header and `Id:D` distinguish
+the 88 fields from the 81 Linux fields. The format stores reserved Linux entries
+separately and records fractional seconds to nine places. **Linux top cannot
+read a Darwin save.** Keep separate copies if the same dotfiles go to both
+systems.
 
 ## Keeping the reference independent
 
