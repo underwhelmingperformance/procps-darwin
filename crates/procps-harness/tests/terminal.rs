@@ -17,7 +17,7 @@ use rstest::rstest;
 
 const SESSION: &str = r#"
 description = "a private terminal"
-command = ["top", "-p", "{one}"]
+command = ["top", "-1", "-p", "{one}"]
 
 [[fixture]]
 name = "one"
@@ -39,10 +39,10 @@ fn the_session_leader_supplies_a_controlling_terminal() -> Result<(), Box<dyn st
         &path,
         r#"#!/bin/sh
 [ -t 0 ] && [ -t 1 ] && [ ! -t 2 ] || exit 1
-echo "$TERM $LC_ALL $TZ $2" >&2
+echo "$TERM $LC_ALL $TZ $3" >&2
 exec 2>&-
 trap 'printf "\033[3;1Hresized\r"' WINCH
-printf '\033[?25l\033[7mPID\033[m\r\n%s test\r\n' "$2" >/dev/tty
+printf '\033[?25l\033[7mPID\033[m\r\n%s test\r\n' "$3" >/dev/tty
 read -r line || read -r line || exit 2
 printf '\033[H\033[2J\033[?25hDone'
 exit 3
@@ -93,7 +93,7 @@ fn a_split_refresh_must_finish_before_the_next_input() -> Result<(), Box<dyn std
         &path,
         r#"#!/bin/sh
 saved=$(stty -g) && stty -echo || exit 1
-printf '\033[?25lPID old\r\n%s test\r\n' "$2"
+printf '\033[?25lPID old\r\n%s test\r\n' "$3"
 read -r line || exit 2
 printf '\033['
 sleep 0.1 || exit 3
@@ -156,7 +156,7 @@ fn a_command_must_restore_the_original_terminal_attributes()
         &path,
         r#"#!/bin/sh
 stty -echo || exit 1
-printf '\033[?25lPID\r\n%s test' "$2"
+printf '\033[?25lPID\r\n%s test' "$3"
 read -r line
 "#,
     )?;
@@ -175,12 +175,27 @@ read -r line
 #[case("{one}", "{session}")]
 #[case("{one}", "0")]
 #[case("-p", "-b")]
+#[case::missing_summary_toggle("-1", "-c")]
+#[case::repeated_summary_toggle("-1", r#"-1", "-1"#)]
 #[case("rows = 4", "rows = 0")]
 #[case("columns = 12", "columns = 65535")]
+#[case::initial_size("[3, 11]", "[4, 12]")]
+#[case::current_size("{ resize = [3, 11] }", "{ resize = [3, 11] }, { resize = [3, 11] }")]
 #[case("enter", "signal")]
 #[case("exit", "monitor")]
 fn scripts_are_bounded_and_confined_to_top_and_its_fixture(#[case] from: &str, #[case] to: &str) {
     assert!(SESSION.replace(from, to).parse::<Scenario>().is_err());
+}
+
+#[test]
+fn a_resize_can_change_one_dimension_or_restore_the_initial_size() -> Result<(), toml::de::Error> {
+    SESSION
+        .replace(
+            "{ resize = [3, 11] }",
+            "{ resize = [3, 12] }, { resize = [3, 11] }, { resize = [4, 12] }",
+        )
+        .parse::<Scenario>()?;
+    Ok(())
 }
 
 #[test]

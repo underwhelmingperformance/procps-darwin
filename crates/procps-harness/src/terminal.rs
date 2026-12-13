@@ -135,13 +135,18 @@ impl Terminal {
         {
             return Err("expected top ... -p {fixture}");
         }
+        let mut summary_toggles = 0;
         let mut options = options.iter().map(String::as_str);
         while let Some(option) = options.next() {
             match option {
-                "-1" | "-c" => (),
+                "-1" => summary_toggles += 1,
+                "-c" => (),
                 "-n" | "-d" if options.next().is_some_and(|v| v.parse::<u16>().is_ok()) => (),
                 _ => return Err("expected -1, -c, -n COUNT or -d SECONDS"),
             }
+        }
+        if summary_toggles != 1 {
+            return Err("use -1 exactly once to show all processors in one summary row");
         }
         if mask.top_summary == TopSummary::Collapsed {
             return Err("use top-summary = 'labels' to preserve screen rows");
@@ -156,12 +161,18 @@ impl Terminal {
             Ok(())
         };
         check_size(self.rows, self.columns)?;
+        let mut size = (self.rows, self.columns);
         let mut current = Checkpoint::Monitor;
         for &step in &self.steps {
             use Checkpoint::{Exit, Help, Monitor, Prompt, Seconds};
             current = match (current, step) {
                 (Monitor, Step::Resize([rows, columns])) => {
                     check_size(rows, columns)?;
+                    // Linux sends no SIGWINCH if the size stays the same.
+                    if size == (rows, columns) {
+                        return Err("a resize must change the number of rows or columns");
+                    }
+                    size = (rows, columns);
                     Monitor
                 }
                 (Monitor, Step::Space(next @ (Monitor | Exit)))
