@@ -17,8 +17,9 @@ use pretty_assertions::assert_eq;
 use rstest::rstest;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{Mode, OFlags, open},
+    fs::{Mode, OFlags, fcntl_getfl, open},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    stdio::{dup2_stdin, dup2_stdout},
     termios::{
         InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, tcgetattr,
         tcsetattr, ttyname,
@@ -57,6 +58,29 @@ fn check_events(guard: &mut TerminalGuard) -> Result<()> {
     Ok(())
 }
 
+fn fail_enter(guard: &mut TerminalGuard) -> Result<()> {
+    // Substitute the child's output pipe just for tcsetattr. Drop sees the
+    // private terminal again, so a spurious restore would succeed.
+    let terminal = rustix::io::dup(io::stdin())?;
+    dup2_stdin(io::stdout())?;
+    let result = guard.enter();
+    dup2_stdin(terminal)?;
+    assert_matches!(result, Err(error) if error.raw_os_error() == Some(libc::ENOTTY));
+    Ok(())
+}
+
+fn failed_first_enter() -> Result<()> {
+    let original = tcgetattr(io::stdin())?;
+    let mut disabled = original.clone();
+    disabled.special_codes[SpecialCodeIndex::VERASE] = libc::_POSIX_VDISABLE;
+    tcsetattr(io::stdin(), OptionalActions::Now, &disabled)?;
+    let mut guard = TerminalGuard::install([], b"reset".to_vec())?;
+    // Drop must not overwrite this later change with the saved settings.
+    tcsetattr(io::stdin(), OptionalActions::Now, &original)?;
+    assert_eq!(guard.erase_byte(), None);
+    fail_enter(&mut guard)
+}
+
 #[test]
 #[ignore = "the parent supplies a private pseudo-terminal"]
 fn child() -> Result<()> {
@@ -65,6 +89,9 @@ fn child() -> Result<()> {
         ttyname(io::stdin(), Vec::new())?.to_str()?,
         std::env::var(SLAVE)?
     );
+    if case == "failed" {
+        return failed_first_enter();
+    }
     let saved = tcgetattr(io::stdin())?;
     let responses = [
         (libc::SIGWINCH, notify(TerminalEvent::Resize)),
@@ -102,6 +129,7 @@ fn child() -> Result<()> {
         format!("{saved:?}")
     );
     guard.enter()?;
+    assert_eq!(guard.erase_byte(), Some(0));
     let mut expected = saved.clone();
     expected.local_modes.insert(LocalModes::ISIG);
     expected.local_modes.remove(
@@ -139,11 +167,19 @@ fn child() -> Result<()> {
             drop(guard);
             drop(TerminalGuard::install([], vec![])?);
         }
-        "fatal" | "ignored" => {
-            let signal = if case == "fatal" {
-                libc::SIGTERM
-            } else {
+        "reentry" => fail_enter(&mut guard)?,
+        "fatal" | "ignored" | "queued" | "full" => {
+            if case == "queued" {
+                // Nobody reads the controller. A draining restore will hang.
+                assert_eq!(rustix::io::write(io::stdin(), b"x")?, 1);
+            } else if case == "full" {
+                // Redirect only after libtest has printed its own output.
+                dup2_stdout(io::stderr())?;
+            }
+            let signal = if case == "ignored" {
                 libc::SIGURG
+            } else {
+                libc::SIGTERM
             };
             Pid::current().send_signal(signal)?;
             // Another libtest thread may receive the signal. Do not drop
@@ -157,7 +193,27 @@ fn child() -> Result<()> {
     Ok(())
 }
 
+fn full_pipe() -> Result<(io::PipeReader, io::PipeWriter, OFlags)> {
+    // Darwin can grow a pipe even after poll stops reporting POLLOUT.
+    let (reader, writer) = io::pipe()?;
+    rustix::io::ioctl_fionbio(&writer, true)?;
+    loop {
+        match rustix::io::write(&writer, &[0; 4096]) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    rustix::io::ioctl_fionbio(&writer, false)?;
+    let flags = fcntl_getfl(&writer)?;
+    Ok((reader, writer, flags))
+}
+
 #[rstest]
+#[case::failed_enter("failed", Some(0), None, b"")]
+#[case::failed_reentry("reentry", Some(0), None, b"")]
+#[case::undrained_terminal("queued", None, Some(libc::SIGTERM), b"fatal\n")]
+#[case::full_pipe("full", None, Some(libc::SIGTERM), b"")]
 #[case::events("events", Some(0), None, b"")]
 #[case::unwind("unwind", Some(101), None, b"")]
 #[case::default_action("fatal", None, Some(libc::SIGTERM), b"fatal\n")]
@@ -186,8 +242,16 @@ fn restores_the_original_terminal(
     initial.input_modes.insert(InputModes::IGNBRK);
     initial.special_codes[SpecialCodeIndex::VMIN] = 4;
     initial.special_codes[SpecialCodeIndex::VTIME] = 3;
+    // On Darwin, NUL is a valid erase byte.
+    initial.special_codes[SpecialCodeIndex::VERASE] = 0;
     tcsetattr(&slave, OptionalActions::Now, &initial)?;
     let saved = tcgetattr(&slave)?;
+    let full = (name == "full").then(full_pipe).transpose()?;
+    let stderr = if let Some((_, writer, _)) = &full {
+        Stdio::from(writer.try_clone()?)
+    } else {
+        Stdio::piped()
+    };
     let mut child = Command::new(std::env::current_exe()?)
         .args(["child", "--exact", "--ignored", "--quiet"])
         .env(CASE, name)
@@ -195,7 +259,7 @@ fn restores_the_original_terminal(
         .env(SLAVE, path.to_str()?)
         .stdin(slave.try_clone()?)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(stderr)
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while child.try_wait()?.is_none() {
@@ -212,13 +276,17 @@ fn restores_the_original_terminal(
         (code, signal),
         "{output:?}"
     );
-    assert!(
+    if let Some((_reader, writer, flags)) = full {
+        assert_eq!(fcntl_getfl(&writer)?, flags);
+    }
+    assert_eq!(format!("{:?}", tcgetattr(&slave)?), format!("{saved:?}"));
+    assert_eq!(
         output.stdout.windows(5).any(|bytes| bytes == b"reset"),
+        !matches!(name, "failed" | "full"),
         "{output:?}"
     );
     if !diagnostic.is_empty() {
         assert_eq!(output.stderr, diagnostic);
     }
-    assert_eq!(format!("{:?}", tcgetattr(&slave)?), format!("{saved:?}"));
     Ok(())
 }

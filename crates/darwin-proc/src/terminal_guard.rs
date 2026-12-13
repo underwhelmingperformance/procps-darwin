@@ -20,8 +20,8 @@ use std::{
 };
 
 use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios, tcgetattr,
-    tcsetattr,
+    InputModes, LocalModes, OptionalActions, OutputModes, QueueSelector, SpecialCodeIndex, Termios,
+    tcflush, tcgetattr, tcsetattr,
 };
 
 use crate::catch::{self, Installer, Kernel, SIGNAL_COUNT};
@@ -72,8 +72,8 @@ fn take_events(pending: &AtomicU8) -> Vec<TerminalEvent> {
 pub enum TerminalSignal {
     /// Wake the main loop to handle this event.
     Notify(TerminalEvent),
-    /// Restore the terminal immediately, report the signal and take its
-    /// default action. If the process survives, exit with status 1.
+    /// Restore the terminal immediately, try to report the signal and take
+    /// its default action. If the process survives, exit with status 1.
     Default {
         /// A diagnostic prepared before installing the handler.
         message: Vec<u8>,
@@ -137,13 +137,35 @@ impl Session {
 
     fn emergency_exit(&self, signal: libc::c_int, message: &[u8]) -> ! {
         if self.active.load(Ordering::Acquire) {
-            // On Darwin rustix calls tcsetattr directly. TCSANOW would
-            // leave PENDIN set when restoring canonical input.
-            let _ = tcsetattr(&self.stdin, OptionalActions::Flush, &self.original);
-            catch::write_bytes(libc::STDOUT_FILENO, &self.emergency_reset);
+            // TCSAFLUSH waits for output. Restore immediately, then flush
+            // input to clear the PENDIN that Darwin sets on entering ICANON.
+            if tcsetattr(&self.stdin, OptionalActions::Now, &self.original).is_ok() {
+                let _ = tcflush(&self.stdin, QueueSelector::IFlush);
+            }
+            emergency_write(libc::STDOUT_FILENO, &self.emergency_reset);
         }
-        catch::write_bytes(libc::STDERR_FILENO, message);
+        emergency_write(libc::STDERR_FILENO, message);
         catch::take_default_action(signal);
+    }
+}
+
+/// Try one small write if the descriptor is ready. `O_NONBLOCK` would also
+/// affect the parent's copies. Readiness is only a hint if writers compete.
+fn emergency_write(fd: libc::c_int, bytes: &[u8]) {
+    let mut output = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: poll has one writable entry and write reads at most bytes.len().
+    // Both calls are async-signal-safe.
+    unsafe {
+        if !bytes.is_empty()
+            && libc::poll(&raw mut output, 1, 0) == 1
+            && output.revents == libc::POLLOUT
+        {
+            libc::write(fd, bytes.as_ptr().cast(), bytes.len().min(libc::PIPE_BUF));
+        }
     }
 }
 
@@ -189,6 +211,8 @@ impl TerminalGuard {
     /// combine this with [`crate::catch_signals`]. Keep stdin and the signal
     /// dispositions unchanged for the lifetime of the guard.
     /// `emergency_reset` resets the screen on an abnormal signal or unwinding.
+    /// An abnormal signal can truncate or skip the reset and diagnostic if
+    /// either is longer than `PIPE_BUF` or the output is not ready.
     ///
     /// ```no_run
     /// use darwin_proc::{TerminalEvent, TerminalGuard, TerminalSignal};
@@ -253,6 +277,21 @@ impl TerminalGuard {
         Ok(guard)
     }
 
+    /// Returns the `VERASE` byte saved at installation, or `None` if the
+    /// terminal had the erase character disabled.
+    ///
+    /// ```no_run
+    /// # let guard = darwin_proc::TerminalGuard::install([], vec![])?;
+    /// let erase = guard.erase_byte();
+    /// assert_ne!(erase, Some(libc::_POSIX_VDISABLE));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn erase_byte(&self) -> Option<u8> {
+        let byte = self.session.original.special_codes[SpecialCodeIndex::VERASE];
+        (byte != libc::_POSIX_VDISABLE).then_some(byte)
+    }
+
     /// Enables single-byte input with signals, without echo or canonical
     /// input. Call again after resuming from suspension.
     ///
@@ -281,8 +320,13 @@ impl TerminalGuard {
             .remove(OutputModes::from_bits_retain(libc::TAB3));
         mode.special_codes[SpecialCodeIndex::VMIN] = 1;
         mode.special_codes[SpecialCodeIndex::VTIME] = 0;
-        self.session.active.store(true, Ordering::Release);
-        tcsetattr(&self.session.stdin, OptionalActions::Flush, &mode)?;
+        // Arm emergency restoration before the kernel changes the mode.
+        // A failed re-entry must not disarm an earlier successful entry.
+        let was_active = self.session.active.swap(true, Ordering::AcqRel);
+        if let Err(error) = tcsetattr(&self.session.stdin, OptionalActions::Flush, &mode) {
+            self.session.active.store(was_active, Ordering::Release);
+            return Err(error.into());
+        }
         Ok(())
     }
 
