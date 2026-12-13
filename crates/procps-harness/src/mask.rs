@@ -199,7 +199,7 @@ impl Mask {
     /// left, and the start of the next cell when that cell's header is
     /// justified to the right. The range of the last column runs to the end
     /// of the row.
-    fn column_ranges(&self, header: &str) -> Vec<(usize, usize)> {
+    pub(crate) fn column_ranges(&self, header: &str) -> Vec<(usize, usize)> {
         let words = words(header);
 
         words
@@ -264,7 +264,7 @@ fn words(line: &str) -> Vec<Word<'_>> {
 
 /// `row` with the characters in each of `ranges` replaced by
 /// [`COLUMN_FILL`].
-fn masked_row(row: &str, ranges: &[(usize, usize)]) -> String {
+pub(crate) fn masked_row(row: &str, ranges: &[(usize, usize)]) -> String {
     row.chars()
         .enumerate()
         .map(|(position, character)| {

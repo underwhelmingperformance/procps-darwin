@@ -41,7 +41,8 @@ pub struct Outcome {
     /// The exit status, or 128 plus the signal number for a command that a
     /// signal terminated, as a shell reports it.
     pub status: i32,
-    /// Standard output.
+    /// Standard output, or the visible screens at the checkpoints of a
+    /// terminal scenario. Cell and cursor positions start at zero.
     pub stdout: String,
     /// Standard error.
     pub stderr: String,

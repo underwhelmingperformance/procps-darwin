@@ -22,9 +22,11 @@ mod pids;
 mod programs;
 mod runner;
 mod scenario;
+mod screen;
 mod session;
 mod signal;
 mod spawn;
+mod terminal;
 mod thread_states;
 
 pub use credentials::Credentials;

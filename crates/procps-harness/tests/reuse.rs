@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Checks the licences that `REUSE.toml` gives the golden files with text from
-//! procps-ng's source: each tool's usage text, the listing of `ps L`, and the
-//! field names of `top -O`. Such a file has the licence of the procps-ng file
-//! that the text comes from: GPL-2.0-or-later for `pgrep` and `pkill`,
-//! LGPL-2.1-or-later for `ps`, and LGPL-2.0-or-later for `top`. No other
-//! golden file has those licences.
+//! procps-ng's source: each tool's usage text, the listing of `ps L`, the
+//! field names of `top -O` and the interactive help of `top`. Such a file has
+//! the licence of the procps-ng file that the text comes from: GPL-2.0-or-later
+//! for `pgrep` and `pkill`, LGPL-2.1-or-later for `ps`, and LGPL-2.0-or-later
+//! for `top`. No other golden file has those licences.
 
 use std::{collections::BTreeMap, fs, io, path::Path};
 
@@ -44,7 +44,7 @@ const LISTING_LICENCE: &str = "LGPL-2.1-or-later";
 /// The first line of the listing that `ps L` prints.
 const LISTING_START: &str = "%cpu         %CPU    ";
 
-/// Looks for usage text, the listing of `ps L` or the field names of `top -O`
+/// Looks for usage text, `ps L`, `top -O` or the interactive help of `top`
 /// in `contents`, the text of a golden file of `tool`. Returns the licence of
 /// the procps-ng file that the text comes from, or `None` if `contents` has
 /// none of them.
@@ -55,7 +55,13 @@ fn upstream_licence(tool: &str, contents: &str) -> Option<&'static str> {
 
     match tool {
         "ps" if contents.lines().any(|line| line == LISTING_START) => Some(LISTING_LICENCE),
-        "top" if contents.lines().any(|line| line == FIELD_LISTING_LINE) => Some(TOP_LICENCE),
+        "top"
+            if contents.lines().any(|line| {
+                line == FIELD_LISTING_LINE || line.starts_with("|Help for Interactive Commands")
+            }) =>
+        {
+            Some(TOP_LICENCE)
+        }
         _ => None,
     }
 }

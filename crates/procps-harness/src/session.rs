@@ -18,6 +18,7 @@ use crate::{
     pids::{MASKED_PIDS, PidNames},
     scenario::{COMMAND, SESSION},
     spawn::SpawnAlone,
+    terminal::Pty,
 };
 
 /// The argument that makes a host binary run as a session leader.
@@ -215,21 +216,28 @@ fn lead() -> Result<Report, Error> {
 
     // Do not give the command its own process group: the runner ends a run by
     // killing the leader's group.
-    let child = command
+    command
         .envs(&request.scenario.environment)
-        .current_dir(&request.home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_alone()
-        .map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?;
-    let command = child.id();
-    let output = child
-        .wait_with_output()
-        .map_err(|source| Error::Io { path, source })?;
+        .current_dir(&request.home);
+    let io_error = |source| Error::Io {
+        path: path.clone(),
+        source,
+    };
+    let mut pty;
+    let (command, output) = if let Some(script) = &request.scenario.terminal {
+        pty = Pty::open(script).map_err(io_error)?;
+        let pid = arguments.last().expect("validated terminal selection");
+        pty.run(&mut command, script, &request.scenario.mask, pid)
+            .map_err(io_error)?
+    } else {
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_alone()
+            .map_err(io_error)?;
+        (child.id(), child.wait_with_output().map_err(io_error)?)
+    };
 
     if !MASKED_PIDS.contains(&command) || command <= previous {
         return Ok(Report::PidOutOfRange { pid: command });
@@ -238,7 +246,9 @@ fn lead() -> Result<Report, Error> {
     names.extend([(COMMAND.to_owned(), command)]);
 
     let mut outcome = Outcome::try_from(output)?;
-    outcome.stdout = request.scenario.mask.apply(&outcome.stdout);
+    if request.scenario.terminal.is_none() {
+        outcome.stdout = request.scenario.mask.apply(&outcome.stdout);
+    }
     let outcome = Outcome {
         fixtures: fixtures.finish()?,
         ..outcome.masked(&names)
