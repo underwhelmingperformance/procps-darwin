@@ -403,14 +403,23 @@ fn a_closed_pipe_restores_the_terminal_without_a_diagnostic() -> io::Result<()> 
     Ok(())
 }
 
-#[test]
-fn a_pipe_that_drains_receives_setup_frame_and_teardown() -> io::Result<()> {
+#[rstest]
+#[case::frame(false)]
+#[case::save_during_last_frame(true)]
+fn a_pipe_that_drains_receives_setup_frame_and_teardown(#[case] save: bool) -> io::Result<()> {
     let (mut reader, writer) = io::pipe()?;
     let count = fill_pipe(&writer)?;
     reader.read_exact(&mut [0; 2 * libc::PIPE_BUF])?;
     let stdout = File::from(OwnedFd::from(writer.try_clone()?));
     let mut top = Top::with_terminal(&["-n", "1"], "local", false, Some(stdout), None)?;
     top.wait_for_full_pipe(&writer)?;
+    if save {
+        top.controller.write_all(b"W")?;
+        let path = top.home.path().join(".config/procps/toprc");
+        wait_for("the configuration file", || {
+            Ok(path.try_exists()?.then_some(()))
+        })?;
+    }
     drop(writer);
     reader.read_exact(&mut vec![0; count - 2 * libc::PIPE_BUF])?;
     top.exit(0)?;
@@ -418,6 +427,7 @@ fn a_pipe_that_drains_receives_setup_frame_and_teardown() -> io::Result<()> {
     reader.read_to_end(&mut output)?;
     assert!(output.starts_with(b"\x1b[?1h\x1b="));
     assert!(contains(&output, "COMMAND"));
+    assert_eq!(contains(&output, "Wrote configuration"), save);
     assert!(contains(&output, "\x1b[?1l\x1b>"));
     assert_eq!(top.diagnostics()?, "");
     Ok(())
