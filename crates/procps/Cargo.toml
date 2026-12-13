@@ -47,6 +47,7 @@ libc.workspace = true
 procps-core.workspace = true
 procps-test-child.workspace = true
 rustix = { workspace = true, features = ["fs", "param", "termios"] }
+term.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

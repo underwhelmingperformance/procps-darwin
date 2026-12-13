@@ -13,13 +13,15 @@
 // src/top/top_nls.c, and from library/uptime.c. The signed counts in
 // `sum_tics` and the numeric memory lines follow procps-ng v4.0.8
 // src/top/top.c and src/top/top_nls.c.
+// The styles follow `wins_stage_1` and `show_special` in the same release.
 
 use darwin_proc::{CalendarTime, LoadAverage};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, TaskState};
 
 use crate::top::{
-    options::{Graph, Scale, Tasks, Window, WindowFlags},
+    options::{Graph, Mode, Scale, Tasks, Window, WindowFlags},
     sample::Processors,
+    screen::{Line, Style},
     text::{delta, embody},
 };
 
@@ -294,7 +296,7 @@ fn processor_prefix(number: usize) -> Vec<u8> {
 /// The prefix of the line of every processor together (`WORD_allcpus_txt`).
 const ALL_PROCESSORS: &[u8] = b"%Cpu(s):";
 
-/// The summary area as procps-ng's `summary_show` writes it in batch mode,
+/// The summary area as procps-ng's `summary_show` writes it,
 /// and the number of lines that it takes (`Msg_row`).
 pub(crate) struct Summary {
     /// The screen's size.
@@ -304,7 +306,7 @@ pub(crate) struct Summary {
     /// The geometry of the processor graphs and of the memory graphs.
     graphs: (Geometry, Geometry),
     /// The lines written so far.
-    output: Vec<u8>,
+    output: Vec<Line>,
     /// The summary lines that wait to share a line (`row` in `sum_see`).
     pending: Vec<u8>,
     /// How many lines wait in `pending` (`tog` in `sum_see`).
@@ -317,6 +319,21 @@ impl Summary {
     /// The summary area of `facts` on `screen` for `window`, and the number
     /// of lines that it takes.
     pub(crate) fn write(facts: &Facts<'_>, screen: Screen, window: &Window) -> (Vec<u8>, i64) {
+        let (lines, rows) = Self::build(facts, screen, window, Mode::Batch);
+        let mut output = Vec::new();
+        for line in lines {
+            output.extend_from_slice(line.as_bytes());
+            output.push(b'\n');
+        }
+        (output, rows)
+    }
+
+    /// The visible summary lines and the zero-based message row below them.
+    pub(crate) fn styled(facts: &Facts<'_>, screen: Screen, window: &Window) -> (Vec<Line>, i64) {
+        Self::build(facts, screen, window, Mode::Interactive)
+    }
+
+    fn build(facts: &Facts<'_>, screen: Screen, window: &Window, mode: Mode) -> (Vec<Line>, i64) {
         let columns = i64::try_from(screen.columns).unwrap_or(i64::MAX);
         let mut summary = Self {
             screen,
@@ -328,7 +345,7 @@ impl Summary {
             rows: 0,
         };
 
-        summary.show(facts);
+        summary.show(facts, mode);
 
         (summary.output, summary.rows)
     }
@@ -340,7 +357,7 @@ impl Summary {
     }
 
     /// `summary_show`.
-    fn show(&mut self, facts: &Facts<'_>) {
+    fn show(&mut self, facts: &Facts<'_>, mode: Mode) {
         if self.has_room(WindowFlags::VIEW_LOADAV, 1) {
             let line = [
                 facts.program,
@@ -350,7 +367,16 @@ impl Summary {
             ]
             .concat();
 
-            self.special(&line);
+            // Batch historically passes even the invocation name through
+            // `show_special`. On a terminal it is text, never a template.
+            match mode {
+                Mode::Batch => self.special(&line),
+                Mode::Interactive => self.output.push(Line::clipped(
+                    Style::Normal,
+                    &line[..line.len() - 1],
+                    self.screen.columns,
+                )),
+            }
             self.rows += 1;
         }
 
@@ -386,18 +412,14 @@ impl Summary {
         }
     }
 
-    /// Writes the lines of `glob`, as procps-ng's `show_special` does in
-    /// batch mode: each line without its `~N` directives, cut to the
-    /// screen's width.
+    /// Splits a summary template into lines, as `show_special` does.
     fn special(&mut self, glob: &[u8]) {
         for line in glob.split_inclusive(|&byte| byte == b'\n') {
             let Some(line) = line.strip_suffix(b"\n") else {
                 break;
             };
 
-            self.output
-                .extend_from_slice(&special_line(line, self.screen.columns));
-            self.output.push(b'\n');
+            self.output.push(special_line(line, self.screen.columns));
         }
     }
 
@@ -711,31 +733,34 @@ fn one_decimal(value: f32) -> String {
     format!("{:.1} ", f64::from(value))
 }
 
-/// One line of `show_special` in batch mode: the text without its `~N`
-/// directives, where each piece between directives is cut to the room left
-/// on the line, in screen cells.
-fn special_line(line: &[u8], columns: usize) -> Vec<u8> {
+/// Each `~N` in a `show_special` template styles the text *before* it.
+/// Cut each piece to the room left on the line, in screen cells.
+fn special_line(line: &[u8], columns: usize) -> Line {
     let mut room = isize::try_from(columns).unwrap_or(isize::MAX);
-    let mut written = Vec::new();
+    let mut written = Line::default();
     let mut start = 0;
     let mut end = 0;
 
     while start < line.len() {
-        let directive = line[end..]
-            .strip_prefix(b"~")
-            .and_then(|rest| rest.first())
-            .is_some_and(|digit| (b'1'..=b'8').contains(digit));
-        let at_end = end >= line.len();
-
-        if !directive && !at_end {
-            end += 1;
-            continue;
-        }
+        let style = match &line[end..] {
+            [] | [b'~', b'1', ..] => Style::Normal,
+            [b'~', b'2', ..] => Style::Bold,
+            [b'~', b'3', ..] => Style::Summary,
+            [b'~', b'4', ..] => Style::Message,
+            [b'~', b'5', ..] => Style::Prompt,
+            [b'~', b'6', ..] => Style::Header,
+            [b'~', b'7', ..] => Style::Highlight,
+            [b'~', b'8', ..] => Style::Task,
+            _ => {
+                end += 1;
+                continue;
+            }
+        };
 
         let piece = &line[start..end];
         let fitting = embody(piece, room);
 
-        written.extend_from_slice(&piece[..fitting.min(piece.len())]);
+        written.push(style, &piece[..fitting.min(piece.len())]);
 
         let cells = piece.len() - delta(piece);
         room -= isize::try_from(cells).unwrap_or(isize::MAX);
@@ -827,6 +852,7 @@ mod tests {
     use crate::top::{
         options::{Graph, Scale, Tasks, Window, WindowFlags},
         sample::Processors,
+        screen::{Line, Style},
     };
 
     #[rstest]
@@ -842,14 +868,14 @@ mod tests {
     fn directives_are_removed_and_lines_cut_to_the_screen() {
         assert_eq!(
             (
-                special_line(b"Tasks:~3 1 ~2total,~3 0 ~2running", 80),
-                special_line(b"Tasks:~3 1 ~2total,~3 0 ~2running", 12),
-                special_line(b"a~x b", 80),
+                special_line(b"Tasks:~3 1 ~2total,~3 0 ~2running", 80).as_bytes(),
+                special_line(b"Tasks:~3 1 ~2total,~3 0 ~2running", 12).as_bytes(),
+                special_line(b"a~x b", 80).as_bytes(),
             ),
             (
-                b"Tasks: 1 total, 0 running".to_vec(),
-                b"Tasks: 1 tot".to_vec(),
-                b"a~x b".to_vec(),
+                b"Tasks: 1 total, 0 running".as_slice(),
+                b"Tasks: 1 tot".as_slice(),
+                b"a~x b".as_slice(),
             )
         );
     }
@@ -1122,6 +1148,67 @@ mod tests {
                 stopped: 2,
                 zombie: 1,
             }
+        );
+    }
+
+    #[test]
+    fn only_summary_templates_supply_styles() {
+        let facts = Facts {
+            program: b"top~6",
+            time: None,
+            uptime: 60.0,
+            users: 0,
+            load: LoadAverage {
+                one_minute: 0.0,
+                five_minutes: 0.0,
+                fifteen_minutes: 0.0,
+            },
+            tasks: Tasks::Processes,
+            counts: Counts::default(),
+            processors: Some(&processors()),
+            memory: None,
+            scale: Scale::Gibibytes,
+        };
+        let screen = Screen {
+            columns: 30,
+            rows: 5,
+        };
+        let mut counts = Line::new(Style::Summary, "Tasks:");
+        counts.push(Style::Bold, " 0 ");
+        counts.push(Style::Summary, "total,");
+        counts.push(Style::Bold, " 0 ");
+        counts.push(Style::Summary, "running,");
+        counts.push(Style::Bold, " 0 ");
+        counts.push(Style::Summary, "s");
+        let mut graph = Line::new(Style::Summary, "%Cpu0  : ");
+        graph.push(Style::Bold, " 30.0");
+        graph.push(Style::Summary, "/10.0 ");
+        graph.push(Style::Normal, "  40[");
+        graph.push(Style::Message, "   ");
+        graph.push(Style::Header, " ");
+        graph.push(Style::Normal, " ");
+        assert_eq!(
+            Summary::styled(&facts, screen, &Window::default()),
+            (
+                vec![
+                    Line::new(Style::Normal, "top~6 - 00:00:00 up 1 min,  0 "),
+                    counts,
+                    graph
+                ],
+                3
+            )
+        );
+        let facts = Facts {
+            program: b"\xff\xe6\x97\xa5",
+            ..facts
+        };
+        let screen = Screen {
+            columns: 3,
+            rows: 3,
+        };
+        assert_eq!(
+            Summary::styled(&facts, screen, &Window::default()),
+            (vec![Line::new(Style::Normal, facts.program)], 1)
         );
     }
 

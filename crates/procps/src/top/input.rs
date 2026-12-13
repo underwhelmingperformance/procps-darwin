@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+// SPDX-FileCopyrightText: 2002-2026 Jim Warner <james.warner@comcast.net>
+// SPDX-FileCopyrightText: 2011-2025 Jim Warner <james.warner@comcast.net>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Translated in part from procps-ng v4.0.8 src/top/top.c, src/top/top.h
+// and src/top/top_nls.c.
+
+use std::time::{Duration, Instant};
+
+use crate::{
+    ctype::width,
+    program::PROCPS_NG_VERSION,
+    top::{
+        number::make_float,
+        options::{Options, WindowFlags},
+        parser::delay,
+        screen::{Line, Style},
+        terminfo::{Capabilities, Key as TerminalKey},
+        text::delta,
+    },
+};
+
+/// `show_msg` pauses for `MSG_USLEEP` microseconds.
+const MESSAGE_TIME: Duration = Duration::from_millis(1250);
+
+/// A lone Esc is also the first byte of a cursor key. Give a split key a
+/// short time to complete without blocking the terminal loop.
+const KEY_TIME: Duration = Duration::from_millis(50);
+
+/// What the terminal loop should do after handling an input event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Action {
+    None,
+    /// Repaint the cached frame or help page without sampling.
+    Redraw,
+    /// Return to monitoring and request a fresh data frame.
+    Refresh,
+    Quit,
+}
+
+/// The help cursor follows the final line. The prompt cursor is an absolute
+/// zero-based column on the message row. Both other views hide the cursor.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum View {
+    Monitor,
+    Help {
+        lines: Vec<Line>,
+    },
+    Prompt {
+        label: String,
+        text: String,
+        cursor: usize,
+        overwrite: bool,
+    },
+    Message {
+        text: String,
+    },
+}
+
+#[derive(Debug)]
+enum Page {
+    Monitor,
+    Help,
+    Delay(Editor),
+    Message { text: &'static str, until: Instant },
+}
+
+pub(super) struct Input {
+    page: Page,
+    secure: bool,
+    cumulative: bool,
+    delay: Duration,
+    history: Vec<String>,
+    overwrite: bool,
+    keys: Vec<(Key, Vec<u8>)>,
+    pending: Vec<u8>,
+    key_deadline: Option<Instant>,
+}
+
+impl Input {
+    pub(super) fn new(options: &Options) -> Self {
+        Self {
+            page: Page::Monitor,
+            secure: options.secure,
+            cumulative: options.window.flags.contains(WindowFlags::SHOW_CTIMES),
+            delay: options.delay,
+            history: Vec::new(),
+            overwrite: false,
+            keys: Vec::new(),
+            pending: Vec::new(),
+            key_deadline: None,
+        }
+    }
+
+    pub(super) fn with_terminal(options: &Options, caps: &Capabilities) -> Self {
+        let mut input = Self::new(options);
+        input.keys = caps
+            .keys()
+            .map(|(key, bytes)| (key.into(), bytes.to_vec()))
+            .collect();
+        input
+    }
+
+    fn key(&self) -> Option<Key> {
+        for (key, bytes) in &self.keys {
+            if *bytes == self.pending {
+                return Some(*key);
+            }
+            if bytes.starts_with(&self.pending) {
+                return None;
+            }
+        }
+        decode(&self.pending)
+    }
+
+    pub(super) const fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    pub(super) fn view(&self, columns: usize) -> View {
+        match &self.page {
+            Page::Monitor => View::Monitor,
+            Page::Help => View::Help { lines: self.help() },
+            Page::Message { text, .. } => {
+                let end = text.len().min(columns.saturating_sub(2));
+                View::Message {
+                    text: format!(" {} ", &text[..end]),
+                }
+            }
+            Page::Delay(editor) => {
+                let label = prompt(self.delay, columns);
+                View::Prompt {
+                    cursor: (label.len() + cells(&editor.text[..editor.position]))
+                        .min(columns.saturating_sub(1)),
+                    label,
+                    text: editor.text.clone(),
+                    overwrite: self.overwrite,
+                }
+            }
+        }
+    }
+
+    /// `help_view`, with only commands available in the single window.
+    fn help(&self) -> Vec<Line> {
+        let on = |value| if value { "On" } else { "Off" };
+        let mut title = Line::new(Style::Bold, "Help for Interactive Commands");
+        title.push(Style::Normal, format!(" - procps-ng {PROCPS_NG_VERSION}"));
+
+        let mut settings = Line::new(Style::Normal, "Window ");
+        settings.push(Style::Header, "1:Def");
+        settings.push(Style::Normal, ": ");
+        settings.push(Style::Summary, "Cumulative mode ");
+        settings.push(Style::Bold, on(self.cumulative));
+        settings.push(Style::Normal, ".  ");
+        settings.push(Style::Header, "System");
+        settings.push(Style::Normal, ": ");
+        settings.push(Style::Summary, "Delay ");
+        settings.push(Style::Bold, format!("{:.1} secs", self.delay.as_secs_f32()));
+        settings.push(Style::Normal, "; ");
+        settings.push(Style::Summary, "Secure mode ");
+        settings.push(Style::Bold, on(self.secure));
+        settings.push(Style::Normal, ".");
+
+        let mut lines = vec![
+            title,
+            settings,
+            Line::default(),
+            Line::new(Style::Normal, "  h,?          Show this help"),
+            Line::new(Style::Normal, "  Enter,Space  Refresh the display"),
+        ];
+        if !self.secure {
+            lines.push(Line::new(Style::Normal, "  d,s          Set delay"));
+        }
+        lines.extend([
+            Line::new(Style::Normal, "  q            Quit"),
+            Line::default(),
+            Line::new(Style::Normal, "Type 'q' or <Esc> to continue "),
+        ]);
+        lines
+    }
+
+    pub(super) const fn deadline(&self) -> Option<Instant> {
+        match self.page {
+            Page::Message { until, .. } => Some(until),
+            _ => self.key_deadline,
+        }
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) -> Action {
+        if self.deadline().is_none_or(|end| now < end) {
+            return Action::None;
+        }
+        let incomplete = !self.pending.is_empty() && self.pending != b"\x1b";
+        self.clear_key();
+        if incomplete {
+            return Action::None;
+        }
+        self.page = Page::Monitor;
+        Action::Refresh
+    }
+
+    /// `SIGWINCH` interrupts `ioline` like an empty line. `help_view` instead
+    /// redisplays the same page.
+    pub(super) fn resize(&mut self) -> Action {
+        self.clear_key();
+        match self.page {
+            Page::Help | Page::Message { .. } => Action::Redraw,
+            Page::Monitor | Page::Delay(_) => {
+                self.page = Page::Monitor;
+                Action::Refresh
+            }
+        }
+    }
+
+    fn clear_key(&mut self) {
+        self.pending.clear();
+        self.key_deadline = None;
+    }
+
+    /// One terminal read. `IOKEY_ONCE` reads just one command even when
+    /// several arrive together. Only `ioline` consumes a whole line. Do not
+    /// replay typeahead from one page as commands on the next. `has_tasks`
+    /// describes the snapshot (`PIDSmaxt`), not the visible rows.
+    pub(super) fn feed(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        has_tasks: bool,
+        columns: usize,
+    ) -> Action {
+        if bytes.is_empty() {
+            return Action::Quit;
+        }
+        let mut action = self.expire(now);
+        if matches!(self.page, Page::Message { .. }) {
+            self.page = Page::Monitor;
+            action = Action::Redraw;
+        }
+        let mut room = None;
+        for &byte in bytes {
+            self.pending.push(byte);
+            let Some(key) = self.key() else {
+                self.key_deadline = Some(now + KEY_TIME);
+                continue;
+            };
+            self.clear_key();
+            match &mut self.page {
+                Page::Help => {
+                    if key == Key::Character('q') {
+                        self.page = Page::Monitor;
+                        return Action::Refresh;
+                    }
+                    return Action::Redraw;
+                }
+                Page::Delay(editor) => {
+                    if key == Key::Enter {
+                        let line = std::mem::take(&mut editor.text);
+                        return self.submit(line, now);
+                    }
+                    let available = room.get_or_insert_with(|| {
+                        columns.saturating_sub(prompt(self.delay, columns).len())
+                    });
+                    editor.edit(key, &self.history, &mut self.overwrite, *available);
+                    action = Action::Redraw;
+                }
+                Page::Monitor | Page::Message { .. } => return self.command(key, now, has_tasks),
+            }
+        }
+        action
+    }
+
+    fn command(&mut self, key: Key, now: Instant, has_tasks: bool) -> Action {
+        self.page = match key {
+            Key::Character('q') => return Action::Quit,
+            _ if !has_tasks => return Action::Refresh,
+            Key::Character(' ') | Key::Enter => return Action::Refresh,
+            Key::Character('h' | '?') => Page::Help,
+            Key::Character('d' | 's') if self.secure => {
+                return self.message("Unavailable in secure mode", now);
+            }
+            Key::Character('d' | 's') => Page::Delay(Editor::default()),
+            _ => return self.message("Unknown command - try 'h' for help", now),
+        };
+        Action::Redraw
+    }
+
+    fn message(&mut self, text: &'static str, now: Instant) -> Action {
+        self.page = Page::Message {
+            text,
+            until: now + MESSAGE_TIME,
+        };
+        Action::Redraw
+    }
+
+    fn submit(&mut self, line: String, now: Instant) -> Action {
+        self.page = Page::Monitor;
+        if line.is_empty() {
+            return Action::Refresh;
+        }
+        // `ioline` recalls even invalid lines, newest first without duplicates.
+        let seconds = make_float(line.as_bytes(), false);
+        self.history.retain(|saved| *saved != line);
+        self.history.insert(0, line);
+        self.history.truncate(50);
+        if let Some(seconds) = seconds.filter(|value| *value >= 0.0) {
+            self.delay = delay(seconds);
+            Action::Refresh
+        } else {
+            self.message("Unacceptable floating point", now)
+        }
+    }
+}
+
+fn prompt(delay: Duration, columns: usize) -> String {
+    let mut label = format!("Change delay from {:.1} to", delay.as_secs_f32());
+    label.truncate(columns.saturating_sub(2));
+    label.push(' ');
+    label
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Key {
+    Character(char),
+    Enter,
+    Backspace,
+    Delete,
+    Insert,
+    Left,
+    Right,
+    Home,
+    End,
+    Up,
+    Down,
+    Unknown,
+}
+
+impl From<TerminalKey> for Key {
+    fn from(key: TerminalKey) -> Self {
+        match key {
+            TerminalKey::Backspace => Self::Backspace,
+            TerminalKey::Delete => Self::Delete,
+            TerminalKey::Insert => Self::Insert,
+            TerminalKey::Left => Self::Left,
+            TerminalKey::Right => Self::Right,
+            TerminalKey::Home => Self::Home,
+            TerminalKey::End => Self::End,
+            TerminalKey::Up => Self::Up,
+            TerminalKey::Down => Self::Down,
+            TerminalKey::PageDown | TerminalKey::PageUp | TerminalKey::BackTab => Self::Unknown,
+        }
+    }
+}
+
+/// Cursor keys in normal and keypad modes, plus `iokey`'s Meta aliases.
+/// `None` means an incomplete key, never a whole unrecognised sequence.
+fn decode(bytes: &[u8]) -> Option<Key> {
+    Some(match bytes {
+        b"\n" | b"\r" => Key::Enter,
+        b"\x08" | b"\x7f" => Key::Backspace,
+        b"\x1b[2~" => Key::Insert,
+        b"\x1b[3~" => Key::Delete,
+        b"\x1b[A" | b"\x1bOA" | b"\x1bk" | b"\xc3\xab" => Key::Up,
+        b"\x1b[B" | b"\x1bOB" | b"\x1bj" | b"\xc3\xaa" => Key::Down,
+        b"\x1b[C" | b"\x1bOC" | b"\x1bl" | b"\xc3\xac" => Key::Right,
+        b"\x1b[D" | b"\x1bOD" | b"\x1bh" | b"\xc3\xa8" => Key::Left,
+        b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"\x1b\x08" | b"\xc2\x88" => Key::Home,
+        b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"\x1b\x0c" | b"\xc2\x8c" => Key::End,
+        b"\x1b" | b"\x1bO" => return None,
+        [0x1b, b'[', rest @ ..]
+            if rest.len() < 16 && rest.iter().all(|b| (0x20..=0x3f).contains(b)) =>
+        {
+            return None;
+        }
+        [0x1b, ..] => Key::Unknown,
+        _ => match std::str::from_utf8(bytes) {
+            Ok(s) => s
+                .chars()
+                .next()
+                .filter(|&c| width(c).is_some())
+                .map_or(Key::Unknown, Key::Character),
+            Err(error) if error.error_len().is_none() => return None,
+            Err(_) => Key::Unknown,
+        },
+    })
+}
+
+fn cells(text: &str) -> usize {
+    text.len() - delta(text.as_bytes())
+}
+
+/// `ioline` keeps a byte position and counts screen cells separately.
+#[derive(Debug, Default)]
+struct Editor {
+    text: String,
+    position: usize,
+    recalled: usize,
+}
+
+impl Editor {
+    fn edit(&mut self, key: Key, history: &[String], overwrite: &mut bool, room: usize) {
+        match key {
+            Key::Insert => *overwrite = !*overwrite,
+            Key::Home => self.position = 0,
+            Key::End => self.position = self.text.len(),
+            Key::Backspace | Key::Left if self.position > 0 => {
+                self.position = self.text.floor_char_boundary(self.position - 1);
+                if key == Key::Backspace {
+                    self.text.remove(self.position);
+                }
+            }
+            Key::Delete if self.position < self.text.len() => {
+                self.text.remove(self.position);
+            }
+            Key::Right if self.position < self.text.len() => {
+                self.position = self.text.ceil_char_boundary(self.position + 1);
+            }
+            Key::Up if self.recalled < history.len() => {
+                self.text.clone_from(&history[self.recalled]);
+                self.recalled += 1;
+                self.position = self.text.len();
+            }
+            Key::Down => {
+                self.recalled = self.recalled.saturating_sub(1);
+                if self.recalled == 0 {
+                    self.text.clear();
+                } else {
+                    self.text.clone_from(&history[self.recalled - 1]);
+                }
+                self.position = self.text.len();
+            }
+            // Reserve two screen cells and four bytes for the next character
+            // as in `scrNXT` and `bufNXT` (`bufMAX` is MEDBUFSIZ - 1).
+            Key::Character(c)
+                if cells(&self.text) + 2 < room
+                    && self.position + 4 < 255
+                    && self.text.len() < 255 =>
+            {
+                if *overwrite && self.position < self.text.len() {
+                    self.text.remove(self.position);
+                }
+                self.text.insert(self.position, c);
+                self.position += c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use assert_matches::assert_matches;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    use super::{Action, Input, View};
+    use crate::{
+        program::PROCPS_NG_VERSION,
+        top::options::{Options, WindowFlags},
+    };
+
+    fn prompt(text: &str, position: usize, overwrite: bool) -> View {
+        let label = "Change delay from 1.5 to ";
+        View::Prompt {
+            label: label.into(),
+            text: text.into(),
+            cursor: label.len() + position,
+            overwrite,
+        }
+    }
+
+    #[rstest]
+    #[case::quit(b"q", Action::Quit)]
+    #[case::line_feed(b"\n", Action::Refresh)]
+    #[case::return_key(b"\r", Action::Refresh)]
+    #[case::space(b" ", Action::Refresh)]
+    #[case::only_first_command(b" q", Action::Refresh)]
+    fn commands_while_monitoring(#[case] keys: &[u8], #[case] action: Action) {
+        let mut input = Input::new(&Options::default());
+        assert_eq!(input.feed(keys, Instant::now(), true, 80), action);
+        assert_eq!(input.view(80), View::Monitor);
+    }
+
+    #[test]
+    fn without_tasks_only_quit_takes_effect() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        for key in b"h?ds~ " {
+            assert_eq!(input.feed(&[*key], now, false, 80), Action::Refresh);
+            assert_eq!(input.view(80), View::Monitor);
+        }
+        assert_eq!(input.feed(b"q", now, false, 80), Action::Quit);
+    }
+
+    #[rstest]
+    #[case::monitor(b" ")]
+    #[case::help(b"h")]
+    #[case::editor(b"s")]
+    #[case::message(b"~")]
+    fn end_of_file_quits_on_every_page(#[case] open: &[u8]) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(open, now, true, 80);
+        assert_matches!(input.feed(b"", now, true, 80), Action::Quit);
+    }
+
+    fn help_text(input: &Input) -> Vec<String> {
+        let View::Help { lines } = input.view(80) else {
+            panic!("expected the help page")
+        };
+        lines
+            .iter()
+            .map(|line| String::from_utf8_lossy(line.as_bytes()).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn help_reports_live_values_and_only_working_keys() {
+        let now = Instant::now();
+        let mut options = Options::default();
+        options.window.flags.insert(WindowFlags::SHOW_CTIMES);
+        let mut input = Input::new(&options);
+        input.feed(b"d", now, true, 80);
+        input.feed(b"2.25\n", now, true, 80);
+        assert_eq!(input.feed(b"hq", now, true, 80), Action::Redraw);
+        let help = vec![
+            format!("Help for Interactive Commands - procps-ng {PROCPS_NG_VERSION}"),
+            "Window 1:Def: Cumulative mode On.  System: Delay 2.2 secs; Secure mode Off.".into(),
+            String::new(),
+            "  h,?          Show this help".into(),
+            "  Enter,Space  Refresh the display".into(),
+            "  d,s          Set delay".into(),
+            "  q            Quit".into(),
+            String::new(),
+            "Type 'q' or <Esc> to continue ".into(),
+        ];
+        assert_eq!(help_text(&input), help);
+        assert_eq!(input.resize(), Action::Redraw);
+        input.feed(b"d", now, true, 80);
+        assert_eq!(help_text(&input), help);
+        assert_eq!(input.feed(b"q", now, true, 80), Action::Refresh);
+        assert_eq!(input.view(80), View::Monitor);
+    }
+
+    #[rstest]
+    #[case::delay(b"d")]
+    #[case::seconds(b"s")]
+    fn secure_mode_omits_delay_and_refuses_both_keys(#[case] key: &[u8]) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options {
+            secure: true,
+            ..Options::default()
+        });
+        input.feed(b"?", now, true, 80);
+        let lines = help_text(&input);
+        assert_eq!(
+            lines[1],
+            "Window 1:Def: Cumulative mode Off.  System: Delay 1.5 secs; Secure mode On."
+        );
+        assert!(!lines.iter().any(|line| line.contains("d,s")));
+        input.feed(b"q", now, true, 80);
+        assert_eq!(input.feed(key, now, true, 80), Action::Redraw);
+        assert_eq!(
+            input.view(80),
+            View::Message {
+                text: " Unavailable in secure mode ".into()
+            }
+        );
+        assert_eq!(input.delay(), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn unknown_command_has_a_bounded_non_blocking_message() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        assert_eq!(input.feed(b"~", now, true, 80), Action::Redraw);
+        let end = now + Duration::from_millis(1250);
+        assert_eq!(input.deadline(), Some(end));
+        assert_matches!(
+            input.expire(now + Duration::from_millis(1249)),
+            Action::None
+        );
+        assert_eq!(
+            input.view(80),
+            View::Message {
+                text: " Unknown command - try 'h' for help ".into()
+            }
+        );
+        assert_eq!(input.resize(), Action::Redraw);
+        assert_eq!(
+            input.view(9),
+            View::Message {
+                text: " Unknown ".into()
+            }
+        );
+        assert_eq!(input.expire(end), Action::Refresh);
+        assert_eq!((input.view(80), input.deadline()), (View::Monitor, None));
+        input.feed(b"W", end, true, 80);
+        assert_eq!(input.feed(b"q", end, true, 80), Action::Quit);
+    }
+
+    #[rstest]
+    #[case::empty(b"\n", 1_500_000_000)]
+    #[case::comma(b",25\n", 250_000_000)]
+    #[case::precision(b".125\r", 125_000_000)]
+    #[case::exponent(b"1e-1\n", 100_000_000)]
+    #[case::hex(b"0x1p-1\n", 500_000_000)]
+    #[case::zero(b"0\n", 0)]
+    #[case::ignore_rest_of_line(b"2\nq", 2_000_000_000)]
+    fn get_float_reuses_the_command_line_conversion(#[case] keys: &[u8], #[case] nanos: u64) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        assert_eq!(input.feed(b"s123\n", now, true, 80), Action::Redraw);
+        assert_eq!(input.view(80), prompt("", 0, false));
+        assert_eq!(input.feed(keys, now, true, 80), Action::Refresh);
+        assert_eq!(
+            (input.view(80), input.delay()),
+            (View::Monitor, Duration::from_nanos(nanos))
+        );
+    }
+
+    #[rstest]
+    #[case::negative(b"-1\n")]
+    #[case::invalid(b"q\n")]
+    #[case::overflow(b"2147483647\n")]
+    #[case::trailing_space(b"1 \n")]
+    #[case::non_finite(b"nan\n")]
+    fn invalid_edits_leave_the_delay_unchanged(#[case] keys: &[u8]) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        assert_eq!(input.feed(keys, now, true, 80), Action::Redraw);
+        assert_eq!(
+            input.view(80),
+            View::Message {
+                text: " Unacceptable floating point ".into()
+            }
+        );
+        assert_eq!(input.delay(), Duration::from_millis(1500));
+    }
+
+    #[rstest]
+    #[case::editor(b"d")]
+    #[case::help(b"?")]
+    #[case::monitor(b" ")]
+    fn a_lone_escape_returns_to_monitoring(#[case] open: &[u8]) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(open, now, true, 80);
+        assert_eq!(input.feed(b"\x1b", now, true, 80), Action::None);
+        let end = input.deadline().expect("wait briefly for a function key");
+        assert_matches!(input.expire(now), Action::None);
+        assert_eq!(input.expire(end), Action::Refresh);
+        assert_eq!((input.view(80), input.deadline()), (View::Monitor, None));
+    }
+
+    #[rstest]
+    #[case::cursor_key(b"\x1b[")]
+    #[case::utf8(b"\xe7")]
+    fn a_partial_key_is_not_a_lone_escape(#[case] bytes: &[u8]) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        input.feed(b"2", now, true, 80);
+        assert_matches!(input.feed(bytes, now, true, 80), Action::None);
+        let end = input.deadline().expect("a partial key sets a deadline");
+        assert_matches!(input.expire(end), Action::None);
+        assert_eq!(
+            (input.view(80), input.deadline()),
+            (prompt("2", 1, false), None)
+        );
+    }
+
+    #[test]
+    fn ioline_recognises_a_split_cursor_key_and_preserves_overwrite_mode() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        input.feed(b"12", now, true, 80);
+        for byte in b"\x1b[" {
+            assert_eq!(input.feed(&[*byte], now, true, 80), Action::None);
+        }
+        assert_eq!(input.feed(b"D", now, true, 80), Action::Redraw);
+        assert_eq!(
+            (input.view(80), input.deadline()),
+            (prompt("12", 1, false), None)
+        );
+        input.feed(b".", now, true, 80);
+        assert_eq!(input.view(80), prompt("1.2", 2, false));
+        input.feed(b"\x1b[2~", now, true, 80);
+        input.feed(b"5", now, true, 80);
+        assert_eq!(input.view(80), prompt("1.5", 3, true));
+        input.feed(b"\n", now, true, 80);
+        input.feed(b"s", now, true, 80);
+        assert_eq!(input.view(80), prompt("", 0, true));
+        input.feed(b"\x1bOA", now, true, 80);
+        assert_eq!(input.view(80), prompt("1.5", 3, true));
+        input.feed(b"\x1bOB", now, true, 80);
+        assert_eq!(input.view(80), prompt("", 0, true));
+    }
+
+    #[test]
+    fn ioline_moves_and_deletes_without_splitting_wide_characters() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        input.feed("12界45".as_bytes(), now, true, 80);
+        assert_eq!(input.view(80), prompt("12界45", 6, false));
+        for key in [
+            b"\x1bOH".as_slice(),
+            b"\x1b[3~",
+            b"\x1bOC",
+            b"\x1b[3~",
+            b"\x1bOF",
+            b"\x08",
+            b"\x7f",
+        ] {
+            input.feed(key, now, true, 80);
+        }
+        assert_eq!(input.view(80), prompt("2", 1, false));
+    }
+
+    #[test]
+    fn ioline_limits_input_by_screen_width_and_resize_cancels_it() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"s", now, true, 29);
+        input.feed(b"1234", now, true, 29);
+        assert_eq!(input.view(29), prompt("12", 2, false));
+        assert_eq!(input.resize(), Action::Refresh);
+        assert_eq!(
+            (input.view(80), input.delay()),
+            (View::Monitor, Duration::from_millis(1500))
+        );
+        input.feed(b"s", now, true, 8);
+        input.feed(b"2", now, true, 8);
+        assert_eq!(
+            input.view(8),
+            View::Prompt {
+                label: "Change ".into(),
+                text: String::new(),
+                cursor: 7,
+                overwrite: false
+            }
+        );
+    }
+}

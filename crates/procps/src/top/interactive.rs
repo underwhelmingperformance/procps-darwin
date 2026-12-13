@@ -1,0 +1,449 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+// SPDX-FileCopyrightText: 2002-2026 Jim Warner <james.warner@comcast.net>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Terminal events and frame timing follow procps-ng v4.0.8 src/top/top.c.
+
+use std::{
+    io::{self, Write},
+    time::{Duration, Instant},
+};
+
+use darwin_proc::{SignalResponse, TerminalEvent, TerminalGuard, TerminalSignal};
+use procps_core::SourceChoice;
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+    process::{Signal, getpid, kill_process},
+};
+
+use super::{
+    error::TopError,
+    frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
+    input::{Action, Input, View},
+    options::Options,
+    sample::Sampler,
+    screen::{Cursor, Line, Renderer, Style},
+    summary::{Screen, Summary},
+    terminfo::Capabilities,
+    worker::Worker,
+};
+
+fn signals(responses: Vec<(i32, SignalResponse)>) -> impl Iterator<Item = (i32, TerminalSignal)> {
+    use TerminalEvent::{Continue, Quit, Resize, Suspend};
+    use TerminalSignal::Notify;
+    responses
+        .into_iter()
+        .map(|(signal, response)| {
+            let action = match response {
+                SignalResponse::Exit { .. } => Notify(Quit),
+                SignalResponse::Default { message } => TerminalSignal::Default { message },
+            };
+            (signal, action)
+        })
+        .chain([
+            (libc::SIGHUP, Notify(Quit)),
+            (libc::SIGWINCH, Notify(Resize)),
+            (libc::SIGCONT, Notify(Continue)),
+            (libc::SIGTSTP, Notify(Suspend)),
+            (libc::SIGTTIN, Notify(Suspend)),
+            (libc::SIGTTOU, Notify(Suspend)),
+        ])
+}
+
+#[derive(Default)]
+struct Display {
+    lines: Vec<Line>,
+    message: usize,
+    has_tasks: bool,
+}
+
+impl Display {
+    fn overlay(&mut self, view: View, screen: Screen) -> Cursor {
+        let row = self.message;
+        let Some(line) = self.lines.get_mut(row) else {
+            return Cursor::Monitor;
+        };
+        match view {
+            View::Monitor => {
+                *line = Line::default();
+                Cursor::Monitor
+            }
+            View::Message { text } => {
+                *line = Line::clipped(Style::Message, text.as_bytes(), screen.columns);
+                Cursor::Hidden {
+                    row,
+                    column: line.as_bytes().len(),
+                }
+            }
+            View::Prompt {
+                label,
+                text,
+                cursor: column,
+                overwrite,
+            } => {
+                *line = Line::new(Style::Prompt, label);
+                line.push(Style::Normal, text);
+                if overwrite {
+                    return Cursor::Visible { row, column };
+                }
+                Cursor::Normal { row, column }
+            }
+            View::Help { .. } => unreachable!("help replaces the monitoring window"),
+        }
+    }
+
+    fn update(
+        &mut self,
+        frames: &mut Frames<'_>,
+        sampler: &mut Sampler,
+        options: &Options,
+        reading: &Reading,
+    ) {
+        let screen = frames.screen;
+        let sample = sampler.sample(&reading.snapshot, &selection(options), options.cpu_mode);
+        self.has_tasks = !sample.tasks.is_empty();
+        self.lines = frames.render(
+            sample,
+            reading.peers.as_ref(),
+            |facts, area, rows, scroll, context| {
+                let (mut lines, used) = Summary::styled(facts, screen, area.window);
+                self.message = lines.len();
+                lines.push(Line::default());
+                lines.extend(area.styled(rows, screen.rows - used - 1, scroll, context));
+                lines
+            },
+        );
+    }
+}
+
+struct Monitor<'a> {
+    options: &'a Options,
+    invocation: &'a Invocation<'a>,
+    caps: &'a Capabilities,
+    renderer: Renderer<'a>,
+    screen: Screen,
+    display: Display,
+    input: Input,
+    sampler: Sampler,
+    processors: Option<usize>,
+    generation: u64,
+    due: Option<Instant>,
+    count: u64,
+}
+
+impl<'a> Monitor<'a> {
+    fn new(options: &'a Options, invocation: &'a Invocation<'a>, caps: &'a Capabilities) -> Self {
+        Self {
+            options,
+            invocation,
+            caps,
+            renderer: Renderer::new(caps, options.window.flags),
+            screen: caps.screen(options.width, invocation.system),
+            display: Display::default(),
+            input: Input::with_terminal(options, caps),
+            sampler: Sampler::default(),
+            processors: None,
+            generation: 0,
+            due: Some(Instant::now()),
+            count: 0,
+        }
+    }
+
+    fn rows(&self) -> usize {
+        usize::try_from(self.screen.rows).unwrap_or(0)
+    }
+
+    fn paint(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        let view = self.input.view(self.screen.columns);
+        if let View::Help { lines } = view {
+            let row = lines.len().saturating_sub(1);
+            let column = lines.last().map_or(0, |line| line.as_bytes().len());
+            return self.renderer.render(
+                stdout,
+                self.screen,
+                &lines,
+                Cursor::Normal { row, column },
+            );
+        }
+        let cursor = self.display.overlay(view, self.screen);
+        self.renderer
+            .render(stdout, self.screen, &self.display.lines, cursor)
+    }
+
+    fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
+        match action {
+            Action::Quit => return Ok(true),
+            Action::None => (),
+            Action::Redraw => {
+                self.due = None;
+                self.paint(stdout)?;
+            }
+            Action::Refresh => {
+                if self.processors.is_some() && self.count != 0 {
+                    self.due = Some(Instant::now());
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn resize(&mut self, stdout: &mut impl Write, busy: bool) -> io::Result<()> {
+        self.generation = self.generation.wrapping_add(1);
+        self.screen = self.caps.screen(self.options.width, self.invocation.system);
+        self.renderer.invalidate();
+        let action = self.input.resize();
+        if action == Action::Refresh && busy && self.count != 0 {
+            self.paint(stdout)?;
+        }
+        self.action(action, stdout)?;
+        Ok(())
+    }
+
+    fn request(&mut self, worker: &mut Worker) -> io::Result<()> {
+        if worker.busy() || self.due.is_none_or(|due| Instant::now() < due) {
+            return Ok(());
+        }
+        let plan = self.processors.map_or_else(
+            || Plan::prime(self.options),
+            |processors| Frames::new(self.options, self.invocation, self.screen, processors).plan(),
+        );
+        self.due = None;
+        worker.request(plan, self.generation)
+    }
+
+    fn complete(&mut self, worker: &mut Worker, stdout: &mut impl Write) -> Result<bool, TopError> {
+        let (generation, reading) = worker.receive()?;
+        let Some(processors) = self.processors else {
+            self.processors = Some(
+                reading
+                    .snapshot
+                    .system
+                    .as_ref()
+                    .map_or(1, |system| system.processors.len()),
+            );
+            self.sampler.prime(
+                &reading.snapshot,
+                &selection(self.options),
+                self.options.cpu_mode,
+            );
+            self.due = Some(Instant::now() + PRIMING);
+            return Ok(false);
+        };
+        if !matches!(self.input.view(self.screen.columns), View::Monitor) {
+            return Ok(false);
+        }
+        if generation != self.generation {
+            self.due = Some(Instant::now());
+            return Ok(false);
+        }
+        let mut frames = Frames::new(self.options, self.invocation, self.screen, processors);
+        self.display
+            .update(&mut frames, &mut self.sampler, self.options, &reading);
+        self.paint(stdout)?;
+        self.count += 1;
+        if self.due.is_none() {
+            self.due = Instant::now().checked_add(self.input.delay());
+        }
+        Ok(self
+            .options
+            .iterations
+            .is_some_and(|limit| self.count >= u64::from(limit.get())))
+    }
+
+    fn timeout(&self, busy: bool) -> Option<Timespec> {
+        self.due
+            .filter(|_| !busy)
+            .into_iter()
+            .chain(self.input.deadline())
+            .min()
+            .map(|until| until.saturating_duration_since(Instant::now()))
+            .and_then(|duration| Timespec::try_from(duration.min(Duration::from_hours(24))).ok())
+    }
+
+    fn event(
+        &mut self,
+        event: TerminalEvent,
+        guard: &mut TerminalGuard,
+        stdout: &mut impl Write,
+        busy: bool,
+    ) -> io::Result<bool> {
+        match event {
+            TerminalEvent::Quit => return Ok(true),
+            TerminalEvent::Suspend => {
+                guard.restore()?;
+                emit(stdout, &self.caps.suspend(self.rows()))?;
+                kill_process(getpid(), Signal::STOP)?;
+            }
+            TerminalEvent::Continue => {
+                guard.enter()?;
+                emit(stdout, &self.caps.setup())?;
+                self.resize(stdout, busy)?;
+            }
+            TerminalEvent::Resize => self.resize(stdout, busy)?,
+        }
+        Ok(false)
+    }
+
+    fn monitor(
+        &mut self,
+        guard: &mut TerminalGuard,
+        stdout: &mut impl Write,
+    ) -> Result<(), TopError> {
+        let mut worker = Worker::start(|| SourceChoice::current().choose_interactive())?;
+        let stdin = io::stdin();
+        loop {
+            self.request(&mut worker)?;
+            let mut fds = [
+                PollFd::new(guard, PollFlags::IN),
+                PollFd::new(&stdin, PollFlags::IN),
+                PollFd::new(&worker, PollFlags::IN),
+            ];
+            match poll(&mut fds, self.timeout(worker.busy()).as_ref()) {
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(io::Error::from(error).into()),
+                Ok(_) => (),
+            }
+            let [signals, input, ready] = fds.map(|fd| !fd.revents().is_empty());
+            if signals {
+                for event in guard.drain()? {
+                    if self.event(event, guard, stdout, worker.busy())? {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            let now = Instant::now();
+            let action = if input {
+                let mut bytes = [0; 256];
+                let count = match rustix::io::read(&stdin, &mut bytes[..]) {
+                    Ok(count) => count,
+                    Err(Errno::INTR | Errno::AGAIN) => continue,
+                    Err(error) => return Err(io::Error::from(error).into()),
+                };
+                self.input.feed(
+                    &bytes[..count],
+                    now,
+                    self.display.has_tasks,
+                    self.screen.columns,
+                )
+            } else {
+                self.input.expire(now)
+            };
+            if self.action(action, stdout)? || (ready && self.complete(&mut worker, stdout)?) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn emit(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    output.write_all(bytes)?;
+    output.flush()
+}
+
+pub(super) fn run(
+    options: &Options,
+    invocation: &Invocation<'_>,
+    caps: &Capabilities,
+    responses: Vec<(i32, SignalResponse)>,
+    stdout: &mut impl Write,
+) -> Result<(), TopError> {
+    let mut monitor = Monitor::new(options, invocation, caps);
+    let mut guard = TerminalGuard::install(signals(responses), caps.teardown(monitor.rows()))?;
+    guard.enter()?;
+    let result = emit(stdout, &caps.setup())
+        .map_err(TopError::from)
+        .and_then(|()| monitor.monitor(&mut guard, stdout));
+    let restore = guard.restore();
+    let reset = emit(stdout, &caps.teardown(monitor.rows()));
+    restore?;
+    result?;
+    reset?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use darwin_proc::CalendarTime;
+    use pretty_assertions::assert_eq;
+    use procps_core::Charset;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    use super::{Monitor, Worker};
+    use crate::{
+        system::testing::system,
+        top::{
+            frame::{Invocation, Plan},
+            options::Options,
+            terminfo,
+        },
+    };
+
+    #[test]
+    fn resize_during_collection_repaints_and_discards_the_old_request()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        system.variables.insert("TERM", "dumb");
+        let caps = terminfo::load(&system, &|_, _| Some(terminfo::tests::legacy(&[0, 1])))
+            .expect("test terminal");
+        let invocation = Invocation {
+            program: "top".as_ref(),
+            euid: 501,
+            egid: 20,
+            charset: Charset::Utf8,
+            calendar: CalendarTime::utc,
+            system: &system,
+        };
+        let options = Options {
+            delay: Duration::MAX,
+            ..Options::default()
+        };
+        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
+        let mut output = Vec::new();
+        let timeout = Duration::from_secs(3);
+        let finish = |monitor: &mut Monitor<'_>,
+                      worker: &mut Worker,
+                      output: &mut Vec<u8>|
+         -> Result<(), Box<dyn std::error::Error>> {
+            resume.send(())?;
+            let limit = Timespec::try_from(timeout)?;
+            assert_eq!(
+                poll(&mut [PollFd::new(worker, PollFlags::IN)], Some(&limit))?,
+                1
+            );
+            assert!(!monitor.complete(worker, output)?);
+            Ok(())
+        };
+
+        worker.request(Plan::prime(&options), 0)?;
+        waiting.recv_timeout(timeout)?;
+        finish(&mut monitor, &mut worker, &mut output)?;
+        assert_eq!(output, Vec::<u8>::new());
+        monitor.due = Some(Instant::now());
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(timeout)?;
+        finish(&mut monitor, &mut worker, &mut output)?;
+        let first = std::mem::take(&mut output);
+        assert!(first.windows(3).any(|bytes| bytes == b"PID"));
+
+        monitor.due = Some(Instant::now());
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(timeout)?;
+        for _ in 0..2 {
+            monitor.resize(&mut output, worker.busy())?;
+            monitor.request(&mut worker)?;
+            assert_eq!(std::mem::take(&mut output), first);
+        }
+        finish(&mut monitor, &mut worker, &mut output)?;
+        assert_eq!(
+            (monitor.count, output, monitor.due.is_some()),
+            (1, vec![], true)
+        );
+        Ok(())
+    }
+}

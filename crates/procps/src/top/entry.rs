@@ -21,12 +21,12 @@ use crate::{
     system::{Host, System},
     top::{
         batch::{self, Sleep},
-        error::{TopError, Unimplemented},
+        error::TopError,
         fields::Field,
         frame::Invocation,
         options::{Command, Mode, Options},
         parser::{self, Context},
-        terminfo::{self, terminal_is_known},
+        terminfo::{self, Capabilities},
     },
 };
 
@@ -137,23 +137,16 @@ fn responses(program: &OsStr) -> Vec<(libc::c_int, SignalResponse)> {
     ending.chain(abnormal).collect()
 }
 
-/// The error that ends interactive mode, as procps-ng's `whack_terminal`
-/// sets up the terminal: curses needs a terminfo entry for `TERM`, and then
-/// `top` needs a terminal on standard input.
 fn interactive(
     system: &dyn System,
     read: &dyn Fn(&OsStr, u64) -> Option<Vec<u8>>,
-    stdin_is_terminal: bool,
-) -> TopError {
-    if !terminal_is_known(system, read) {
-        return TopError::UnknownTerminal;
+    stdin_is_terminal: impl FnOnce() -> bool,
+) -> Result<Capabilities, TopError> {
+    let caps = terminfo::load(system, read).ok_or(TopError::UnknownTerminal)?;
+    if !stdin_is_terminal() {
+        return Err(TopError::NoTerminal);
     }
-
-    if !stdin_is_terminal {
-        return TopError::NoTerminal;
-    }
-
-    Unimplemented::Interactive.into()
+    Ok(caps)
 }
 
 /// Shows tasks with `options`, and returns the exit status.
@@ -163,20 +156,6 @@ fn run(
     system: &dyn System,
     stdout: &mut impl Write,
 ) -> Result<(), TopError> {
-    if options.mode == Mode::Interactive {
-        return Err(interactive(
-            system,
-            &terminfo::read_prefix,
-            rustix::termios::isatty(io::stdin()),
-        ));
-    }
-
-    // procps-ng ignores a hang-up in batch mode, so that `top` can run
-    // under `nohup`.
-    if let Err(error) = darwin_proc::ignore_signal(libc::SIGHUP) {
-        tracing::warn!(%error, "cannot ignore SIGHUP");
-    }
-
     let invocation = Invocation {
         program,
         euid: rustix::process::geteuid().as_raw(),
@@ -185,6 +164,19 @@ fn run(
         calendar: CalendarTime::local,
         system,
     };
+    if options.mode == Mode::Interactive {
+        let caps = interactive(system, &terminfo::read_prefix, || {
+            rustix::termios::isatty(io::stdin())
+        })?;
+        return super::interactive::run(options, &invocation, &caps, responses(program), stdout);
+    }
+
+    // procps-ng ignores a hang-up in batch mode, so that `top` can run
+    // under `nohup`.
+    if let Err(error) = darwin_proc::ignore_signal(libc::SIGHUP) {
+        tracing::warn!(%error, "cannot ignore SIGHUP");
+    }
+
     let source = SourceChoice::current().choose()?;
 
     batch::run(options, &invocation, &source, &mut Sleep, stdout)?;
@@ -213,10 +205,6 @@ pub fn entry() -> ExitCode {
     let argument_zero = arguments.first().cloned().unwrap_or_else(|| "top".into());
 
     // procps-ng ignores a failure to install its handlers, as `top` does.
-    if let Err(error) = darwin_proc::catch_signals(responses(&program)) {
-        tracing::warn!(%error, "cannot install the signal handlers");
-    }
-
     let host = Host::new();
     let context = Context {
         system: &host,
@@ -226,29 +214,37 @@ pub fn entry() -> ExitCode {
             terminfo::read_prefix(OsStr::new("/etc/toprc"), parser::Restrictions::LIMIT).as_deref(),
         ),
     };
+    let command = parser::parse(arguments, &context);
+    if !matches!(&command, Ok(Command::Run(options)) if options.mode == Mode::Interactive)
+        && let Err(error) = darwin_proc::catch_signals(responses(&program))
+    {
+        tracing::warn!(%error, "cannot install the signal handlers");
+    }
     let mut output = Output::with_duplicated_standard_error();
-    let (stdout, stderr) = output.streams();
+    let (stdout, _) = output.streams();
 
     // A failed write is reported when `top` closes its output, as
     // procps-ng's `close_stdout` reports it.
-    let status = match parser::parse(arguments, &context) {
+    let result = match command {
         Ok(Command::Help) => {
             let _ = stdout.write_all(&usage(&program));
-            ExitCode::SUCCESS
+            Ok(())
         }
         Ok(Command::Version) => {
             let _ = stdout.write_all(&crate::program::version(&program));
-            ExitCode::SUCCESS
+            Ok(())
         }
         Ok(Command::ListFields) => {
             let _ = stdout.write_all(&field_names());
-            ExitCode::SUCCESS
+            Ok(())
         }
-        Ok(Command::Run(options)) => run(&options, &program, &host, stdout).map_or_else(
-            |error| error.report(&argument_zero, &program, stderr),
-            |()| ExitCode::SUCCESS,
-        ),
-        Err(error) => error.report(&argument_zero, &program, stderr),
+        Ok(Command::Run(options)) => run(&options, &program, &host, stdout),
+        Err(error) => Err(error),
+    };
+    let status = match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(TopError::Terminal(_)) if output.stdout_failed() => ExitCode::SUCCESS,
+        Err(error) => error.report(&argument_zero, &program, output.streams().1),
     };
 
     match output.close() {
@@ -348,7 +344,7 @@ mod tests {
         &[("TERM", "xterm")],
         &["/usr/share/terminfo/78/xterm"],
         true,
-        "Unimplemented(Interactive)"
+        "ready"
     )]
     fn interactive_mode_needs_a_terminfo_entry_and_a_terminal(
         #[case] variables: &[(&'static str, &'static str)],
@@ -363,7 +359,8 @@ mod tests {
         let read = |path: &OsStr, _: u64| files.contains(&path.to_str()?).then(|| legacy(&[0, 1]));
 
         assert_eq!(
-            format!("{:?}", interactive(&system, &read, stdin_is_terminal)),
+            interactive(&system, &read, || stdin_is_terminal)
+                .map_or_else(|error| format!("{error:?}"), |_| "ready".to_owned()),
             expected
         );
     }

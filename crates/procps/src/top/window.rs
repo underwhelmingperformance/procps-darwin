@@ -5,15 +5,19 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`calibrate_fields`,
 // `build_headers`, `window_show`, `window_hlp`, `wins_usrselect` and the
-// forest view).
+// forest view). Row highlighting follows procps-ng v4.0.8 src/top/top.c
+// (`task_show`).
 
 use std::{cmp::Reverse, collections::HashMap};
+
+use procps_core::TaskState;
 
 use crate::{
     top::{
         fields::{Alignment, Field, PID_WIDTH, Width},
         options::{UserFilter, UserMatch, Window, WindowFlags},
         row::{CommandLines, Row, Settings, cell, sort_value},
+        screen::{Line, Style},
         text::justify_header,
     },
     values::Frame,
@@ -225,13 +229,13 @@ impl TaskArea<'_> {
     /// spaces at the end of each line in batch mode.
     pub(crate) fn write(
         &self,
-        mut rows: Vec<Row<'_>>,
+        rows: Vec<Row<'_>>,
         lines: i64,
         scroll: &mut Scroll,
         context: &mut Frame<'_>,
     ) -> Vec<u8> {
         let mut output = Vec::new();
-        let line = |output: &mut Vec<u8>, bytes: &[u8]| {
+        self.show(rows, lines, scroll, context, |_, bytes| {
             let end = bytes
                 .iter()
                 .rposition(|&byte| byte != b' ')
@@ -239,12 +243,36 @@ impl TaskArea<'_> {
 
             output.push(b'\n');
             output.extend_from_slice(&bytes[..end]);
-        };
+        });
+        output
+    }
 
-        line(&mut output, &self.columns.header);
+    /// The header and task rows, including the padding in their last cells.
+    pub(crate) fn styled(
+        &self,
+        rows: Vec<Row<'_>>,
+        lines: i64,
+        scroll: &mut Scroll,
+        context: &mut Frame<'_>,
+    ) -> Vec<Line> {
+        let mut output = Vec::new();
+        self.show(rows, lines, scroll, context, |style, bytes| {
+            output.push(Line::new(style, bytes));
+        });
+        output
+    }
 
+    fn show(
+        &self,
+        mut rows: Vec<Row<'_>>,
+        lines: i64,
+        scroll: &mut Scroll,
+        context: &mut Frame<'_>,
+        mut line: impl FnMut(Style, &[u8]),
+    ) {
+        line(Style::Header, &self.columns.header);
         if rows.is_empty() {
-            return output;
+            return;
         }
 
         let flags = self.window.flags;
@@ -305,11 +333,18 @@ impl TaskArea<'_> {
                 })
                 .collect();
 
-            line(&mut output, &cells);
+            let highlight = flags.contains(WindowFlags::SHOW_HIROWS)
+                && row.task.state() == Some(TaskState::Running);
+            line(
+                if highlight {
+                    Style::Highlight
+                } else {
+                    Style::Task
+                },
+                &cells,
+            );
             shown += 1;
         }
-
-        output
     }
 }
 
@@ -333,6 +368,7 @@ mod tests {
                 Delta,
                 tests::{BOOT, busy, snapshot, system as host},
             },
+            screen::{Line, Style},
         },
         values::tests::frame,
     };
@@ -765,7 +801,7 @@ mod tests {
         let mut threaded = process(10, 1, "worker", 1, 501);
         threaded.threads = Some(Value::Available(vec![
             thread(8, b"", RunState::Waiting),
-            thread(9, b"io", RunState::Running),
+            thread(9, b"io~6", RunState::Running),
         ]));
         let snapshot = snapshot(1.0, vec![threaded], host(&[]));
         let system = system();
@@ -785,7 +821,7 @@ mod tests {
             user: None,
             settings: &settings,
         };
-        let rows = snapshot.processes[0]
+        let rows: Vec<_> = snapshot.processes[0]
             .linux_tasks()
             .into_iter()
             .map(|task| Row {
@@ -796,9 +832,17 @@ mod tests {
             .collect();
 
         assert_eq!(
+            area.styled(rows.clone(), 3, &mut Scroll::default(), &mut context),
+            vec![
+                Line::new(Style::Header, "  PID COMMAND       "),
+                Line::new(Style::Task, "    8 worker        "),
+                Line::new(Style::Highlight, "    9  `- io~6      "),
+            ]
+        );
+        assert_eq!(
             String::from_utf8_lossy(&area.write(rows, 100, &mut Scroll::default(), &mut context))
                 .into_owned(),
-            "\n  PID COMMAND\n    8 worker\n    9  `- io"
+            "\n  PID COMMAND\n    8 worker\n    9  `- io~6"
         );
     }
 }
