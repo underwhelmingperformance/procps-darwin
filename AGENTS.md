@@ -236,6 +236,10 @@ exporter.
   scenario and pass `-F pids`. The harness substitutes PIDs for placeholders
   such as `{a1}` and writes the text to `pids` in the command's working
   directory. Keep the selection within the session.
+- Interactive `top` scenarios use a private PTY and a `[terminal]` script.
+  Compare complete visible rows, colours, attributes and cursor state at each
+  checkpoint. Use the independent emulator in the harness. Keep byte comparisons
+  for batch mode and diagnostics.
 - A scenario's command must not stop the session leader. The harness reports a
   stop that it sees, but it can miss a stop that a `SIGCONT` undoes at once, and
   the outcome then depends on timing.

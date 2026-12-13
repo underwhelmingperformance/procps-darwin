@@ -13,7 +13,7 @@ use std::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, mask::Mask, pids::PidNames, signal};
+use crate::{Error, mask::Mask, pids::PidNames, signal, terminal::Terminal};
 
 /// The name of the session leader's pid in commands and masked output.
 pub(crate) const SESSION: &str = "session";
@@ -146,6 +146,7 @@ pub struct Scenario {
     /// The parts of `top`'s output that change between runs or systems, which
     /// the session leader replaces before it masks the pids.
     pub(crate) mask: Mask,
+    pub(crate) terminal: Option<Terminal>,
 }
 
 impl Scenario {
@@ -215,6 +216,8 @@ pub(crate) struct ScenarioDocument {
     environment: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Mask::is_empty")]
     mask: Mask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<Terminal>,
 }
 
 /// Why a scenario file is not a valid scenario.
@@ -222,6 +225,8 @@ pub(crate) struct ScenarioDocument {
 pub(crate) enum ScenarioError {
     #[error("the command is empty")]
     NoCommand,
+    #[error("invalid terminal scenario: {0}")]
+    Terminal(&'static str),
     #[error("fixture-tree requires top and at least two fixtures")]
     FixtureTree,
     #[error(
@@ -349,6 +354,15 @@ impl TryFrom<ScenarioDocument> for Scenario {
             }
         }
 
+        if let Some(terminal) = &document.terminal {
+            if !document.environment.is_empty() || document.pidfile.is_some() {
+                return Err(ScenarioError::Terminal("the terminal environment is fixed"));
+            }
+            terminal
+                .validate(&document.command, &document.fixtures, &document.mask)
+                .map_err(ScenarioError::Terminal)?;
+        }
+
         let checked = |text: &String| {
             let argument: Argument = text.parse()?;
             if let Some(name) = argument.pids().find(|name| !names.contains(name)) {
@@ -375,6 +389,7 @@ impl TryFrom<ScenarioDocument> for Scenario {
             fixture_tree: document.fixture_tree,
             environment: document.environment,
             mask: document.mask,
+            terminal: document.terminal,
         })
     }
 }
@@ -390,6 +405,7 @@ impl From<Scenario> for ScenarioDocument {
             fixture_tree: scenario.fixture_tree,
             environment: scenario.environment,
             mask: scenario.mask,
+            terminal: scenario.terminal,
         }
     }
 }
@@ -689,6 +705,7 @@ comm = "harness-beta"
             ],
             environment: BTreeMap::new(),
             mask: Mask::default(),
+            terminal: None,
         })
     }
 

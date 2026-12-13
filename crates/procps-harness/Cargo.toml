@@ -21,14 +21,15 @@ workspace = true
 [dependencies]
 clap.workspace = true
 derive_more.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["term"] }
 regex.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs", "termios"] }
 serde.workspace = true
 signal-hook.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+vt100.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 darwin-proc.workspace = true
@@ -37,4 +38,3 @@ darwin-proc.workspace = true
 assert_matches.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
-rustix = { workspace = true, features = ["fs"] }
