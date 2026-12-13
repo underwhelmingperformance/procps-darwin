@@ -8,7 +8,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 ## Goal and scope
 
-Reimplement `ps`, `top`, `pgrep` and `pkill` from [procps-ng] 4.0.7 for macOS.
+Reimplement `ps`, `top`, `pgrep` and `pkill` from [procps-ng] 4.0.8 for macOS.
 The first release covers `ps`, `pgrep`, `pkill` and batch `top` on arm64
 macOS 27. Interactive `top` follows in phase 8. Linux scripts and familiar
 commands should work with predictable selection, truthful measurements and
@@ -51,7 +51,9 @@ Each of the four tools is missing procps-ng options on macOS, and several option
 letters have different meanings. All four therefore stay in scope.
 
 The macOS side of this audit comes from the man pages and the binaries on macOS
-27.0 (build 26A428). The procps-ng side comes from the 4.0.7 man pages.
+27.0 (build 26A428). The procps-ng side comes from the 4.0.7 man pages. See
+[changes since 4.0.7](docs/compatibility.md#changes-since-407) for the new `-F`
+behaviour and other changes in the current reference.
 
 ### pgrep and pkill
 
@@ -182,7 +184,7 @@ set size, scheduling policy names and the `f` flags column.
 
 ## Compatibility rules
 
-1. Match procps-ng 4.0.7's syntax, output bytes, diagnostics, ordering and exit
+1. Match procps-ng 4.0.8's syntax, output bytes, diagnostics, ordering and exit
    status by default. The exceptions in `docs/compatibility.md` preserve
    additive selection and requested rows, reject ambiguous actions and avoid
    misleading reports. Do not emulate crashes, hangs, stale identities or
@@ -272,6 +274,10 @@ each fixture is still running, was killed or was stopped. For a running fixture,
 it also records the signals that the fixture's handlers caught. `pkill`
 scenarios can therefore check which processes received a signal. Each pid in the
 output is replaced by its name: a fixture's name, `{session}` or `{command}`.
+
+For `pgrep -F pids` and `pkill -F pids`, a scenario can set `pidfile` to text
+such as `"{a1}\n{b1}\n"`. The harness substitutes the fixture PIDs and writes
+the result to `pids` in the command's working directory.
 
 Each run starts a session leader with `setsid`, and the leader starts the
 fixtures and then the command, so all of them are in one new session. The
@@ -366,16 +372,16 @@ harness gives every masked process a five-digit pid. It starts processes until
 the pid counter reaches 10000, and restarts a run whose pids fall outside 10000
 to 99999 or are out of order.
 
-`just harness-generate` runs every scenario against procps-ng 4.0.7 from
-nixpkgs, built with procps-ng's default `top`, in a `nixos/nix` container. The
-container presents a `pid_max` of 100000, which matches Darwin's pid range, and
-runs each scenario's processes as `nobody`. It writes
-`golden/<tool>/<name>.toml` and removes golden files that no scenario has. The
-`reference` test in the `procps` package runs the same scenarios against this
-project's binaries, one test per scenario, and compares the results with the
-golden files. A scenario marked `pending` is expected to differ until its tool
-is implemented. Its test fails when the scenario matches, so that the mark is
-removed.
+`just harness-generate` runs every scenario against procps-ng 4.0.8 in a
+`nixos/nix` container. `nix/harness.nix` pins the upstream source and uses the
+nixpkgs build with procps-ng's own `top` defaults. The container presents a
+`pid_max` of 100000, which matches Darwin's pid range, and runs each scenario's
+processes as `nobody`. It writes `golden/<tool>/<name>.toml` and removes golden
+files that no scenario has. The `reference` test in the `procps` package runs
+the same scenarios against this project's binaries, one test per scenario, and
+compares the results with the golden files. A scenario marked `pending` is
+expected to differ until its tool is implemented. Its test fails when the
+scenario matches, so that the mark is removed.
 
 The flake's `tests` check builds from a source that includes the golden files
 and the scenarios, so the flake checks run the comparison too. User and group
@@ -521,8 +527,8 @@ Implement and document in `docs/mappings.md`:
   purgeable pages, which matches Activity Monitor's "Cached Files", and `avail`
   is free, file-backed and purgeable pages together. XNU counts the speculative
   pages as file-backed too, so they are not added again. procps-ng computes
-  `used` as the total minus the available memory, so `free`, `used` and
-  `buff/cache` do not add up to the total.
+  `used` as the total minus `avail`. Do not add `buff/cache` to `avail`: the
+  estimate already includes those pages.
 - CPU states (done): Darwin counts all user-mode time as user time and reports
   no nice ticks, so `ni` shows `0.0` and `us` includes the time of niced
   processes.
@@ -864,7 +870,7 @@ forced and automatic source selection.
 
 #### 4.1 Option parsing (done)
 
-Parse every procps-ng 4.0.7 option, including `-<signal>`, `--signal`, combined
+Parse every procps-ng 4.0.8 option, including `-<signal>`, `--signal`, combined
 short options and long options. Reference scenarios cover usage text, error
 messages and exit codes (0 for a match, 1 for no match, 2 for a syntax error, 3
 for a fatal error).
@@ -899,10 +905,12 @@ first operand, as in glibc. Before `clap` runs, `detach_equals_values` moves a
 value such as the `=x` of `-d=x` into an argument of its own, because `clap`
 would drop the `=`.
 
-The pid file of `-F` is read where procps-ng reads it, after the checks of `-L`
-without `-F` and of `-F` with `-p`, and before the checks of `--quiet` and the
-pattern. An error in reading the pid file therefore comes before the errors of
-those later checks.
+Both tools read `-F` after checking for `-L` without `-F` and for `-F` with
+`-p`, but before checking `--quiet` and the pattern. As in procps-ng 4.0.8, read
+one PID per line from the file or standard input, subject to the
+[record limits](docs/compatibility.md#changes-since-407). Validate the list
+before selection. An invalid record rejects the whole list. Repeated PIDs do not
+repeat a match or a signal.
 
 Numeric list elements are read with `strict_atol`'s limits. The original port
 also follows `atoi` for `-O` and for digit-leading `--signal` values that fail
@@ -923,7 +931,7 @@ lists the numbers that refer to the same signal on both. Darwin has no signals
 from 32 to 64, which are Linux's real-time signals, so the tools refuse those
 numbers with status 2, as they refuse the names of real-time signals.
 
-`-V` prints `<program> from procps-darwin <version> (procps-ng 4.0.7)`, so the
+`-V` prints `<program> from procps-darwin <version> (procps-ng 4.0.8)`, so the
 output does not claim to be procps-ng.
 
 The original port selects `pkill` for `pkill` or `lt-pkill` and `pgrep` for
@@ -1151,7 +1159,7 @@ the format and sort lists, builds the formats and checks the selection options.
 The parser uses the specifier table from `src/ps/output.c` for that, with each
 specifier's header, width and flags. If the BSD pass also fails, `ps` reports
 the first pass's error. A personality that forces BSD syntax skips the first
-pass, and `ps` then reports the BSD pass's error. procps-ng 4.0.7 prints no
+pass, and `ps` then reports the BSD pass's error. procps-ng 4.0.8 prints no
 warning for `ps -aux`, although its FAQ still describes one.
 
 The parser keeps procps-ng's quirks where the reference harness shows them.
@@ -1177,7 +1185,7 @@ other personalities needs the formatter of task 5.3.
 
 Every error exits with status 1, as in procps-ng. No selection option of `ps` is
 for a Linux concept. `-M`, `Z` and `--context` add columns, which task 5.4 shows
-as `-`. `-V` prints `ps from procps-darwin <version> (procps-ng 4.0.7)`, as
+as `-`. `-V` prints `ps from procps-darwin <version> (procps-ng 4.0.8)`, as
 `pgrep -V` does. `--info` prints procps-ng's debugging information, with
 Darwin's values, and leaves out the line with the versions of glibc and gcc.
 
@@ -1393,6 +1401,10 @@ so unit tests check them. The new text columns, `environ`, `exe` and `supgrp`,
 pass through the escaping, which stops at the first NUL, so no cell contains a
 NUL, as task 5.3 assumes.
 
+The `htshr` sort key refers to shared huge pages and `htprv` to private ones.
+Darwin has neither Linux counter, so both columns show `-` and all rows tie on
+either key.
+
 `trs` keeps the meaning that task 2.3 gave it, the executable regions outside
 the submaps. The helper sends that size in its region totals, and the plan for
 `top`'s `CODE` field uses the same total. Counting only the main executable's
@@ -1468,7 +1480,7 @@ procps-ng's `pr_cmd_or_cmdline` does, when the column has more than one cell
 left and the environment is readable. `S` and `--cumulative` add the CPU time of
 reaped children to `bsdtime`, `%cpu`, `c` and `cp`, and their page-ins to
 `maj_flt`, from `ri_child_user_time`, `ri_child_system_time` and
-`ri_child_pageins`. `time` keeps the process's own time, as in procps-ng 4.0.7.
+`ri_child_pageins`. `time` keeps the process's own time, as in procps-ng 4.0.8.
 `proc_pid_rusage` does not report the other faults of a process's children, so
 `min_flt` shows `-` with these options. `--signames` shows the names of the
 signals in `caught` and `ignored`, from the table that `pkill` reads, in the
@@ -1590,14 +1602,12 @@ threads from processes. Task 6.5 distinguishes new tasks from missed readings.
 
 `%CPU` divides a task's ticks by the seconds since the previous refresh,
 measured with the snapshots' time since boot, and in Solaris mode also by the
-number of processors. procps-ng reads `/proc/meminfo` again only when three
-seconds have passed by the wall clock since it last read it. `top` reads the
-memory and swap figures in every snapshot, and updates the figures that the
-frames show only every three seconds, so the frames show the same values as
-procps-ng's. Reading the figures takes about 4 microseconds, which does not
-justify a separate request to the helper. procps-ng 4.0.7's `top` has no I/O
-deltas, so `top` has none either. The tests replace the source and the waits, so
-they need no sleeps.
+number of processors. Each frame uses its own snapshot's memory and swap
+figures, even for delays under a second. procps-ng 4.0.8 removed the
+three-second wait between reads of `/proc/meminfo`. Reading the Darwin figures
+took about 4 microseconds in the original measurements, so they need no separate
+helper request. procps-ng 4.0.8's `top` has no I/O deltas, so `top` has none
+either. The tests replace the source and the waits, so they need no sleeps.
 
 #### 6.2 Summary area (done)
 
@@ -1618,7 +1628,10 @@ several processors into one entry, and print three or four entries on one line.
 Unit tests check the numbers, the bar graphs, the combined processors and three
 entries on one line.
 
-procps-ng 4.0.7's `top` can show only the performance cores or only the
+In the numeric layout, `Mem` shows total, used, available and `buff/cache`.
+`Swap` shows total, used and free swap, then free physical memory.
+
+procps-ng 4.0.8's `top` can show only the performance cores or only the
 efficiency cores, with the interactive `5` command or the `core_types` setting
 of `toprc`. Batch mode has no option for it, and `-1` turns it off, so `top`
 does not read core types yet. Task 8.5 adds the command, with a source in
@@ -1779,12 +1792,12 @@ delay (`d`, `s`), help (`h`, `?`) and quit (`q`).
 
 #### 8.2 Configuration
 
-Read and write `toprc` in procps-ng 4's format, and save with `W`. procps-ng
-4.0.7 reads `~/.toprc` if it can open that file, and otherwise
-`$XDG_CONFIG_HOME/procps/toprc`, with `~/.config` in place of `$XDG_CONFIG_HOME`
-when that variable is unset or not an absolute path. When neither file can be
-opened, it reads `/etc/topdefaultrc`. A `toprc` from a Linux machine should load
-without errors.
+Read older `toprc` files and save with `W` in procps-ng 4.0.8's `o` format,
+including each window's `swap_off` setting. procps-ng 4.0.8 reads `~/.toprc` if
+it can open that file, and otherwise `$XDG_CONFIG_HOME/procps/toprc`, with
+`~/.config` in place of `$XDG_CONFIG_HOME` when that variable is unset or not an
+absolute path. When neither file can be opened, it reads `/etc/topdefaultrc`. A
+`toprc` from a Linux machine should load without errors.
 
 #### 8.3 Sorting and fields
 
@@ -1797,7 +1810,8 @@ Field management (`f`) and the sort field (`<`, `>`).
 #### 8.5 Display toggles
 
 `c`, `H`, `V`, `x`, `y`, `z`, `1`, `t` and `m`, colour (`Z`), and the core types
-(`5`), as task 6.2 describes.
+(`5`), as task 6.2 describes. Match the five-way `m` cycle, including the choice
+to hide the swap line but keep the memory line.
 
 #### 8.6 Alternate windows
 

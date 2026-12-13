@@ -8,7 +8,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 ## Project
 
-This project reimplements `ps`, `top`, `pgrep` and `pkill` from procps-ng 4.0.7
+This project reimplements `ps`, `top`, `pgrep` and `pkill` from procps-ng 4.0.8
 for macOS 27 on arm64, in Rust. `PLAN.md` contains the audit of the macOS tools,
 the data that macOS exposes, the planned crates and the task list. Read it
 before starting a task, and update it when a decision in it changes.
@@ -25,7 +25,7 @@ exporter.
 - The first release covers `ps`, `pgrep`, `pkill` and batch `top` on arm64
   macOS 27. Interactive `top` follows later. Use the same semantics for the
   default `-ng` names and the optional plain names, with no strictness switch.
-- Match procps-ng 4.0.7's syntax, output bytes, diagnostics, ordering and exit
+- Match procps-ng 4.0.8's syntax, output bytes, diagnostics, ordering and exit
   status except as documented in `docs/compatibility.md` and `docs/mappings.md`.
   Do not reproduce crashes, hangs, stale identities or fabricated measurements.
   Further changes to deterministic successful behaviour need review. Record the
@@ -73,7 +73,8 @@ exporter.
 - A file with code translated from procps-ng has an `SPDX-FileCopyrightText`
   line for each copyright holder in the upstream file, in addition to ours, and
   a comment with the upstream path and version, for example
-  `procps-ng v4.0.7 src/pgrep.c`. Its licence is `GPL-3.0-or-later`.
+  `procps-ng v4.0.8 src/pgrep.c`. Its licence is `GPL-3.0-or-later`. When the
+  reference changes, retain the source version of each translation.
 - Code copied from another project, such as glibc's regular expression code in
   `crates/darwin-proc/glibc-regex`, keeps its own headers, and each change to it
   is marked `procps-darwin`. An entry in `REUSE.toml` records its copyright and
@@ -231,6 +232,10 @@ exporter.
   task counts, so a `top` scenario's fixtures must stay in the states that it
   gives them. `top-columns` lists the columns whose cells become `*`. `PLAN.md`
   describes the range that a masked column covers.
+- To test `pgrep -F` or `pkill -F`, set `pidfile` to the file contents in the
+  scenario and pass `-F pids`. The harness substitutes PIDs for placeholders
+  such as `{a1}` and writes the text to `pids` in the command's working
+  directory. Keep the selection within the session.
 - A scenario's command must not stop the session leader. The harness reports a
   stop that it sees, but it can miss a stop that a `SIGCONT` undoes at once, and
   the outcome then depends on timing.

@@ -9,7 +9,7 @@
 .\"
 .\" Adapted from procps-ng v4.0.7 man/pgrep.1 (GPL-2.0-or-later),
 .\" which man/pkill.1 includes by reference.
-.Dd December 12, 2026
+.Dd December 13, 2026
 .Dt PKILL 1
 .Os
 .Sh NAME
@@ -40,7 +40,7 @@ Update scripts to use this name or put the plain package's bin directory
 first in
 .Ev PATH
 for the script only.
-Both names use procps-ng 4.0.7 syntax.
+Both names use procps-ng 4.0.8 syntax.
 Apple's
 .Pa /usr/bin/pkill
 has different options and excludes ancestors by default.
@@ -112,8 +112,17 @@ Match process IDs.
 .It Fl P , Fl Fl parent Ar list
 Match direct children of the given PIDs.
 .It Fl F , Fl Fl pidfile Ar file
-Read one PID at the start of the file, or from standard input if given
-.Sq - .
+Match any PID in the file, one decimal PID per line.
+Use
+.Sq -
+to read from standard input.
+A blank line ends the list.
+Keep lines short: the reader treats each chunk of up to 255 bytes as a
+separate record.
+An empty list, an invalid record or a read error rejects the whole list.
+.Sy Check all lines before use.
+In 4.0.7 only the first PID could match.
+Repeated PIDs do not cause repeated signals.
 Do not combine with
 .Fl p .
 .It Fl L , Fl Fl logpidfile
@@ -173,7 +182,7 @@ and
 .Sh OUTPUT
 .Bl -tag -width Ds
 .It Fl e , Fl Fl echo
-Print each successful target's name and PID.
+Print each successful target's name and PID, even without a pattern.
 The word
 .Dq killed
 means that the call succeeded, even for signal zero, not that the process died.

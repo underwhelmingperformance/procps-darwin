@@ -7,7 +7,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # procps-darwin
 
 Run familiar procps-ng commands on **arm64 macOS 27**. The tools read Darwin
-process data directly. They use procps-ng 4.0.7 as the reference for Linux
+process data directly. They use procps-ng 4.0.8 as the reference for Linux
 command lines and output, with [documented differences][compatibility].
 
 | Default command | Plain command | Support                                                  |
@@ -112,6 +112,11 @@ helper installation, set `PROCPS_DARWIN_SOURCE=helper` and
 
 ## Compatibility and development
 
+**Check PID files before upgrading.** `pgrep-ng -F` and `pkill-ng -F` now read
+one PID per line. Earlier versions read only the first PID. A file with several
+PIDs can make `pkill-ng` signal more processes. See [changes since
+4.0.7][upgrade].
+
 Selection can differ from the Linux executable. In particular, `ps-ng -A -p 60`
 selects **all processes**. Use `-p 60` alone for that PID. See the [release
 notes][changes] before changing a script's `PATH`.
@@ -124,6 +129,7 @@ Use `nix develop -c just test` to run the workspace tests. See the
 [roadmap][plan] and [verification guide][verification] for the reference
 harness, release checks and measurement procedure.
 
+[upgrade]: docs/compatibility.md#changes-since-407
 [changes]: docs/compatibility.md#deliberate-differences
 [plan]: PLAN.md
 [verification]: docs/verification.md
