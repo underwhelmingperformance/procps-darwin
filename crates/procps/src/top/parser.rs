@@ -111,8 +111,8 @@ impl Restrictions {
             super::number::strtof(&line[..end])
         });
         let interval = seconds
-            .filter(|(s, _)| s.is_finite() && *s >= 0.0)
-            .map_or_else(|| Options::default().delay, |(s, _)| delay(s));
+            .and_then(|(s, _)| delay(s))
+            .unwrap_or_else(|| Options::default().delay);
         Self::Secure(interval)
     }
 
@@ -238,7 +238,7 @@ struct Parser<'a, 'c> {
     getopt: Getopt,
     options: Options,
     /// `-d`, which procps-ng checks against secure mode after the loop.
-    delay: Option<f32>,
+    delay: Option<Duration>,
     context: &'a Context<'c>,
 }
 
@@ -343,13 +343,15 @@ impl Parser<'_, '_> {
 
         match character {
             b'd' => {
-                let seconds = make_float(text, false).ok_or_else(|| UsageError::Delay(owned()))?;
-
-                if seconds < 0.0 {
+                let seconds = make_float(text, false);
+                if seconds.is_some_and(|s| s < 0.0) {
                     return Err(UsageError::NegativeDelay.into());
                 }
 
-                self.delay = Some(seconds);
+                let interval = seconds
+                    .and_then(delay)
+                    .ok_or_else(|| UsageError::Delay(owned()))?;
+                self.delay = Some(interval);
             }
             b'E' => {
                 options.summary_scale =
@@ -430,25 +432,21 @@ impl Parser<'_, '_> {
 }
 
 /// The wait between frames for `seconds`, as procps-ng converts its `float`
-/// into a `struct timespec`.
-pub(super) fn delay(seconds: f32) -> Duration {
+/// into a `struct timespec`. The calculation of `tv_nsec` casts the whole
+/// seconds to `int`, even for `/etc/toprc` values that bypass `mkfloat`.
+pub(super) fn delay(seconds: f32) -> Option<Duration> {
+    if !(0.0..f64::from(i32::MAX)).contains(&f64::from(seconds)) {
+        return None;
+    }
+
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "procps-ng converts the non-negative float to whole seconds and nanoseconds"
     )]
-    let (whole, nanoseconds) = {
-        let whole = seconds as u64;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "procps-ng subtracts the int from the float"
-        )]
-        let fraction = seconds - whole as f32;
+    let (whole, nanoseconds) = (seconds as u64, (seconds.fract() * 1_000_000_000.0) as u32);
 
-        (whole, (fraction * 1_000_000_000.0) as u32)
-    };
-
-    Duration::new(whole, nanoseconds)
+    Some(Duration::new(whole, nanoseconds))
 }
 
 /// `-w`: without a number, the width of `COLUMNS` and the rows of `LINES`,
@@ -515,12 +513,12 @@ pub(crate) fn parse(arguments: Vec<OsString>, context: &Context<'_>) -> Result<C
 
     let mut options = parser.options;
 
-    if let Some(seconds) = parser.delay {
+    if let Some(interval) = parser.delay {
         if options.secure {
             return Err(UsageError::SecureDelay.into());
         }
 
-        options.delay = delay(seconds);
+        options.delay = interval;
     }
 
     Ok(Command::Run(options))
@@ -556,6 +554,11 @@ mod tests {
     #[case::system_delay(Some("s\n 0.75\n"), 501, Some(750))]
     #[case::zero(Some("s\n0"), 501, Some(0))]
     #[case::invalid(Some("s\ninvalid"), 501, Some(1500))]
+    #[case::negative(Some("s\n-1"), 501, Some(1500))]
+    #[case::non_finite(Some("s\ninf"), 501, Some(1500))]
+    #[case::largest_whole_seconds(Some("s\n2147483520"), 501, Some(2_147_483_520_000))]
+    #[case::int_overflow(Some("s\n2147483648"), 501, Some(1500))]
+    #[case::large_exponent(Some("s\n1e30\n"), 501, Some(1500))]
     #[case::root(Some("s\n5\n"), 0, None)]
     fn restrictions_precede_the_command_line(
         #[case] file: Option<&str>,
@@ -729,6 +732,7 @@ mod tests {
     #[case::iterations(&["-n", "0"], usage(UsageError::Iterations("0".into())))]
     #[case::negative_delay(&["-d", "-1"], usage(UsageError::NegativeDelay))]
     #[case::bad_delay(&["-d", "abc"], usage(UsageError::Delay("abc".into())))]
+    #[case::large_exponent(&["-d", "1e30"], usage(UsageError::Delay("1e30".into())))]
     #[case::empty_value(&["-d", "="], usage(UsageError::MissingArgument(b'd')))]
     #[case::scale(&["-E", "kk"], usage(UsageError::Scale("kk".into())))]
     #[case::task_scale(&["-e", "e"], usage(UsageError::Scale("e".into())))]
@@ -775,11 +779,12 @@ mod tests {
     #[test]
     fn the_delay_is_split_into_seconds_and_nanoseconds() {
         assert_eq!(
-            (delay(1.5), delay(0.0), delay(2.25)),
+            (delay(1.5), delay(0.0), delay(2.25), delay(0.1)),
             (
-                Duration::new(1, 500_000_000),
-                Duration::ZERO,
-                Duration::new(2, 250_000_000)
+                Some(Duration::new(1, 500_000_000)),
+                Some(Duration::ZERO),
+                Some(Duration::new(2, 250_000_000)),
+                Some(Duration::new(0, 100_000_000)),
             )
         );
     }
