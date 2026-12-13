@@ -178,7 +178,8 @@ impl Selection<'_> {
 /// keeps what the deltas of the next refresh need.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Sampler {
-    /// Each task at the previous refresh.
+    /// Each task at the previous refresh, including threads whose owner
+    /// supplied a process row in place of its thread list.
     history: HashMap<TaskKey, Observation>,
     /// Identities missing from the last refresh, kept for one further frame.
     missing: HashSet<TaskKey>,
@@ -246,7 +247,21 @@ impl Sampler {
                 (task, now.delta(previous))
             })
             .collect();
-        self.missing = self.history.keys().copied().collect();
+
+        self.missing = HashSet::new();
+        for &key in self.history.keys() {
+            // A process row in thread mode means the thread list was empty
+            // or unavailable. Keep the last list's identities but not their
+            // counters until the owner disappears or its threads return.
+            if selection.tasks == Tasks::Threads
+                && let TaskKey::Thread { owner, .. } = key
+                && history.contains_key(&TaskKey::Process(owner))
+            {
+                history.insert(key, Observation::default());
+            } else {
+                self.missing.insert(key);
+            }
+        }
         self.history = history;
 
         let processors = processors.map(|now| {
@@ -611,6 +626,49 @@ pub(crate) mod tests {
         assert_eq!(
             deltas(&mut sampler, vec![replacement], &threads),
             vec![thread_delta(22)]
+        );
+    }
+
+    #[test]
+    fn only_the_last_readable_threads_survive_repeated_denials() {
+        let threads = Selection {
+            tasks: Tasks::Threads,
+            pids: None,
+        };
+        let workers = |ids: &[u64]| {
+            let mut process = busy(10, 0, 0, 0);
+            process.threads = Some(Field::Available(
+                ids.iter()
+                    .map(|&id| {
+                        let mut worker = thread(id, b"worker", RunState::Waiting);
+                        worker.user_time = Duration::from_secs(1);
+                        worker
+                    })
+                    .collect(),
+            ));
+            process
+        };
+        let mut sampler = Sampler::default();
+        deltas(&mut sampler, vec![workers(&[1, 2])], &threads);
+        deltas(&mut sampler, vec![workers(&[2])], &threads);
+        for _ in 0..3 {
+            let mut owner = busy(10, 0, 0, 0);
+            owner.threads = Some(Field::Denied);
+            deltas(&mut sampler, vec![owner], &threads);
+        }
+        let new = Delta {
+            ticks: Some(100),
+            ..Delta::default()
+        };
+        assert_eq!(
+            deltas(&mut sampler, vec![workers(&[1, 2, 3])], &threads),
+            vec![new, Delta::default(), new]
+        );
+        deltas(&mut sampler, Vec::new(), &threads);
+        deltas(&mut sampler, Vec::new(), &threads);
+        assert_eq!(
+            deltas(&mut sampler, vec![workers(&[2])], &threads),
+            vec![new]
         );
     }
 
