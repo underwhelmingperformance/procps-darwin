@@ -97,6 +97,8 @@ printf '\033[?25lPID old\r\n%s test\r\n' "$3"
 read -r line || exit 2
 printf '\033['
 sleep 0.1 || exit 3
+printf '3;1H\033['
+sleep 0.1 || exit 3
 printf 'HPID new'
 sleep 0.1 || exit 4
 printf '\033[2;7H\033[1mdone\033[m\r\n'
