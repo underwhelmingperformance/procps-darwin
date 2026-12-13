@@ -18,6 +18,8 @@ use rustix::{
 };
 
 use super::{
+    config::Config,
+    config_file::ConfigFile,
     error::TopError,
     frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
     input::{Action, Input, View},
@@ -138,6 +140,7 @@ struct Monitor<'a> {
     screen: Screen,
     display: Display,
     input: Input,
+    file: ConfigFile,
     sampler: Sampler,
     processors: Option<usize>,
     generation: u64,
@@ -146,7 +149,12 @@ struct Monitor<'a> {
 }
 
 impl<'a> Monitor<'a> {
-    fn new(options: &'a Options, invocation: &'a Invocation<'a>, caps: &'a Capabilities) -> Self {
+    fn new(
+        options: &'a Options,
+        invocation: &'a Invocation<'a>,
+        caps: &'a Capabilities,
+        file: ConfigFile,
+    ) -> Self {
         Self {
             options,
             invocation,
@@ -155,6 +163,7 @@ impl<'a> Monitor<'a> {
             screen: caps.screen(options.width, invocation.system),
             display: Display::default(),
             input: Input::with_terminal(options, caps),
+            file,
             sampler: Sampler::default(),
             processors: None,
             generation: 0,
@@ -196,6 +205,21 @@ impl<'a> Monitor<'a> {
         match action {
             Action::Quit => return Ok(true),
             Action::None => (),
+            Action::Save if self.count == 0 => return Ok(false),
+            Action::Save => {
+                let settings = Config::for_save(self.options, self.input.delay());
+                let path = self.file.destination.display();
+                let message = match self.file.save(&settings.encode()) {
+                    Ok(()) => format!("Wrote configuration to '{path}'"),
+                    Err(error) => format!(
+                        "Failed '{path}' open: {}",
+                        crate::strerror::describe(&error)
+                    ),
+                };
+                self.input.message(message, Instant::now());
+                self.due = None;
+                self.paint(stdout)?;
+            }
             Action::Redraw => {
                 self.due = None;
                 self.paint(stdout)?;
@@ -411,9 +435,10 @@ pub(super) fn run(
     invocation: &Invocation<'_>,
     caps: &Capabilities,
     responses: Vec<(i32, SignalResponse)>,
+    file: ConfigFile,
     stdout: &mut InteractiveOutput<'_>,
 ) -> Result<(), TopError> {
-    let mut monitor = Monitor::new(options, invocation, caps);
+    let mut monitor = Monitor::new(options, invocation, caps, file);
     let mut guard = TerminalGuard::install(signals(responses), caps.teardown(monitor.rows()))?;
     monitor.input.set_erase_byte(guard.erase_byte());
     guard.enter()?;
@@ -488,7 +513,7 @@ mod tests {
             system: &system,
         };
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
         monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
         let mut output = Vec::new();
         monitor.paint(&mut output)?;
@@ -513,7 +538,7 @@ mod tests {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
         let timeout = Duration::from_secs(3);
@@ -568,6 +593,21 @@ mod tests {
         (invocation, caps)
     }
 
+    #[test]
+    fn a_write_before_the_first_frame_does_not_cancel_priming() -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options::default();
+        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        monitor.processors = Some(1);
+        let due = monitor.due;
+        let key = monitor.input.feed(b"W", Instant::now(), false, 80);
+        let mut output = Vec::new();
+        assert!(!monitor.action(key, &mut output)?);
+        assert_eq!((monitor.due, output), (due, Vec::<u8>::new()));
+        Ok(())
+    }
+
     fn wait_for_reply(worker: &Worker) -> Result<(), Box<dyn std::error::Error>> {
         let limit = Timespec::try_from(Duration::from_secs(3))?;
         assert_eq!(
@@ -588,7 +628,7 @@ mod tests {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
         monitor.processors = processors;
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
@@ -624,7 +664,7 @@ mod tests {
             delay: Duration::MAX,
             ..Options::default()
         };
-        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
         let timeout = Duration::from_secs(3);

@@ -156,6 +156,7 @@ fn run(
     options: &Options,
     program: &OsStr,
     system: &dyn System,
+    file: ConfigFile,
     output: &mut Output,
 ) -> Result<(), TopError> {
     let invocation = Invocation {
@@ -175,6 +176,7 @@ fn run(
             &invocation,
             &caps,
             responses(program),
+            file,
             &mut output.interactive()?,
         );
     }
@@ -202,7 +204,7 @@ fn command(
     arguments: Vec<OsString>,
     program: &OsStr,
     system: &dyn System,
-) -> Result<Command, TopError> {
+) -> Result<(Command, ConfigFile), TopError> {
     let context = Context {
         system,
         myself: Pid::current().as_raw(),
@@ -222,7 +224,7 @@ fn command(
         }
         None => Options::default(),
     };
-    parser::parse(arguments, &context, initial)
+    Ok((parser::parse(arguments, &context, initial)?, file))
 }
 
 /// Runs `top` with the process's arguments, and returns its exit status.
@@ -248,7 +250,7 @@ pub fn entry() -> ExitCode {
     // procps-ng ignores a failure to install its handlers, as `top` does.
     let host = Host::new();
     let command = command(arguments, &program, &host);
-    if !matches!(&command, Ok(Command::Run(options)) if options.mode == Mode::Interactive)
+    if !matches!(&command, Ok((Command::Run(options), _)) if options.mode == Mode::Interactive)
         && let Err(error) = darwin_proc::catch_signals(responses(&program))
     {
         tracing::warn!(%error, "cannot install the signal handlers");
@@ -259,19 +261,19 @@ pub fn entry() -> ExitCode {
     // A failed write is reported when `top` closes its output, as
     // procps-ng's `close_stdout` reports it.
     let result = match command {
-        Ok(Command::Help) => {
+        Ok((Command::Help, _)) => {
             let _ = stdout.write_all(&usage(&program));
             Ok(())
         }
-        Ok(Command::Version) => {
+        Ok((Command::Version, _)) => {
             let _ = stdout.write_all(&crate::program::version(&program));
             Ok(())
         }
-        Ok(Command::ListFields) => {
+        Ok((Command::ListFields, _)) => {
             let _ = stdout.write_all(&field_names());
             Ok(())
         }
-        Ok(Command::Run(options)) => run(&options, &program, &host, &mut output),
+        Ok((Command::Run(options), file)) => run(&options, &program, &host, file, &mut output),
         Err(error) => Err(error),
     };
     let status = match result {

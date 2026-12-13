@@ -26,7 +26,6 @@ procps-core = { workspace = true, features = ["testing"] }
 procps-harness.workspace = true
 rstest.workspace = true
 rustix = { workspace = true, features = ["pty"] }
-tempfile.workspace = true
 
 # Rustdoc writes both this driver and its library to procps_test_child/.
 [[bin]]
@@ -47,6 +46,7 @@ libc.workspace = true
 procps-core.workspace = true
 procps-test-child.workspace = true
 rustix = { workspace = true, features = ["fs", "param", "termios"] }
+tempfile.workspace = true
 term.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

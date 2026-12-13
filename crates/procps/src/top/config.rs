@@ -9,7 +9,7 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::{io::Write, time::Duration};
 
 use crate::top::{
     fields::Field,
@@ -180,7 +180,69 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(super) fn for_save(options: &Options, delay: Duration) -> Self {
+        let mut config = options.saved.as_deref().cloned().unwrap_or_default();
+        config.windows[config.current]
+            .window
+            .clone_from(&options.window);
+        config.delay = delay;
+        config.cpu_mode = options.cpu_mode;
+        config.summary_scale = options.summary_scale;
+        config.task_scale = options.task_scale;
+        config.fixed_widest = options.fixed_widest;
+        config.zero_suppress = options.zero_suppress;
+        config.tics_scaled = options.tics_scaled;
+        config
+    }
+
     pub(super) fn decode(bytes: &[u8]) -> Result<Self, Invalid> {
         decode::config(bytes)
+    }
+
+    /// Darwin v1 has a separate list of Linux reserves and exactly nine
+    /// fractional digits. The upper-case ID makes Linux reject it.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut bytes = DARWIN.to_vec();
+        writeln!(
+            bytes,
+            "\nId:D, Mode_altscr={}, Mode_irixps={}, Delay_time={}.{:09}, Curwin={}",
+            u8::from(self.alternate),
+            u8::from(self.cpu_mode == CpuMode::Irix),
+            self.delay.as_secs(),
+            self.delay.subsec_nanos(),
+            self.current
+        )
+        .expect("write to Vec");
+        for saved in &self.windows {
+            let window = &saved.window;
+            bytes.extend_from_slice(&saved.name);
+            bytes.extend_from_slice(b"\tfieldscur=");
+            for &(field, shown) in &window.fields {
+                let entry = 2 * (field as i32 + i32::from(OFFSET)) + i32::from(shown);
+                write!(bytes, " {entry}").expect("write to Vec");
+            }
+            bytes.extend_from_slice(b"\n\treserved=");
+            for entry in &saved.reserved {
+                write!(bytes, " {entry}").expect("write to Vec");
+            }
+            writeln!(bytes, "\n\twinflags={}, sortindx={}, maxtasks={}, graph_cpus={}, graph_mems={}, double_up={}, combine_cpus={}",
+                window.flags.bits().cast_signed(), window.sort as usize, window.max_tasks, window.graph_cpus as u8,
+                window.graph_memory as u8, window.double_up, window.combine_cpus).expect("write to Vec");
+            let [summary, messages, header, task, xy] = saved.colours;
+            writeln!(bytes, "\tsummclr={summary}, msgsclr={messages}, headclr={header}, taskclr={task}, task_xy={xy}, core_types={}, cores_vs_cpus={}, swap_off={}",
+                saved.core_types, u8::from(saved.cores_vs_cpus), window.swap_off).expect("write to Vec");
+        }
+        writeln!(
+            bytes,
+            "Fixed_widest={}, Summ_mscale={}, Task_mscale={}, Zero_suppress={}, Tics_scaled={}",
+            self.fixed_widest,
+            self.summary_scale as u8,
+            self.task_scale as u8,
+            u8::from(self.zero_suppress),
+            self.tics_scaled
+        )
+        .expect("write to Vec");
+        bytes.extend_from_slice(&self.trailing);
+        bytes
     }
 }
