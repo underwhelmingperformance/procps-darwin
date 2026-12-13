@@ -103,9 +103,25 @@ impl Input {
         input
     }
 
+    /// `IOKEY_INIT` uses `kbs` only when the terminal disables `VERASE`.
+    pub(super) fn set_erase_byte(&mut self, erase: Option<u8>) {
+        if let Some(byte) = erase {
+            self.keys.retain(|(key, _)| *key != Key::Backspace);
+            self.keys.insert(0, (Key::Backspace, vec![byte]));
+        }
+    }
+
     fn key(&self) -> Option<Key> {
         for (key, bytes) in &self.keys {
             if *bytes == self.pending {
+                // `IOKEY_NEXT` returns printable input before it checks the
+                // key table, even when that byte is the erase character.
+                if *key == Key::Backspace
+                    && matches!(self.page, Page::Delay(_))
+                    && !bytes[0].is_ascii_control()
+                {
+                    break;
+                }
                 return Some(*key);
             }
             if bytes.starts_with(&self.pending) {
@@ -458,7 +474,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{Action, Input, View};
+    use super::{Action, Input, Key, View};
     use crate::{
         program::PROCPS_NG_VERSION,
         top::options::{Options, WindowFlags},
@@ -714,6 +730,39 @@ mod tests {
         assert_eq!(input.view(80), prompt("1.5", 3, true));
         input.feed(b"\x1bOB", now, true, 80);
         assert_eq!(input.view(80), prompt("", 0, true));
+    }
+
+    #[rstest]
+    #[case::disabled(None, b"\x01", "12")]
+    #[case::replaced(Some(0x1d), b"\x01", "123")]
+    #[case::first_binding(Some(0x1d), b"\x1d", "12")]
+    #[case::nul(Some(0), b"\0", "12")]
+    #[case::aliases(Some(0x1d), b"\x08\x7f", "1")]
+    fn iokey_substitutes_the_original_erase_byte(
+        #[case] erase: Option<u8>,
+        #[case] keys: &[u8],
+        #[case] expected: &str,
+    ) {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.keys = vec![(Key::Backspace, vec![1]), (Key::Delete, vec![0x1d])];
+        input.set_erase_byte(erase);
+        input.feed(b"d", now, true, 80);
+        input.feed(b"123", now, true, 80);
+        assert_eq!(input.feed(keys, now, true, 80), Action::Redraw);
+        assert_eq!(input.view(80), prompt(expected, expected.len(), false));
+    }
+
+    #[test]
+    fn iokey_binds_printable_erase_before_commands_but_not_in_ioline() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.set_erase_byte(Some(b'q'));
+        assert_eq!(input.feed(b"q", now, true, 80), Action::Redraw);
+        assert_matches!(input.view(80), View::Message { .. });
+        input.feed(b"d", now, true, 80);
+        input.feed(b"1q", now, true, 80);
+        assert_eq!(input.view(80), prompt("1q", 2, false));
     }
 
     #[test]
