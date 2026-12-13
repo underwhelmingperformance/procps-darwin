@@ -113,6 +113,9 @@ const fn is_zero(count: &u8) -> bool {
 /// scenarios and decoys run at the same time with the same process names, in
 /// other sessions.
 ///
+/// For `top`, set `toprc` to the literal text of the command's private
+/// `~/.toprc`. Unlike `pidfile`, it does not expand pid references.
+///
 /// ```
 /// use procps_harness::Scenario;
 ///
@@ -136,6 +139,7 @@ pub struct Scenario {
     pending: bool,
     pub(crate) command: Vec<Argument>,
     pub(crate) pidfile: Option<Argument>,
+    pub(crate) toprc: Option<String>,
     pub(crate) fixtures: Vec<FixtureSpec>,
     fixture_tree: bool,
     /// Variables for the command's environment. The session leader adds them
@@ -204,6 +208,8 @@ pub(crate) struct ScenarioDocument {
     command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pidfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toprc: Option<String>,
     #[serde(default, rename = "fixture", skip_serializing_if = "Vec::is_empty")]
     fixtures: Vec<FixtureSpec>,
     #[serde(
@@ -227,6 +233,8 @@ pub(crate) enum ScenarioError {
     NoCommand,
     #[error("invalid terminal scenario: {0}")]
     Terminal(&'static str),
+    #[error("toprc requires top")]
+    Toprc,
     #[error("fixture-tree requires top and at least two fixtures")]
     FixtureTree,
     #[error(
@@ -284,6 +292,9 @@ impl TryFrom<ScenarioDocument> for Scenario {
 
     fn try_from(document: ScenarioDocument) -> Result<Self, Self::Error> {
         let tool = document.command.first().ok_or(ScenarioError::NoCommand)?;
+        if document.toprc.is_some() && tool != "top" {
+            return Err(ScenarioError::Toprc);
+        }
         if document.fixture_tree && (tool != "top" || document.fixtures.len() < 2) {
             return Err(ScenarioError::FixtureTree);
         }
@@ -385,6 +396,7 @@ impl TryFrom<ScenarioDocument> for Scenario {
             pending: document.pending,
             command,
             pidfile,
+            toprc: document.toprc,
             fixtures: document.fixtures,
             fixture_tree: document.fixture_tree,
             environment: document.environment,
@@ -401,6 +413,7 @@ impl From<Scenario> for ScenarioDocument {
             pending: scenario.pending,
             command: scenario.command.iter().map(ToString::to_string).collect(),
             pidfile: scenario.pidfile.as_ref().map(ToString::to_string),
+            toprc: scenario.toprc,
             fixtures: scenario.fixtures,
             fixture_tree: scenario.fixture_tree,
             environment: scenario.environment,
@@ -687,6 +700,7 @@ comm = "harness-beta"
                 .collect::<Result<_, _>>()?,
             fixture_tree: false,
             pidfile: None,
+            toprc: None,
             fixtures: vec![
                 FixtureSpec {
                     name: "a1".to_owned(),
@@ -816,6 +830,7 @@ comm = "test"
     #[rstest]
     #[case::unknown_key("unexpected = true", "unknown field `unexpected`")]
     #[case::empty_command("command = []", "the command is empty")]
+    #[case::toprc_without_top("command = [\"ps\"]\ntoprc = \"\"", "toprc requires top")]
     #[case::reserved_name(
         "[[fixture]]\nname = \"session\"\ncomm = \"x\"",
         "fixture name \"session\""
