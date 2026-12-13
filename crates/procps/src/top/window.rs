@@ -6,7 +6,7 @@
 // Translated from procps-ng v4.0.7 src/top/top.c (`calibrate_fields`,
 // `build_headers`, `window_show`, `window_hlp`, `wins_usrselect` and the
 // forest view). Row highlighting follows procps-ng v4.0.8 src/top/top.c
-// (`task_show`).
+// (`task_show`), as do wider columns (`zap_fieldstab`).
 
 use std::{cmp::Reverse, collections::HashMap};
 
@@ -36,10 +36,25 @@ impl Columns {
     /// The columns of `window` on a screen of `columns`, with `processors`
     /// processors, as procps-ng's `calibrate_fields` and `build_headers`
     /// choose them.
+    #[cfg(test)]
     pub(crate) fn new(window: &Window, columns: usize, processors: usize) -> Self {
+        Self::with_fixed_widest(window, columns, processors, 0)
+    }
+
+    pub(super) fn with_fixed_widest(
+        window: &Window,
+        columns: usize,
+        processors: usize,
+        fixed_widest: i32,
+    ) -> Self {
+        // -1 starts at the base widths. procps-ng's subsequent automatic
+        // growth needs truncation history across interactive refreshes and
+        // a new batch snapshot plan after each change of widths.
+        let extra = usize::try_from(fixed_widest).unwrap_or(0);
         let processor_width = processors.to_string().len().max(2);
         let fixed = |field: Field| match field.spec().width {
             Width::Fixed(width) => Some(width),
+            Width::Widenable(width) => Some(width + extra),
             Width::Pid => Some(PID_WIDTH),
             Width::Processor => Some(processor_width),
             Width::Variable => None,
@@ -369,6 +384,7 @@ mod tests {
                 tests::{BOOT, busy, snapshot, system as host},
             },
             screen::{Line, Style},
+            text::TimeUnit,
         },
         values::tests::frame,
     };
@@ -457,6 +473,8 @@ mod tests {
         let settings = Settings {
             flags: window.flags,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: Some(16 << 20),
@@ -811,6 +829,8 @@ mod tests {
         let settings = Settings {
             flags: window.flags,
             scale: Scale::Mebibytes,
+            zero_suppress: false,
+            time_unit: TimeUnit::Seconds,
             cpu_scale: 1.0,
             cpu_maximum: 99.9,
             memory_total: None,
