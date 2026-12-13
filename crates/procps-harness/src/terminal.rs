@@ -68,6 +68,23 @@ enum Checkpoint {
     Exit,
 }
 
+/// With one fixture, top leaves the cursor just below its row. On a full
+/// screen the cursor follows the task text or rests in the last column.
+fn monitor_cursor(screen: &vt100::Screen, task: u16) -> bool {
+    let (rows, columns) = screen.size();
+    let (row, column) = screen.cursor_position();
+    if task + 1 < rows.get() {
+        return (row, column) == (task + 1, 0);
+    }
+    row == task
+        && (column..columns.get() - 1).all(|x| {
+            !screen
+                .cell(task, x)
+                .expect("within the screen")
+                .has_contents()
+        })
+}
+
 impl Checkpoint {
     fn reached(self, screen: &vt100::Screen, pid: &str) -> bool {
         let text = screen.contents();
@@ -76,18 +93,26 @@ impl Checkpoint {
             .find(|line| line.starts_with("Change delay from "));
         match self {
             Self::Monitor => {
+                let (rows, columns) = screen.size();
+                let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
                 prompt.is_none()
-                    && text
-                        .lines()
-                        .any(|line| line.split_whitespace().next() == Some("PID"))
-                    && text
-                        .lines()
-                        .any(|line| line.split_whitespace().next() == Some(pid))
+                    && screen.hide_cursor()
+                    && lines.any(|(_, line)| line.split_whitespace().next() == Some("PID"))
+                    && lines.next().is_some_and(|(task, line)| {
+                        line.split_whitespace().next() == Some(pid) && monitor_cursor(screen, task)
+                    })
             }
-            Self::Help => text.contains("Help"),
-            Self::Prompt => prompt.is_some(),
+            Self::Help => {
+                !screen.hide_cursor()
+                    && text.contains("Help")
+                    && text.contains("Type 'q' or <Esc> to continue")
+            }
+            Self::Prompt => {
+                !screen.hide_cursor() && prompt.is_some_and(|line| line.trim_end().ends_with(" to"))
+            }
             Self::Seconds(seconds) => {
-                prompt.is_some_and(|line| line.trim_end().ends_with(&format!(" {seconds}")))
+                !screen.hide_cursor()
+                    && prompt.is_some_and(|line| line.trim_end().ends_with(&format!(" {seconds}")))
             }
             Self::Exit => false,
         }
@@ -288,18 +313,27 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    /// Require new terminal output even when the next screen looks like the
-    /// previous one. Once the expected state appears, drain the rest of the
-    /// update before issuing input. The outer runner bounds the whole group.
+    /// Drain the rest of the update after the expected state appears.
+    /// The outer runner bounds the whole group.
     fn wait(&mut self, next: Checkpoint, pid: &str) -> io::Result<Option<ExitStatus>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let settle = Timespec::try_from(Duration::from_millis(25)).map_err(io::Error::other)?;
         let mut polled = 2;
         let mut changed = false;
+        // A refresh may leave every cell unchanged. Parse its output from
+        // home too, so the update itself must position the cursor. A partial
+        // escape sequence would leave the previous frame's cursor in place.
+        let mut update = (next == Checkpoint::Monitor).then(|| {
+            let (rows, columns) = self.pty.parser.screen().size();
+            vt100::Parser::new(rows, columns, 0)
+        });
         loop {
             let status = self.child.try_wait()?;
             changed |= drain(&mut self.pty.controller, &mut self.remaining, |bytes| {
                 self.pty.parser.process(bytes);
+                if let Some(parser) = &mut update {
+                    parser.process(bytes);
+                }
             })?;
             drain(&mut self.errors, &mut self.remaining, |bytes| {
                 self.stderr.extend_from_slice(bytes);
@@ -326,7 +360,14 @@ impl Session<'_> {
             if fds[1].revents().contains(PollFlags::HUP) {
                 polled = 1;
             }
-            if ready == 0 && changed && next.reached(self.pty.parser.screen(), pid) {
+            let screen = self.pty.parser.screen();
+            if ready == 0
+                && changed
+                && next.reached(screen, pid)
+                && update.as_ref().is_none_or(|parser| {
+                    parser.screen().cursor_position() == screen.cursor_position()
+                })
+            {
                 return Ok(None);
             }
         }

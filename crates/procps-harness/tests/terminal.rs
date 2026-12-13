@@ -41,8 +41,8 @@ fn the_session_leader_supplies_a_controlling_terminal() -> Result<(), Box<dyn st
 [ -t 0 ] && [ -t 1 ] && [ ! -t 2 ] || exit 1
 echo "$TERM $LC_ALL $TZ $2" >&2
 exec 2>&-
-trap 'printf "\033[3;1Hresized"' WINCH
-printf '\033[?25l\033[7mPID\033[m\r\n%s test' "$2" >/dev/tty
+trap 'printf "\033[3;1Hresized\r"' WINCH
+printf '\033[?25l\033[7mPID\033[m\r\n%s test\r\n' "$2" >/dev/tty
 read -r line || read -r line || exit 2
 printf '\033[H\033[2J\033[?25hDone'
 exit 3
@@ -54,12 +54,12 @@ exit 3
         runner.run(&scenario)?,
         Outcome {
             status: 3,
-            stdout: "monitor 12x4 cursor 1,10 hidden\n\
+            stdout: "monitor 12x4 cursor 2,0 hidden\n\
                  |PID         | 0..3:inverse\n\
                  |{one} test  |\n\
                  |            |\n\
                  |            |\n\
-                 monitor 11x3 cursor 2,7 hidden\n\
+                 monitor 11x3 cursor 2,0 hidden\n\
                  |PID        | 0..3:inverse\n\
                  |{one} test |\n\
                  |resized    |\n\
@@ -75,27 +75,97 @@ exit 3
     Ok(())
 }
 
+fn link_tool(tools: &Path, name: &str) -> std::io::Result<()> {
+    let tool = env::split_paths(&env::var_os("PATH").expect("test PATH"))
+        .map(|directory| directory.join(name))
+        .find(|path| path.is_file())
+        .expect("test tool is in PATH");
+    symlink(tool, tools.join(name))
+}
+
+#[test]
+fn a_split_refresh_must_finish_before_the_next_input() -> Result<(), Box<dyn std::error::Error>> {
+    let tools = tempfile::tempdir()?;
+    link_tool(tools.path(), "stty")?;
+    link_tool(tools.path(), "sleep")?;
+    let path = tools.path().join("top");
+    std::fs::write(
+        &path,
+        r#"#!/bin/sh
+saved=$(stty -g) && stty -echo || exit 1
+printf '\033[?25lPID old\r\n%s test\r\n' "$2"
+read -r line || exit 2
+printf '\033['
+sleep 0.1 || exit 3
+printf 'HPID new'
+sleep 0.1 || exit 4
+printf '\033[2;7H\033[1mdone\033[m\r\n'
+read -r line || exit 5
+printf '\033[3;1H'
+read -r line || exit 6
+stty "$saved"
+"#,
+    )?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    let runner = Runner::new(tools.path(), env!("CARGO_BIN_EXE_procps-harness"));
+    let scenario = SESSION
+        .replace(
+            "{ resize = [3, 11] }",
+            r#"{ enter = "monitor" }, { enter = "monitor" }"#,
+        )
+        .parse()?;
+    assert_eq!(
+        runner.run(&scenario)?,
+        Outcome {
+            status: 0,
+            stdout: "monitor 12x4 cursor 2,0 hidden\n\
+                 |PID old     |\n\
+                 |{one} test  |\n\
+                 |            |\n\
+                 |            |\n\
+                 monitor 12x4 cursor 2,0 hidden\n\
+                 |PID new     |\n\
+                 |{one} done  | 6..10:bold\n\
+                 |            |\n\
+                 |            |\n\
+                 monitor 12x4 cursor 2,0 hidden\n\
+                 |PID new     |\n\
+                 |{one} done  | 6..10:bold\n\
+                 |            |\n\
+                 |            |\n\
+                 exit 12x4 cursor 2,0 hidden\n\
+                 |PID new     |\n\
+                 |{one} done  | 6..10:bold\n\
+                 |            |\n\
+                 |            |\n"
+                .to_owned(),
+            stderr: String::new(),
+            fixtures: [("one".to_owned(), FixtureEnd::Running)].into(),
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn a_command_must_restore_the_original_terminal_attributes()
 -> Result<(), Box<dyn std::error::Error>> {
     let tools = tempfile::tempdir()?;
-    let stty = env::split_paths(&env::var_os("PATH").expect("test PATH"))
-        .map(|directory| directory.join("stty"))
-        .find(|path| path.is_file())
-        .expect("stty is in PATH");
-    symlink(stty, tools.path().join("stty"))?;
+    link_tool(tools.path(), "stty")?;
     let path = tools.path().join("top");
     std::fs::write(
         &path,
         r#"#!/bin/sh
 stty -echo || exit 1
-printf 'PID\r\n%s test' "$2"
+printf '\033[?25lPID\r\n%s test' "$2"
 read -r line
 "#,
     )?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     let runner = Runner::new(tools.path(), env!("CARGO_BIN_EXE_procps-harness"));
-    let scenario = SESSION.replace("{ resize = [3, 11] }, ", "").parse()?;
+    let scenario = SESSION
+        .replace("rows = 4", "rows = 2")
+        .replace("{ resize = [3, 11] }, ", "")
+        .parse()?;
     assert_matches!(runner.run(&scenario), Err(Error::Session { message }) if message.ends_with("top did not restore the terminal attributes"));
     Ok(())
 }
