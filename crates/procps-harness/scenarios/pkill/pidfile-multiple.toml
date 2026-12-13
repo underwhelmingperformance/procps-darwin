@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "-F with repeated pids probes each selected process once"
+command = ["pkill", "-0", "-e", "-s", "0", "-F", "pids"]
+pidfile = "{a1}\n{a1}\n{b1}\n"
+
+[[fixture]]
+name = "a1"
+comm = "harness-alpha"
+
+[[fixture]]
+name = "b1"
+comm = "harness-beta"

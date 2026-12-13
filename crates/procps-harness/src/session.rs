@@ -180,6 +180,12 @@ fn lead() -> Result<Report, Error> {
 
     names.extend([(SESSION.to_owned(), session)]);
 
+    if let Some(contents) = &request.scenario.pidfile {
+        let path = request.home.join("pids");
+        std::fs::write(&path, contents.with_pids(&names)?)
+            .map_err(|source| Error::Io { path, source })?;
+    }
+
     let arguments = request
         .scenario
         .command

@@ -626,6 +626,7 @@ mod tests {
     /// start times in `rereads` in place of the snapshot's.
     #[derive(Default)]
     struct FakeSignaller {
+        checked: RefCell<Vec<Pid>>,
         sent: RefCell<Vec<(Pid, libc::c_int)>>,
         failures: Vec<(Pid, Failure)>,
         rereads: Vec<(Pid, Reread)>,
@@ -634,6 +635,7 @@ mod tests {
     impl Signaller for FakeSignaller {
         fn identity(&self, target: Target) -> Result<ProcessIdentity, darwin_proc::Error> {
             let pid = target.0;
+            self.checked.borrow_mut().push(pid);
             let reread = self
                 .rereads
                 .iter()
@@ -986,6 +988,105 @@ mod tests {
             )
         );
 
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::repeated(&[], "sleep killed (pid 10)\n'big cat' killed (pid 20)\n2\n", &[10, 20])]
+    #[case::inverse(&["--inverse"], "worker killed (pid 30)\n1\n", &[30])]
+    #[case::inverse_unknown(&["--inverse", "--env", "A"], "worker killed (pid 30)\n1\n", &[30])]
+    fn pkill_checks_each_selected_process_once_for_a_pid_file(
+        #[case] filters: &[&str],
+        #[case] stdout: &str,
+        #[case] expected: &[i32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"20\n+10\n20\n4294967326\n-1\n0\n")?;
+        let path = file.path().to_string_lossy();
+        let arguments = [&["pkill", "-ecQ", "-F", &path][..], filters].concat();
+        let source = Recording {
+            fixture: FixtureSource::new(
+                SystemTime::UNIX_EPOCH,
+                Duration::ZERO,
+                vec![
+                    process(10, "sleep"),
+                    process(20, "big cat"),
+                    process(30, "worker"),
+                ],
+            )?,
+            requests: RefCell::default(),
+        };
+        let signaller = FakeSignaller::default();
+        let mut stderr = Vec::new();
+        let result = run_tool(&source, &arguments, &signaller, &mut stderr)?;
+        let mut request = SnapshotRequest::default();
+        if filters.contains(&"--env") {
+            request = request.with(FieldGroup::Environment);
+        }
+        let checked: Vec<_> = expected.iter().copied().map(Pid::from).collect();
+        let sent: Vec<_> = checked.iter().map(|&pid| (pid, libc::SIGTERM)).collect();
+        assert_eq!(
+            (
+                result,
+                stderr,
+                source.requests.take(),
+                signaller.checked.take(),
+                signaller.sent.take()
+            ),
+            (
+                (stdout.to_owned(), ExitCode::SUCCESS),
+                vec![],
+                vec![request],
+                checked,
+                sent
+            )
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::invalid("10\n20x\n")]
+    #[case::overflow("10\n9223372036854775808\n")]
+    #[case::blank_first("\n10\n")]
+    fn an_invalid_pid_file_prevents_dispatch(
+        #[case] contents: &str,
+        #[values(Mode::Pgrep, Mode::Pkill)] mode: Mode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(contents.as_bytes())?;
+        let source = Recording {
+            fixture: FixtureSource::new(
+                SystemTime::UNIX_EPOCH,
+                Duration::ZERO,
+                vec![process(10, "sleep"), process(20, "cat")],
+            )?,
+            requests: RefCell::default(),
+        };
+        let signaller = FakeSignaller::default();
+        let mut stderr = Vec::new();
+        let name = mode.name();
+        let result = run_tool(
+            &source,
+            &[name, "--inverse", "-F", &file.path().to_string_lossy()],
+            &signaller,
+            &mut stderr,
+        )?;
+        assert_eq!(
+            (
+                result,
+                String::from_utf8(stderr)?,
+                source.requests.take(),
+                signaller.checked.take(),
+                signaller.sent.take()
+            ),
+            (
+                (String::new(), ExitCode::from(1)),
+                format!("{name}: pidfile not valid\nTry `{name} --help' for more information.\n"),
+                vec![],
+                vec![],
+                vec![]
+            )
+        );
         Ok(())
     }
 
