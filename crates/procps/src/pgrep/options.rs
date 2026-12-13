@@ -108,7 +108,7 @@ pub(super) struct Session(pub(super) Pid);
 pub(crate) struct Filters {
     /// `-G`: real group IDs.
     pub(super) real_groups: Option<Vec<Id<Gid>>>,
-    /// `-p`, or the pid from the pid file of `-F`: process IDs.
+    /// Process IDs from `-p` or the pid file of `-F`.
     pub(super) pids: Option<Vec<Id<Pid>>>,
     /// `-P`: parent process IDs.
     pub(super) parents: Option<Vec<Id<Pid>>>,
@@ -264,9 +264,9 @@ pub(crate) trait Inputs {
     /// first operand.
     fn posixly_correct(&self) -> bool;
 
-    /// The pid at the start of the pid file `path`, which must be locked by
-    /// another process if `lock` is set.
-    fn read_pidfile(&self, path: &Path, lock: bool) -> Result<i64, PgrepError>;
+    /// The pids in `path`. If `lock` is set, another process must have locked
+    /// the file.
+    fn read_pidfile(&self, path: &Path, lock: bool) -> Result<Vec<i64>, PgrepError>;
 
     /// The tool's own process group, which `-g 0` selects.
     fn process_group(&self) -> i64;
@@ -293,7 +293,7 @@ impl Inputs for LiveInputs {
         std::env::var_os("POSIXLY_CORRECT").is_some()
     }
 
-    fn read_pidfile(&self, path: &Path, lock: bool) -> Result<i64, PgrepError> {
+    fn read_pidfile(&self, path: &Path, lock: bool) -> Result<Vec<i64>, PgrepError> {
         pidfile::read(path, lock)
     }
 
@@ -524,7 +524,8 @@ impl<'a, I: Inputs> Replay<'a, I> {
                 return Err(PgrepError::PidfileAndPid);
             }
 
-            self.filters.pids = Some(vec![pid_id(self.inputs.read_pidfile(pidfile, self.lock)?)]);
+            let pids = self.inputs.read_pidfile(pidfile, self.lock)?;
+            self.filters.pids = Some(pids.into_iter().map(pid_id).collect());
             opened_pid_file = pidfile.as_os_str() != "-";
         }
 
@@ -970,12 +971,10 @@ mod tests {
         getopt::{self, Stop},
     };
 
-    /// Inputs with a fixed `POSIXLY_CORRECT`, a pid file that contains `pid`,
-    /// or is not valid if `pid` is `None`, and a locale that folds case as
-    /// `case_folding` does.
     struct FakeInputs {
         posixly_correct: bool,
-        pid: Option<i64>,
+        /// `None` means the pid file is invalid.
+        pids: Option<&'static [i64]>,
         case_folding: CaseFolding,
     }
 
@@ -984,8 +983,10 @@ mod tests {
             self.posixly_correct
         }
 
-        fn read_pidfile(&self, _path: &Path, _lock: bool) -> Result<i64, PgrepError> {
-            self.pid.ok_or(PgrepError::InvalidPidfile)
+        fn read_pidfile(&self, _path: &Path, _lock: bool) -> Result<Vec<i64>, PgrepError> {
+            self.pids
+                .map(<[i64]>::to_vec)
+                .ok_or(PgrepError::InvalidPidfile)
         }
 
         fn process_group(&self) -> i64 {
@@ -1074,7 +1075,7 @@ mod tests {
 
     const INPUTS: FakeInputs = FakeInputs {
         posixly_correct: false,
-        pid: Some(5),
+        pids: Some(&[5]),
         case_folding: CaseFolding::Ascii,
     };
 
@@ -1563,24 +1564,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::read(&["pgrep", "-F", "daemon.pid"], Some(5), Ok((Some(vec![5]), true)))]
-    #[case::standard_input(&["pgrep", "-F", "-"], Some(5), Ok((Some(vec![5]), false)))]
+    #[case::read(
+        &["pgrep", "-F", "daemon.pid"],
+        Some([5, i64::MAX, 5].as_slice()),
+        Ok((vec![Id::Value(Pid::from(5)), Id::OutOfRange(i64::MAX), Id::Value(Pid::from(5))], true))
+    )]
+    #[case::standard_input(&["pgrep", "-F", "-"], Some([5].as_slice()), Ok((vec![Id::Value(Pid::from(5))], false)))]
     #[case::before_later_checks(&["pgrep", "-F", "daemon.pid", "a", "b"], None, Err(message("pidfile not valid")))]
-    #[case::with_pid(&["pgrep", "-F", "daemon.pid", "-p", "1"], Some(5), Err(message("Cannot use pidfile and pid option together")))]
-    #[case::lock_without(&["pgrep", "-L", "x"], Some(5), Err(message("-L without -F makes no sense")))]
+    #[case::with_pid(&["pgrep", "-F", "daemon.pid", "-p", "1"], None, Err(message("Cannot use pidfile and pid option together")))]
+    #[case::lock_without(&["pgrep", "-L", "x"], None, Err(message("-L without -F makes no sense")))]
     fn the_pid_file_is_read_where_procps_ng_reads_it(
         #[case] arguments: &[&str],
-        #[case] pid: Option<i64>,
-        #[case] expected: Result<(Option<Vec<i64>>, bool), Failure>,
+        #[case] pids: Option<&'static [i64]>,
+        #[case] expected: Result<(Vec<Id<Pid>>, bool), Failure>,
     ) {
-        let inputs = FakeInputs {
-            posixly_correct: false,
-            pid,
-            case_folding: CaseFolding::Ascii,
-        };
+        let inputs = FakeInputs { pids, ..INPUTS };
         let expected = expected.map(|(pids, opened_pid_file)| Settings {
             filters: Filters {
-                pids: pids.map(|pids| pids.into_iter().map(super::pid_id).collect()),
+                pids: Some(pids),
                 ..Filters::default()
             },
             opened_pid_file,
@@ -1623,7 +1624,7 @@ mod tests {
     ) {
         let inputs = FakeInputs {
             posixly_correct,
-            pid: None,
+            pids: None,
             case_folding: CaseFolding::Ascii,
         };
         let expected = expected.map(|report| Settings {

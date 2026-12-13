@@ -8,11 +8,12 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Translated from procps-ng v4.0.7 src/pgrep.c.
+// Translated from procps-ng v4.0.7 src/pgrep.c, with the multi-pid reader
+// from procps-ng v4.0.8 src/pgrep.c.
 
 use std::{
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     os::fd::{AsFd, BorrowedFd},
     path::Path,
 };
@@ -28,14 +29,13 @@ use crate::{
     pgrep::PgrepError,
 };
 
-/// The longest line that procps-ng reads from a pid file: its buffer has 256
-/// bytes, and `fgets` keeps one for the terminating NUL.
-const LINE_LENGTH: u64 = 255;
+/// `fgets` reserves one of the 256 bytes for the terminating NUL. A longer
+/// line spans several records.
+const RECORD_LENGTH: u64 = 255;
 
-/// Reads the pid at the start of the pid file `path`, where `-` is standard
-/// input, as procps-ng's `read_pidfile` does. With `lock`, another process
-/// must have locked the file.
-pub(crate) fn read(path: &Path, lock: bool) -> Result<i64, PgrepError> {
+/// Reads the pids from `path`, where `-` is standard input, as procps-ng's
+/// `read_pidfile` does. With `lock`, another process must have locked the file.
+pub(crate) fn read(path: &Path, lock: bool) -> Result<Vec<i64>, PgrepError> {
     if path.as_os_str() == "-" {
         let stdin = io::stdin();
 
@@ -135,38 +135,46 @@ fn descriptor(path: &Path) -> Option<DescriptorName> {
     None
 }
 
-fn read_from(fd: BorrowedFd<'_>, reader: impl BufRead, lock: bool) -> Result<i64, PgrepError> {
+fn read_from(
+    fd: BorrowedFd<'_>,
+    mut reader: impl BufRead,
+    lock: bool,
+) -> Result<Vec<i64>, PgrepError> {
     if lock {
         check_lock(fd).map_err(|errno| PgrepError::UnlockedPidfile(errno.map(Into::into)))?;
     }
 
-    let mut line = Vec::new();
-
-    if reader
-        .take(LINE_LENGTH)
-        .read_until(b'\n', &mut line)
-        .is_err()
+    let mut pids = Vec::new();
+    let mut record = Vec::new();
+    while reader
+        .by_ref()
+        .take(RECORD_LENGTH)
+        .read_until(b'\n', &mut record)
+        .map_err(|_| PgrepError::InvalidPidfile)?
+        != 0
     {
-        return Err(PgrepError::InvalidPidfile);
+        let number = strtol(&record, Base::Decimal);
+        // With no digits, `strtol` leaves the end pointer at the first byte.
+        // A leading space or NUL then ends the list, but junk invalidates it.
+        let end = number.map_or(0, |number| number.length);
+        let ends_well = matches!(
+            record.get(end),
+            None | Some(0 | b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+        );
+        if !ends_well || number.is_some_and(|number| number.overflowed) {
+            return Err(PgrepError::InvalidPidfile);
+        }
+        let Some(number) = number else {
+            break;
+        };
+        pids.push(number.value);
+        record.clear();
     }
 
-    // `fgets` gives a C string, which ends at the first NUL.
-    if let Some(nul) = line.iter().position(|&byte| byte == 0) {
-        line.truncate(nul);
-    }
-
-    let Some(number) = strtol(&line, Base::Decimal) else {
-        return Err(PgrepError::InvalidPidfile);
-    };
-    let ends_well = line
-        .get(number.length)
-        .is_none_or(|&byte| matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'));
-
-    if number.overflowed || !ends_well {
+    if pids.is_empty() {
         return Err(PgrepError::InvalidPidfile);
     }
-
-    Ok(number.value)
+    Ok(pids)
 }
 
 /// Checks that another process has locked the file that `fd` refers to, as
@@ -209,7 +217,7 @@ fn check_lock(fd: BorrowedFd<'_>) -> Result<(), Option<Errno>> {
 mod tests {
     use std::{
         fs::File,
-        io::{BufReader, Write},
+        io::{BufReader, Read, Write},
         os::fd::AsFd,
     };
 
@@ -223,25 +231,39 @@ mod tests {
     use crate::pgrep::PgrepError;
 
     #[rstest]
-    #[case::newline("123\n", Ok(123))]
-    #[case::end_of_file("123", Ok(123))]
-    #[case::space_after(" 42 daemon\n", Ok(42))]
-    #[case::tab_after("42\t", Ok(42))]
-    #[case::vertical_tab_after("42\x0b", Ok(42))]
-    #[case::form_feed_after("42\x0c", Ok(42))]
-    #[case::carriage_return_after("42\r", Ok(42))]
-    #[case::form_feed_before("\x0c42\n", Ok(42))]
-    #[case::second_line("7\n8\n", Ok(7))]
+    #[case::newline("123\n", Ok(vec![123]))]
+    #[case::end_of_file("123", Ok(vec![123]))]
+    #[case::space_after(" 42 daemon\n", Ok(vec![42]))]
+    #[case::tab_after("42\t", Ok(vec![42]))]
+    #[case::vertical_tab_after("42\x0b", Ok(vec![42]))]
+    #[case::form_feed_after("42\x0c", Ok(vec![42]))]
+    #[case::carriage_return_after("42\r", Ok(vec![42]))]
+    #[case::form_feed_before("\x0c42\n", Ok(vec![42]))]
+    #[case::several_lines("7\n8\n7", Ok(vec![7, 8, 7]))]
+    #[case::one_number_per_record("7 8\n9\n", Ok(vec![7, 9]))]
+    #[case::signs(" -7\n+8\n-0", Ok(vec![-7, 8, 0]))]
+    #[case::limits("-9223372036854775808\n9223372036854775807", Ok(vec![i64::MIN, i64::MAX]))]
+    #[case::underflow("7\n-9223372036854775809", Err("pidfile not valid"))]
+    #[case::blank_first("\n7\n", Err("pidfile not valid"))]
+    #[case::blank_later("7\n\n8\n", Ok(vec![7]))]
+    #[case::spaces_only("7\n \t\n8\n", Ok(vec![7]))]
+    #[case::space_before_junk("7\n x\n8\n", Ok(vec![7]))]
+    #[case::sign_only("7\n-\n8\n", Err("pidfile not valid"))]
+    #[case::invalid_later("7\nx\n8\n", Err("pidfile not valid"))]
     #[case::letters_after("12x\n", Err("pidfile not valid"))]
     #[case::not_a_number("x\n", Err("pidfile not valid"))]
     #[case::empty("", Err("pidfile not valid"))]
     #[case::too_large("99999999999999999999\n", Err("pidfile not valid"))]
-    #[case::cut_at_a_nul("4\x005\n", Ok(4))]
-    #[case::pid_within_the_line(format!("{}7\n", " ".repeat(254)), Ok(7))]
+    #[case::cut_at_a_nul("4\x005\n6", Ok(vec![4, 6]))]
+    #[case::initial_nul("4\n\x005\n6", Ok(vec![4]))]
+    #[case::newline_fits(format!("{}7\n8", " ".repeat(253)), Ok(vec![7, 8]))]
+    #[case::newline_starts_next_record(format!("{}7\n8", " ".repeat(254)), Ok(vec![7]))]
+    #[case::digits_split(format!("{}78\n", " ".repeat(254)), Ok(vec![7, 8]))]
+    #[case::invalid_continuation(format!("{}7x\n", " ".repeat(254)), Err("pidfile not valid"))]
     #[case::pid_beyond_the_line(format!("{}7\n", " ".repeat(255)), Err("pidfile not valid"))]
-    fn a_pid_file_starts_with_a_pid(
+    fn read_pidfile_follows_fgets_and_strtol(
         #[case] contents: String,
-        #[case] expected: Result<i64, &str>,
+        #[case] expected: Result<Vec<i64>, &str>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("daemon.pid");
@@ -307,7 +329,7 @@ mod tests {
     fn a_lock_is_required_only_with_lock() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("daemon.pid");
-        File::create(&path)?.write_all(b"5\n")?;
+        File::create(&path)?.write_all(b"5\n6\n")?;
 
         let unlocked_without_lock = read(&path, false).map_err(|error| error.to_string());
         let unlocked = read(&path, true).map_err(|error| error.to_string());
@@ -319,9 +341,9 @@ mod tests {
         assert_eq!(
             (unlocked_without_lock, unlocked, locked),
             (
-                Ok(5),
+                Ok(vec![5, 6]),
                 Err("Locking check for pidfile failed: Success".to_owned()),
-                Ok(5)
+                Ok(vec![5, 6])
             )
         );
 
@@ -340,6 +362,18 @@ mod tests {
             Err("Locking check for pidfile failed: Success".to_owned())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_error_discards_earlier_pids() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let write_only = File::create(directory.path().join("daemon.pid"))?;
+        let reader = b"5\n6".as_slice().chain(BufReader::new(&write_only));
+        assert_matches!(
+            read_from(write_only.as_fd(), reader, false),
+            Err(PgrepError::InvalidPidfile)
+        );
         Ok(())
     }
 

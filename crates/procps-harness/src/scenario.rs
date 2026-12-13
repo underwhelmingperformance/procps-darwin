@@ -135,6 +135,7 @@ pub struct Scenario {
     description: String,
     pending: bool,
     pub(crate) command: Vec<Argument>,
+    pub(crate) pidfile: Option<Argument>,
     pub(crate) fixtures: Vec<FixtureSpec>,
     fixture_tree: bool,
     /// Variables for the command's environment. The session leader adds them
@@ -200,6 +201,8 @@ pub(crate) struct ScenarioDocument {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pending: bool,
     command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pidfile: Option<String>,
     #[serde(default, rename = "fixture", skip_serializing_if = "Vec::is_empty")]
     fixtures: Vec<FixtureSpec>,
     #[serde(
@@ -346,30 +349,28 @@ impl TryFrom<ScenarioDocument> for Scenario {
             }
         }
 
+        let checked = |text: &String| {
+            let argument: Argument = text.parse()?;
+            if let Some(name) = argument.pids().find(|name| !names.contains(name)) {
+                return Err(ScenarioError::UnknownPid {
+                    argument: text.clone(),
+                    name: name.to_owned(),
+                });
+            }
+            Ok(argument)
+        };
         let command = document
             .command
             .iter()
-            .map(|text| {
-                let argument: Argument = text.parse()?;
-                let unknown = argument
-                    .pids()
-                    .find(|name| !names.contains(name))
-                    .map(str::to_owned);
-
-                match unknown {
-                    Some(name) => Err(ScenarioError::UnknownPid {
-                        argument: text.clone(),
-                        name,
-                    }),
-                    None => Ok(argument),
-                }
-            })
+            .map(checked)
             .collect::<Result<_, _>>()?;
+        let pidfile = document.pidfile.as_ref().map(checked).transpose()?;
 
         Ok(Self {
             description: document.description,
             pending: document.pending,
             command,
+            pidfile,
             fixtures: document.fixtures,
             fixture_tree: document.fixture_tree,
             environment: document.environment,
@@ -384,6 +385,7 @@ impl From<Scenario> for ScenarioDocument {
             description: scenario.description,
             pending: scenario.pending,
             command: scenario.command.iter().map(ToString::to_string).collect(),
+            pidfile: scenario.pidfile.as_ref().map(ToString::to_string),
             fixtures: scenario.fixtures,
             fixture_tree: scenario.fixture_tree,
             environment: scenario.environment,
@@ -668,6 +670,7 @@ comm = "harness-beta"
                 .map(str::parse)
                 .collect::<Result<_, _>>()?,
             fixture_tree: false,
+            pidfile: None,
             fixtures: vec![
                 FixtureSpec {
                     name: "a1".to_owned(),

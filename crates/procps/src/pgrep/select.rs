@@ -739,6 +739,24 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::in_snapshot_order(&[], &[200, 201, 300])]
+    #[case::pattern(&["-x", "sleep"], &[200, 201])]
+    #[case::newest(&["-n"], &[201])]
+    #[case::real_user(&["-U501"], &[200, 201])]
+    #[case::threads_of_listed_processes(&["-w"], &[2000, 2001, 2002, 2010, 3000, 3001])]
+    fn a_pid_file_filters_processes_like_a_pid_list(
+        #[case] filters: &[&str],
+        #[case] expected: &[u64],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "300\n201\n200\n201\n100\n0\n601\n\n202\n")?;
+        let path = file.path().to_string_lossy();
+        let arguments = [&["pgrep", "-F", &path][..], filters].concat();
+        assert_eq!(selected_tasks(&arguments)?, expected);
+        Ok(())
+    }
+
     #[test]
     fn ignore_ancestors_leaves_out_the_tool_s_ancestors() -> Result<(), Box<dyn std::error::Error>>
     {
