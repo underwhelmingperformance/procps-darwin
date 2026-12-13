@@ -35,27 +35,12 @@ fn notify(event: TerminalEvent) -> TerminalSignal {
     TerminalSignal::Notify(event)
 }
 
-fn responses() -> [(i32, TerminalSignal); 8] {
-    [
-        (libc::SIGWINCH, notify(TerminalEvent::Resize)),
-        (libc::SIGCONT, notify(TerminalEvent::Continue)),
-        (libc::SIGTSTP, notify(TerminalEvent::Suspend)),
-        (libc::SIGTTIN, notify(TerminalEvent::Suspend)),
-        (libc::SIGTTOU, notify(TerminalEvent::Suspend)),
-        (libc::SIGHUP, notify(TerminalEvent::Quit)),
-        (
-            libc::SIGTERM,
-            TerminalSignal::Default {
-                message: b"fatal\n".to_vec(),
-            },
-        ),
-        (
-            libc::SIGURG,
-            TerminalSignal::Default {
-                message: b"ignored\n".to_vec(),
-            },
-        ),
-    ]
+fn hangup_disposition() -> Result<(bool, bool)> {
+    let info = Pid::current().info()?;
+    Ok((
+        info.ignored_signals.contains(libc::SIGHUP),
+        info.caught_signals.contains(libc::SIGHUP),
+    ))
 }
 
 fn check_events(guard: &mut TerminalGuard) -> Result<()> {
@@ -104,6 +89,43 @@ fn failed_first_enter() -> Result<()> {
     fail_enter(&mut guard)
 }
 
+fn install() -> Result<(TerminalGuard, (bool, bool))> {
+    let responses = [
+        (libc::SIGWINCH, notify(TerminalEvent::Resize)),
+        (libc::SIGCONT, notify(TerminalEvent::Continue)),
+        (libc::SIGTSTP, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTIN, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTOU, notify(TerminalEvent::Suspend)),
+        (libc::SIGHUP, notify(TerminalEvent::Quit)),
+        (
+            libc::SIGTERM,
+            TerminalSignal::Default {
+                message: b"fatal\n".to_vec(),
+            },
+        ),
+        (
+            libc::SIGURG,
+            TerminalSignal::Default {
+                message: b"ignored\n".to_vec(),
+            },
+        ),
+    ];
+    for &(signal, _) in &responses {
+        darwin_proc::unblock_signal(signal)?;
+    }
+    assert_matches!(
+        TerminalGuard::install([(libc::SIGKILL, notify(TerminalEvent::Quit))], vec![]).map(drop),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL)
+    );
+    darwin_proc::ignore_signal(libc::SIGHUP)?;
+    let previous = hangup_disposition()?;
+    assert_eq!(previous, (true, false));
+    let guard = TerminalGuard::install(responses, b"reset".to_vec())?;
+    assert_eq!(hangup_disposition()?, (false, true));
+    assert_matches!(TerminalGuard::install([], vec![]).map(drop), Err(error) if error.raw_os_error() == Some(libc::EBUSY));
+    Ok((guard, previous))
+}
+
 #[test]
 #[ignore = "the parent supplies a private pseudo-terminal"]
 fn child() -> Result<()> {
@@ -116,16 +138,7 @@ fn child() -> Result<()> {
         return failed_first_enter();
     }
     let saved = tcgetattr(io::stdin())?;
-    let responses = responses();
-    for &(signal, _) in &responses {
-        darwin_proc::unblock_signal(signal)?;
-    }
-    assert_matches!(
-        TerminalGuard::install([(libc::SIGKILL, notify(TerminalEvent::Quit))], vec![]).map(drop),
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL)
-    );
-    let mut guard = TerminalGuard::install(responses, b"reset".to_vec())?;
-    assert_matches!(TerminalGuard::install([], vec![]).map(drop), Err(error) if error.raw_os_error() == Some(libc::EBUSY));
+    let (mut guard, previous) = install()?;
     // Termios has no Eq; Debug includes all the flags, control bytes and
     // speeds.
     assert_eq!(
@@ -169,7 +182,15 @@ fn child() -> Result<()> {
                 format!("{expected:?}")
             );
             drop(guard);
+            assert_eq!(hangup_disposition()?, previous);
             drop(TerminalGuard::install([], vec![])?);
+            // Darwin may still be about to invoke the old SIGHUP handler.
+            let replacement = [(libc::SIGHUP, notify(TerminalEvent::Resize))];
+            assert_matches!(
+                TerminalGuard::install(replacement, vec![]).map(drop),
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY)
+            );
+            assert_eq!(hangup_disposition()?, previous);
         }
         "reentry" => fail_enter(&mut guard)?,
         "restore" => {
@@ -182,10 +203,14 @@ fn child() -> Result<()> {
             drop(guard);
             dup2_stdout(stdout)?;
         }
-        "fatal" | "ignored" | "queued" | "full" => {
-            if case == "queued" {
-                // Nobody reads the controller. A draining restore will hang.
+        "fatal" | "ignored" | "queued" | "resume" | "full" => {
+            if matches!(case.as_str(), "queued" | "resume") {
+                // Nobody reads the controller. Neither emergency restore
+                // nor a mode change that defers it can wait for output.
                 assert_eq!(rustix::io::write(io::stdin(), b"x")?, 1);
+                if case == "resume" {
+                    guard.enter()?;
+                }
             } else if case == "full" {
                 // Redirect only after libtest has printed its own output.
                 dup2_stdout(io::stderr())?;
@@ -227,6 +252,7 @@ fn full_pipe() -> Result<(io::PipeReader, io::PipeWriter, OFlags)> {
 #[case::failed_enter("failed", Some(0), None, b"")]
 #[case::failed_reentry("reentry", Some(0), None, b"")]
 #[case::undrained_terminal("queued", None, Some(libc::SIGTERM), b"fatal\n")]
+#[case::undrained_reentry("resume", None, Some(libc::SIGTERM), b"fatal\n")]
 #[case::full_pipe("full", None, Some(libc::SIGTERM), b"")]
 #[case::drop_full_pipe("drop", Some(0), None, b"")]
 #[case::restore_queued("restore", Some(0), None, b"")]
