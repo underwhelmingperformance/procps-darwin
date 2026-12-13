@@ -306,8 +306,8 @@ impl Input {
         self.history.retain(|saved| *saved != line);
         self.history.insert(0, line);
         self.history.truncate(50);
-        if let Some(seconds) = seconds.filter(|value| *value >= 0.0) {
-            self.delay = delay(seconds);
+        if let Some(interval) = seconds.and_then(delay) {
+            self.delay = interval;
             Action::Refresh
         } else {
             self.message("Unacceptable floating point", now)
@@ -639,6 +639,7 @@ mod tests {
     #[case::negative(b"-1\n")]
     #[case::invalid(b"q\n")]
     #[case::overflow(b"2147483647\n")]
+    #[case::large_exponent(b"1e30\n")]
     #[case::trailing_space(b"1 \n")]
     #[case::non_finite(b"nan\n")]
     fn invalid_edits_leave_the_delay_unchanged(#[case] keys: &[u8]) {
