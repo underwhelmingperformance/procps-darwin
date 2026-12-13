@@ -52,7 +52,7 @@ use crate::{
 ///     (String::from_utf8(stdout)?, status),
 ///     (
 ///         format!(
-///             "pgrep from procps-darwin {} (procps-ng 4.0.7)\n",
+///             "pgrep from procps-darwin {} (procps-ng 4.0.8)\n",
 ///             env!("CARGO_PKG_VERSION")
 ///         ),
 ///         ExitCode::SUCCESS

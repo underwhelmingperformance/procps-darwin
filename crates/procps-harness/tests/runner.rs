@@ -570,7 +570,7 @@ fn pgrep_reporting(version: &str) -> std::io::Result<(tempfile::TempDir, Runner)
 
 #[test]
 fn the_reference_release_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
-    let (_directory, runner) = pgrep_reporting("pgrep from procps-ng 4.0.7")?;
+    let (_directory, runner) = pgrep_reporting("pgrep from procps-ng 4.0.8")?;
 
     assert_matches!(runner.require_reference(), Ok(()));
 
@@ -579,11 +579,11 @@ fn the_reference_release_is_accepted() -> Result<(), Box<dyn std::error::Error>>
 
 #[test]
 fn another_release_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let (_directory, runner) = pgrep_reporting("pgrep from procps-ng 4.0.6")?;
+    let (_directory, runner) = pgrep_reporting("pgrep from procps-ng 4.0.7")?;
 
     assert_matches!(
         runner.require_reference(),
-        Err(Error::WrongReference { found, .. }) if found == "pgrep from procps-ng 4.0.6"
+        Err(Error::WrongReference { found, .. }) if found == "pgrep from procps-ng 4.0.7"
     );
 
     Ok(())

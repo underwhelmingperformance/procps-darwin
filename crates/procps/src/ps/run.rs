@@ -204,7 +204,7 @@ mod tests {
         let expected = format!(
             "BSD j    OL_j\nBSD l    OL_l\nBSD s    OL_s\nBSD u    OL_u\nBSD v    OL_v\n\
              SysV -f  (none)\nSysV -fl (none)\nSysV -j  (none)\nSysV -l  (none)\n\n\
-             procps-darwin version {} (procps-ng 4.0.7)\n\n\
+             procps-darwin version {} (procps-ng 4.0.8)\n\n\
              header_gap=-1 lines_to_next_header=1\nscreen_cols=131072 screen_rows=24\n\n\
              personality=0x00000000 (from \"unknown\")\n{identity} page_size=16384\n\
              sizeof(proc_t)=8 sizeof(long)=8 sizeof(long)=8\narchdefs:\n",

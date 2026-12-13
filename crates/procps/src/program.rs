@@ -8,7 +8,7 @@ use std::{
 };
 
 /// The version of procps-ng that the tools reproduce.
-pub(crate) const PROCPS_NG_VERSION: &str = "4.0.7";
+pub(crate) const PROCPS_NG_VERSION: &str = "4.0.8";
 
 /// The line that a tool run as `program` prints for `-V`. It contains this
 /// project's name, so that the output does not claim to be procps-ng.

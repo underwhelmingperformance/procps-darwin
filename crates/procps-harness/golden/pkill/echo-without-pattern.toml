@@ -1,8 +1,8 @@
 status = 0
 stdout = """
- killed (pid {session})
- killed (pid {a1})
- killed (pid {b1})
+session-leader killed (pid {session})
+harness-alpha killed (pid {a1})
+harness-beta killed (pid {b1})
 """
 stderr = ""
 

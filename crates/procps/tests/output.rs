@@ -326,7 +326,7 @@ fn ps_reports_a_signal_that_its_handler_catches() -> Result<(), Box<dyn std::err
             None,
             Some(libc::SIGXFSZ),
             format!(
-                "Signal 25 (XFSZ) caught by ps (4.0.7).\n{tool}:src/ps/display.c:75: please report this bug\n"
+                "Signal 25 (XFSZ) caught by ps (4.0.8).\n{tool}:src/ps/display.c:75: please report this bug\n"
             )
         )
     );

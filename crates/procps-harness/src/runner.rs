@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// The procps-ng release that the golden files come from.
-const REFERENCE_VERSION: &str = "4.0.7";
+const REFERENCE_VERSION: &str = "4.0.8";
 
 /// What the thread that waits for the session leader, or an [`Expiry`], sends
 /// to the runner.
@@ -350,7 +350,7 @@ impl Runner {
     /// ```no_run
     /// use procps_harness::Runner;
     ///
-    /// let runner = Runner::new("/nix/store/...-procps-4.0.7/bin", "procps-harness");
+    /// let runner = Runner::new("/nix/store/...-procps-4.0.8/bin", "procps-harness");
     /// runner.require_reference()?;
     /// # Ok::<(), procps_harness::Error>(())
     /// ```
@@ -395,7 +395,7 @@ impl Runner {
     ///
     /// use procps_harness::{Runner, ScenarioFile};
     ///
-    /// let runner = Runner::new("/nix/store/...-procps-4.0.7/bin", "procps-harness");
+    /// let runner = Runner::new("/nix/store/...-procps-4.0.8/bin", "procps-harness");
     /// let scenarios = ScenarioFile::discover(Path::new("scenarios"))?;
     ///
     /// let generation = runner.generate(&scenarios, Path::new("golden"))?;

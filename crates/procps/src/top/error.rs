@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated in part from procps-ng v4.0.7 src/top/top_nls.c.
+// The library diagnostics include __LINE__ from procps-ng v4.0.8 src/top/top.c.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -156,14 +157,14 @@ impl TopError {
             // call, which differs for the processor statistics.
             Self::Source(error @ SourceError::System(_)) => line(
                 format!(
-                    "library failed cpu statistics, at 2759: {}",
+                    "library failed cpu statistics, at 2763: {}",
                     describe(error)
                 )
                 .as_bytes(),
             ),
             Self::Source(error) => line(
                 format!(
-                    "library failed pids statistics, at 2859: {}",
+                    "library failed pids statistics, at 2852: {}",
                     describe(error)
                 )
                 .as_bytes(),
@@ -230,9 +231,16 @@ mod tests {
         TopError::Usage(UsageError::Alone(OsString::from("-A"))),
         &b"top: option '-A' must be used alone\n"[..]
     )]
+    #[case::system(
+        TopError::Source(SourceError::System(darwin_proc::Error::Mach {
+            call: darwin_proc::Call::Processors,
+            code: 5,
+        })),
+        &b"top: library failed cpu statistics, at 2763: cannot read system statistics: host_processor_info PROCESSOR_CPU_LOAD_INFO: Mach error 5\n"[..]
+    )]
     #[case::source(
         TopError::Source(SourceError::TimedOut),
-        &b"top: library failed pids statistics, at 2859: the snapshot reached its time limit\n"[..]
+        &b"top: library failed pids statistics, at 2852: the snapshot reached its time limit\n"[..]
     )]
     #[case::write(
         TopError::Write(WriteFailure::Stdout(None)),

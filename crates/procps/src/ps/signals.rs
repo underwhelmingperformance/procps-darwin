@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn ps_responds_to_signals_as_procps_ng_does() {
         let caught =
-            |number: i32, name: &str| format!("Signal {number} ({name}) caught by ps (4.0.7).\n");
+            |number: i32, name: &str| format!("Signal {number} ({name}) caught by ps (4.0.8).\n");
         let bug = "/bin/ps:src/ps/display.c:75: please report this bug\n";
         let exit = |message: String, status| SignalResponse::Exit {
             message: message.into_bytes(),
