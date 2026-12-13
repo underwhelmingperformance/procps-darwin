@@ -65,6 +65,7 @@ fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
 #[derive(Default)]
 struct Display {
     terminal_log_writes: u64,
+    overlay_visible: bool,
     lines: Vec<Line>,
     message: usize,
     has_tasks: bool,
@@ -175,6 +176,7 @@ impl<'a> Monitor<'a> {
             self.display.terminal_log_writes = writes;
         }
         let view = self.input.view(self.screen.columns);
+        self.display.overlay_visible = !matches!(view, View::Monitor);
         if let View::Help { lines } = view {
             let row = lines.len().saturating_sub(1);
             let column = lines.last().map_or(0, |line| line.as_bytes().len());
@@ -199,6 +201,9 @@ impl<'a> Monitor<'a> {
                 self.paint(stdout)?;
             }
             Action::Refresh => {
+                if self.display.overlay_visible {
+                    self.paint(stdout)?;
+                }
                 if self.processors.is_some() && self.count != 0 {
                     self.due = Some(Instant::now());
                 }
@@ -250,6 +255,9 @@ impl<'a> Monitor<'a> {
             return Ok(false);
         };
         if !matches!(self.input.view(self.screen.columns), View::Monitor) {
+            if self.display.terminal_log_writes != crate::observability::terminal_log_writes() {
+                self.paint(stdout)?;
+            }
             return Ok(false);
         }
         if generation != self.generation {
@@ -460,6 +468,66 @@ mod tests {
         assert_eq!(std::mem::take(&mut output), b"clear<1,0>PID<2,0>");
         monitor.paint(&mut output)?;
         assert_eq!(output, b"<2,0>");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::return_to_monitor(false)]
+    #[case::warning_over_help(true)]
+    fn help_during_collection(#[case] warning: bool) -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        system.variables.insert("TERM", "dumb");
+        let caps = terminfo::load(&system, &|_, _| Some(terminfo::tests::legacy(&[0, 1])))
+            .expect("test terminal");
+        let invocation = Invocation {
+            program: "top".as_ref(),
+            euid: 501,
+            egid: 20,
+            charset: Charset::Utf8,
+            calendar: CalendarTime::utc,
+            system: &system,
+        };
+        let options = Options {
+            delay: Duration::MAX,
+            ..Options::default()
+        };
+        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
+        let mut output = Vec::new();
+        let timeout = Duration::from_secs(3);
+        monitor.count = 1;
+        monitor.processors = Some(1);
+        monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
+        monitor.paint(&mut output)?;
+        let cached = std::mem::take(&mut output);
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(timeout)?;
+
+        let help = monitor.input.feed(b"h", Instant::now(), true, 80);
+        monitor.action(help, &mut output)?;
+        let page = std::mem::take(&mut output);
+        assert_ne!(page, cached);
+        if warning {
+            monitor.display.terminal_log_writes =
+                crate::observability::terminal_log_writes().wrapping_sub(1);
+            resume.send(())?;
+            let limit = Timespec::try_from(timeout)?;
+            assert_eq!(
+                poll(&mut [PollFd::new(&worker, PollFlags::IN)], Some(&limit))?,
+                1
+            );
+            assert!(!monitor.complete(&mut worker, &mut output)?);
+            assert_eq!((output, monitor.count, monitor.due), (page, 1, None));
+            return Ok(());
+        }
+
+        let quit = monitor.input.feed(b"q", Instant::now(), true, 80);
+        assert!(!monitor.action(quit, &mut output)?);
+        resume.send(())?;
+        assert_eq!(
+            (output, monitor.count, monitor.due.is_some()),
+            (cached, 1, true)
+        );
         Ok(())
     }
 
