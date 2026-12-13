@@ -149,6 +149,20 @@ stty "$saved"
 }
 
 #[test]
+fn a_missing_command_is_not_a_missed_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let tools = tempfile::tempdir()?;
+    let runner = Runner::new(tools.path(), env!("CARGO_BIN_EXE_procps-harness"));
+    let scenario = SESSION.parse()?;
+    assert_matches!(runner.run(&scenario), Err(Error::Session { .. }));
+
+    let path = tools.path().join("top");
+    std::fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    assert_matches!(runner.run(&scenario), Err(Error::PtyRun { message }) if message.starts_with("waiting for monitor:"));
+    Ok(())
+}
+
+#[test]
 fn a_command_must_restore_the_original_terminal_attributes()
 -> Result<(), Box<dyn std::error::Error>> {
     let tools = tempfile::tempdir()?;
@@ -168,7 +182,7 @@ read -r line
         .replace("rows = 4", "rows = 2")
         .replace("{ resize = [3, 11] }, ", "")
         .parse()?;
-    assert_matches!(runner.run(&scenario), Err(Error::Session { message }) if message.ends_with("top did not restore the terminal attributes"));
+    assert_matches!(runner.run(&scenario), Err(Error::PtyRun { message }) if message == "top did not restore the terminal attributes");
     Ok(())
 }
 

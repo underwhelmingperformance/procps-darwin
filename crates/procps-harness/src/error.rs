@@ -129,6 +129,13 @@ pub enum Error {
         /// The stream.
         stream: Stream,
     },
+    /// The command missed a checkpoint, exceeded the output limit or left
+    /// the terminal attributes changed.
+    #[error("the command failed a terminal check: {message}")]
+    PtyRun {
+        /// What the terminal script observed.
+        message: String,
+    },
     /// The processes that advance the pid counter failed.
     #[error("cannot start processes to advance the pid counter: {0}")]
     SkipPids(ExitStatus),

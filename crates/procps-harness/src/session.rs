@@ -18,7 +18,7 @@ use crate::{
     pids::{MASKED_PIDS, PidNames},
     scenario::{COMMAND, SESSION},
     spawn::SpawnAlone,
-    terminal::Pty,
+    terminal::{Pty, RunError},
 };
 
 /// The argument that makes a host binary run as a session leader.
@@ -78,6 +78,9 @@ pub(crate) enum Failure {
     NotUtf8 {
         stream: Stream,
     },
+    PtyRun {
+        message: String,
+    },
     UnknownFixture {
         argument: String,
         name: String,
@@ -101,6 +104,7 @@ impl From<Error> for Failure {
             },
             Error::FixtureExited { name, status } => Self::FixtureExited { name, status },
             Error::NotUtf8 { stream } => Self::NotUtf8 { stream },
+            Error::PtyRun { message } => Self::PtyRun { message },
             Error::UnknownFixture { argument, name } => Self::UnknownFixture { argument, name },
             error => Self::Other {
                 message: error.to_string(),
@@ -123,6 +127,7 @@ impl From<Failure> for Error {
             },
             Failure::FixtureExited { name, status } => Self::FixtureExited { name, status },
             Failure::NotUtf8 { stream } => Self::NotUtf8 { stream },
+            Failure::PtyRun { message } => Self::PtyRun { message },
             Failure::UnknownFixture { argument, name } => Self::UnknownFixture { argument, name },
             Failure::Other { message } => Self::Session { message },
         }
@@ -228,7 +233,10 @@ fn lead() -> Result<Report, Error> {
         pty = Pty::open(script).map_err(io_error)?;
         let pid = arguments.last().expect("validated terminal selection");
         pty.run(&mut command, script, &request.scenario.mask, pid)
-            .map_err(io_error)?
+            .map_err(|error| match error {
+                RunError::Check(message) => Error::PtyRun { message },
+                RunError::Io(source) => io_error(source),
+            })?
     } else {
         let child = command
             .stdin(Stdio::null())
