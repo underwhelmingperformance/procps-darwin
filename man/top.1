@@ -2,7 +2,7 @@
 .\"
 .\" SPDX-License-Identifier: GPL-3.0-or-later
 .\"
-.\" Original description of procps-darwin's batch implementation.
+.\" Original description of procps-darwin's implementation.
 .\" Interface reference: procps-ng v4.0.8 man/top.1 (Jim Warner, 2002-2026).
 .\" Its notice does not specify a GPL version. No upstream text is copied.
 .Dd December 13, 2026
@@ -11,13 +11,13 @@
 .Sh NAME
 .Nm top ,
 .Nm top-ng
-.Nd sample macOS process and system activity in procps-ng batch format
+.Nd monitor macOS process and system activity
 .Sh SYNOPSIS
 .Nm top
-.Fl b
+.Op Fl b
 .Op Ar option ...
 .Nm top-ng
-.Fl b
+.Op Fl b
 .Op Ar option ...
 .Nm top
 .Fl h | O | V
@@ -27,16 +27,13 @@
 .Nm top
 writes successive reports, called frames, to standard output.
 Each frame contains system statistics, task counts and a table of tasks.
-.Sy Only batch mode is available.
+By default the monitor displays one window and reads commands from the
+terminal on standard input.
 Use
+.Fl b
+for scripts and
 .Fl b Fl n Cm 1
 for a single report.
-Without
-.Fl b ,
-only help, the field list and version work.
-There are no interactive commands and no
-.Pa toprc
-files are read.
 .Pp
 The procps-darwin default package installs
 .Nm top-ng .
@@ -51,6 +48,27 @@ uses different options, including
 .Fl l
 for logging instead of
 .Fl b .
+.Sh INTERACTIVE COMMANDS
+.Bl -tag -width "Enter, Space"
+.It Cm q
+Quit the monitor.
+End of input also quits.
+.It Cm Enter , Space
+Refresh the display.
+.It Cm h , ?
+Show the available commands and current settings.
+Press
+.Cm q
+or Escape to return.
+.It Cm d , s
+Edit the delay in seconds, unless secure mode is active.
+Press Enter to accept the value or Escape to cancel.
+.El
+.Pp
+The monitor adapts to changes in terminal size.
+Help and redraws do not count towards
+.Fl n .
+Personal configuration, field editing and process actions are not yet available.
 .Sh OPTIONS
 .Ss Sampling
 .Bl -tag -width Ds
@@ -64,8 +82,9 @@ Wait between frames, by default 1.5 seconds.
 Zero and fractional seconds are allowed.
 Collecting and printing the next frame takes additional time.
 .It Fl s , Fl Fl secure-mode
-Disallow a delay set with
-.Fl d .
+Disallow delay changes, including
+.Fl d
+and the interactive delay commands, even for root.
 This does not change access to process data.
 .It Fl A , Fl Fl apply-defaults
 Request built-in settings.
@@ -249,12 +268,20 @@ to require the optional read-only
 By default root reads locally; other users try the helper if its socket
 exists and fall back to local reads on failure.
 Other users' CPU, memory, thread and command-line data can then disappear.
-A temporary failure allows another attempt on the next refresh, but a
-protocol mismatch switches to local reads for the rest of the run.
+After a temporary failure batch mode retries on the next refresh.
+Interactive mode allows one second per helper request and delays retries
+by one to 30 seconds.
+A protocol mismatch switches to local reads for the rest of the run.
+.El
+.Sh FILES
+.Bl -tag -width /etc/toprc
+.It Pa /etc/toprc
+For users with a nonzero real UID, a nonempty file enables secure mode.
+The second line can specify the delay in seconds.
 .El
 .Sh EXIT STATUS
 Exit 0 after successful reporting or an information request.
-Errors, including attempts to start interactive mode, give status 1.
+Errors give status 1.
 .Sh EXAMPLES
 Capture three frames with a one-second delay, busiest tasks first:
 .Bd -literal -offset indent

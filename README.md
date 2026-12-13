@@ -10,12 +10,12 @@ Run familiar procps-ng commands on **arm64 macOS 27**. The tools read Darwin
 process data directly. They use procps-ng 4.0.8 as the reference for Linux
 command lines and output, with [documented differences][compatibility].
 
-| Default command | Plain command | Support                                                  |
-| --------------- | ------------- | -------------------------------------------------------- |
-| `ps-ng`         | `ps`          | Process selection, formats, threads, sorting and trees   |
-| `pgrep-ng`      | `pgrep`       | Select and list processes or threads                     |
-| `pkill-ng`      | `pkill`       | Signal selected processes as the invoking user           |
-| `top-ng`        | `top`         | Batch mode (`-b`); interactive mode is not available yet |
+| Default command | Plain command | Support                                                |
+| --------------- | ------------- | ------------------------------------------------------ |
+| `ps-ng`         | `ps`          | Process selection, formats, threads, sorting and trees |
+| `pgrep-ng`      | `pgrep`       | Select and list processes or threads                   |
+| `pkill-ng`      | `pkill`       | Signal selected processes as the invoking user         |
+| `top-ng`        | `top`         | Batch mode (`-b`) and one interactive window           |
 
 [compatibility]: docs/compatibility.md
 
@@ -28,6 +28,14 @@ nix run .#ps -- -p "$$" -o pid,ppid,stat,comm
 nix run .#pgrep -- -l -P "$$"
 nix run .#top -- -b -n 1 -p "$$"
 ```
+
+To try the interactive window, run `nix run .#top -- -1` in a terminal. Press
+Enter or Space to refresh, `d` or `s` to edit the delay, and `h` or `?` for
+help. Press `q` to leave help or quit the monitor. Personal configuration, field
+editing and process actions are [later milestones][interactive]. The first
+release still targets batch mode.
+
+[interactive]: PLAN.md#phase-8-interactive-top
 
 ![ps-ng listing three controlled processes in descending thread-count order][recording]
 

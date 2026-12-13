@@ -7,10 +7,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Compatibility with procps-ng 4.0.8
 
 The first release targets `ps`, `pgrep`, `pkill` and batch `top` (`-b`) on arm64
-macOS 27. Interactive `top` follows later. This is the release contract, not a
-list of completed changes. See the [roadmap](../PLAN.md) for outstanding work,
-[mappings](mappings.md) for Darwin values and [the helper](helper.md) for access
-to other users' data.
+macOS 27. The development build also supports one interactive window. The first
+release remains independently testable without interactive mode. See the
+[roadmap](../PLAN.md) for outstanding work, [mappings](mappings.md) for Darwin
+values and [the helper](helper.md) for access to other users' data.
 
 Match procps-ng 4.0.8's syntax, output bytes, diagnostics, order and exit status
 except for the documented differences. Use `-` for unavailable values unless a
@@ -214,10 +214,19 @@ charged 50,000 lifetime ticks to one interval. Expect `-` instead until two
 consecutive readings of that counter are available. Scripts must tolerate
 missing intervals. See the [Darwin sampling rules](mappings.md#fields-of-top).
 
+### Interactive `top`: help and terminal output
+
+Compare the visible cells, styles, colours and cursor state. Terminal control
+sequences can differ. Help lists only working commands, so it is shorter than
+the Linux page. The comparison keeps the title, settings and return prompt, and
+checks the shorter list and cursor position separately. Personal configuration,
+field changes, filtering commands and process actions remain outside milestone
+8.1.
+
 ## Keeping the reference independent
 
-Six scenarios still need paired outcomes: the five `ps` cases above for repeated
-thread groups, sorting and signal names, and
+Seven scenarios need paired outcomes: the five `ps` cases above for repeated
+thread groups, sorting and signal names, `top/interactive-help` and
 `pkill/signal-option-before-signal-value`. Compare `pkill/echo-without-pattern`
 directly with its Linux golden.
 
