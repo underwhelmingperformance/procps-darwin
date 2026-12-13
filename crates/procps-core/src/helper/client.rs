@@ -9,7 +9,7 @@ use std::{
         net::UnixStream,
     },
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use darwin_proc::{PeerCredentials, Uid};
@@ -253,8 +253,7 @@ impl HelperSource {
         Ok(())
     }
 
-    /// Connects to the helper's socket.
-    fn connect(&self) -> io::Result<UnixStream> {
+    fn socket(&self) -> io::Result<(UnixStream, SocketAddrUnix)> {
         let stream = socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
         fcntl_setfd(&stream, FdFlags::CLOEXEC)?;
 
@@ -262,15 +261,32 @@ impl HelperSource {
         // a refusal sent before it reads the whole request, and Darwin then
         // refuses to set the option.
         set_socket_nosigpipe(&stream, true)?;
-        connect(&stream, &SocketAddrUnix::new(&self.path)?)?;
-
-        Ok(stream.into())
+        Ok((stream.into(), SocketAddrUnix::new(&self.path)?))
     }
 
-    /// Sends `request` to the helper and receives the snapshot.
-    fn request(&self, request: &SnapshotRequest) -> Result<Snapshot, HelperError> {
+    #[tracing::instrument(level = "debug", skip_all, fields(path = %self.path.display()), err(level = "debug"))]
+    pub(crate) fn interactive_snapshot(
+        &self,
+        request: &SnapshotRequest,
+        until: Instant,
+    ) -> Result<Snapshot, HelperError> {
+        self.request(request, Some(until))
+    }
+
+    /// Only interactive requests have a deadline before connecting.
+    fn request(
+        &self,
+        request: &SnapshotRequest,
+        until: Option<Instant>,
+    ) -> Result<Snapshot, HelperError> {
         self.check_path()?;
-        let stream = self.connect()?;
+        let (stream, address) = self.socket()?;
+        let connection = if let Some(until) = until {
+            Some(Deadline::connect(&stream, &address, until)?)
+        } else {
+            connect(&stream, &address).map_err(io::Error::from)?;
+            None
+        };
 
         // Use `PeerCredentials`, not `Peer::of`. The helper may already have
         // closed its end after a refusal, and `LOCAL_PEERPID` then fails.
@@ -283,7 +299,7 @@ impl HelperSource {
             });
         }
 
-        let mut connection = Deadline::new(&stream, self.patience);
+        let mut connection = connection.unwrap_or_else(|| Deadline::new(&stream, self.patience));
 
         match connection.write_message(&Request::Snapshot(request.clone())) {
             Ok(()) => {}
@@ -311,6 +327,9 @@ impl HelperSource {
         match connection.read_message::<Response>() {
             Ok(Response::Snapshot(snapshot)) => {
                 validate(&snapshot, request)?;
+                if until.is_some() {
+                    connection.remaining().map_err(ProtocolError::Io)?;
+                }
                 Ok(*snapshot)
             }
             Ok(Response::Refused(refusal)) => Err(HelperError::Refused(refusal)),
@@ -376,6 +395,6 @@ fn regions_fit_address_space(process: &Process) -> bool {
 impl ProcessSource for HelperSource {
     #[tracing::instrument(level = "debug", skip_all, fields(path = %self.path.display()), err(level = "debug"))]
     fn snapshot(&self, request: &SnapshotRequest) -> Result<Snapshot, SourceError> {
-        Ok(self.request(request)?)
+        Ok(self.request(request, None)?)
     }
 }
