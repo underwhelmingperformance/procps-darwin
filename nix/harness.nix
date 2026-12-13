@@ -26,17 +26,17 @@
         meta.mainProgram = "procps-harness";
       });
 
-    # The golden files record this release's behaviour, so a nixpkgs update
-    # that changes it must not regenerate them unnoticed.
-    procps = assert lib.assertMsg (pkgs.procps.version == "4.0.7") ''
-      nixpkgs now provides procps-ng ${pkgs.procps.version}, but the golden files
-      come from 4.0.7. Pin procps-ng 4.0.7 in nix/harness.nix.
-    '';
-      pkgs.procps.overrideAttrs (previous: {
-        # nixpkgs builds top with its original look. The golden files record
-        # procps-ng's own defaults.
-        configureFlags = lib.remove "--disable-modern-top" previous.configureFlags;
-      });
+    procps = pkgs.procps.overrideAttrs (previous: {
+      version = "4.0.8";
+      src = pkgs.fetchurl {
+        url = "mirror://sourceforge/procps-ng/procps-ng-4.0.8.tar.xz";
+        hash = "sha256-qAmjcaVoo119gnq1hQYeDOo0Sylnw6+GTP09O6PC0LM=";
+      };
+
+      # nixpkgs builds top with its original look. The golden files record
+      # procps-ng's own defaults.
+      configureFlags = lib.remove "--disable-modern-top" previous.configureFlags;
+    });
 
     generate = pkgs.writeShellApplication {
       name = "harness-generate";

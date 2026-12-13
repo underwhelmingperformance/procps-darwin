@@ -203,15 +203,6 @@ fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, Refe
             },
         ),
         (
-            "pkill/echo-without-pattern",
-            Difference {
-                linux: both(" killed (pid {session})\n killed (pid {a1})\n killed (pid {b1})\n"),
-                darwin: both(
-                    "session-leader killed (pid {session})\nharness-alpha killed (pid {a1})\nharness-beta killed (pid {b1})\n",
-                ),
-            },
-        ),
-        (
             "pkill/signal-option-before-signal-value",
             Difference {
                 linux: unknown("harness-alpha"),

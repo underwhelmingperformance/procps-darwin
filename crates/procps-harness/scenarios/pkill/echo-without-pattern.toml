@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-description = "without a pattern, pkill -e prints an empty name, because procps-ng records each process's name only for a pattern, --list-name, --list-full or -Q"
+description = "pkill -e prints each selected process's name even without a pattern"
 command = ["pkill", "-0", "-e", "-s", "0"]
 
 [[fixture]]
