@@ -15,7 +15,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -72,25 +72,76 @@ fn take_events(pending: &AtomicU8) -> Vec<TerminalEvent> {
 pub enum TerminalSignal {
     /// Wake the main loop to handle this event.
     Notify(TerminalEvent),
-    /// Restore the terminal immediately, try to report the signal and take
-    /// its default action. If the process survives, exit with status 1.
+    /// Restore the terminal, try to report the signal and take its default
+    /// action. If another thread is entering interactive mode, it finishes
+    /// the mode change and handles the exit. If the process survives the
+    /// default action, exit with status 1.
     Default {
         /// A diagnostic prepared before installing the handler.
         message: Vec<u8>,
     },
 }
 
-/// Only the owner takes this lock. A handler can interrupt any thread,
-/// including the owner, so it must never wait for the lock.
-static OWNER: Mutex<()> = Mutex::new(());
+/// Darwin can prepare a call to `handle` on another thread and delay it
+/// until after Drop, before it increments HANDLERS. Never publish a second
+/// session. Only the owner takes this lock; the flag records publication.
+static OWNER: Mutex<bool> = Mutex::new(false);
 static CURRENT: AtomicPtr<Session> = AtomicPtr::new(ptr::null_mut());
 static HANDLERS: AtomicUsize = AtomicUsize::new(0);
+
+/// A positive state is a fatal signal. Once recorded, it rules out every
+/// subsequent entry, including a resume after emergency restoration.
+struct Entry {
+    owner: libc::pthread_t,
+    state: AtomicI32,
+}
+
+const IDLE: i32 = 0;
+const ENTERING: i32 = -1;
+
+impl Entry {
+    fn new() -> Self {
+        Self {
+            // SAFETY: pthread_self takes no arguments. The guard cannot
+            // move to another thread because it owns a MutexGuard.
+            owner: unsafe { libc::pthread_self() },
+            state: AtomicI32::new(IDLE),
+        }
+    }
+
+    fn begin(&self) -> bool {
+        self.state
+            .compare_exchange(IDLE, ENTERING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish(&self) -> Result<(), i32> {
+        self.state
+            .compare_exchange(ENTERING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+    }
+
+    /// True if this handler should restore and exit. An interrupted owner
+    /// cannot resume the mode change once it exits. On another thread the
+    /// first handler either prevents entry or hands its signal to `finish`.
+    fn request_exit(&self, signal: i32) -> bool {
+        let previous = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state <= IDLE).then_some(signal)
+            });
+        // SAFETY: pthread_self is async-signal-safe. Darwin's pthread_t
+        // identifies the thread for the lifetime of the guard.
+        previous == Ok(IDLE) || unsafe { libc::pthread_self() } == self.owner
+    }
+}
 
 /// Only the atomic flags change after publication. The socket wakes the
 /// reader once per batch, so a burst of signals cannot displace a quit.
 struct Session {
     stdin: io::Stdin,
     original: Termios,
+    entry: Entry,
     active: AtomicBool,
     emergency_reset: Vec<u8>,
     responses: [Option<TerminalSignal>; SIGNAL_COUNT],
@@ -140,13 +191,45 @@ impl Session {
         Ok(())
     }
 
+    fn finish_entry(&self) {
+        if let Err(signal) = self.entry.finish() {
+            // A worker received the signal during tcsetattr. Block all
+            // signals here as in the handler, particularly SIGTTOU.
+            let mut mask = 0;
+            // SAFETY: sigfillset initialises the mask. We do not need the
+            // old mask because emergency_exit never returns.
+            unsafe {
+                libc::sigfillset(&raw mut mask);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut());
+            }
+            let message = match catch::index(signal).and_then(|i| self.responses[i].as_ref()) {
+                Some(TerminalSignal::Default { message }) => message.as_slice(),
+                _ => &[],
+            };
+            self.emergency_exit(signal, message);
+        }
+    }
+
     fn emergency_exit(&self, signal: libc::c_int, message: &[u8]) -> ! {
         if self.active.load(Ordering::Acquire) {
             let _ = self.reset_input();
             emergency_write(libc::STDOUT_FILENO, &self.emergency_reset);
         }
         emergency_write(libc::STDERR_FILENO, message);
-        catch::take_default_action(signal);
+        // A process-directed kill can reach a different thread too late:
+        // the fallback _exit then wins even for a terminating signal.
+        // Raise it on this thread instead.
+        let mut only = 0;
+        // SAFETY: SIG_DFL installs no handler. `only` is an empty Darwin
+        // signal set; we need no previous mask. raise and _exit are
+        // async-signal-safe and take no pointers.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::sigaddset(&raw mut only, signal);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const only, ptr::null_mut());
+            libc::raise(signal);
+            libc::_exit(1);
+        }
     }
 }
 
@@ -184,7 +267,19 @@ extern "C" fn handle(signal: libc::c_int) {
     {
         match response {
             TerminalSignal::Notify(event) => session.notify(*event),
-            TerminalSignal::Default { message } => session.emergency_exit(signal, message),
+            TerminalSignal::Default { message } => {
+                if session.entry.request_exit(signal) {
+                    session.emergency_exit(signal, message);
+                }
+                // Only a worker can reach here. Do not return to a faulting
+                // instruction. The owner needs no worker lock to finish
+                // tcsetattr and exit, and never waits for this handler.
+                loop {
+                    // SAFETY: pause is async-signal-safe and takes no
+                    // arguments.
+                    unsafe { libc::pause() };
+                }
+            }
         }
     }
     HANDLERS.fetch_sub(1, Ordering::SeqCst);
@@ -203,12 +298,14 @@ pub struct TerminalGuard {
     session: Arc<Session>,
     reader: UnixStream,
     previous: Vec<(libc::c_int, libc::sigaction)>,
-    _owner: MutexGuard<'static, ()>,
+    owner: MutexGuard<'static, bool>,
 }
 
 impl TerminalGuard {
     /// Saves stdin's exact settings and installs the given handlers without
-    /// changing the terminal. The last response for a signal wins. Do not
+    /// changing the terminal. The last response for a signal wins. Only
+    /// one guard per process can install handlers. Reuse it across stops
+    /// and resumes: Darwin can still dispatch a handler after Drop. Do not
     /// combine this with [`crate::catch_signals`]. Keep stdin and the signal
     /// dispositions unchanged for the lifetime of the guard.
     /// `emergency_reset` resets the screen on an abnormal signal or unwinding.
@@ -227,9 +324,11 @@ impl TerminalGuard {
     ///
     /// # Errors
     ///
-    /// Returns `EBUSY` for a second owner, `EINVAL` for an uncatchable or
-    /// invalid signal, or the error reading stdin's settings, creating the
-    /// wakeup socket or installing a handler. A failure undoes prior installs.
+    /// Returns `EBUSY` for a concurrent owner or a second attempt to install
+    /// handlers, `EINVAL` for an uncatchable or invalid signal, or the error
+    /// reading stdin's settings, creating the wakeup socket or installing a
+    /// handler. A failed handler installation restores earlier dispositions
+    /// but still counts as the process's one attempt.
     #[tracing::instrument(level = "debug", skip_all, err(level = "debug"))]
     pub fn install(
         responses: impl IntoIterator<Item = (libc::c_int, TerminalSignal)>,
@@ -250,6 +349,9 @@ impl TerminalGuard {
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return Err(io::Error::from_raw_os_error(libc::EBUSY)),
         };
+        if !signals.is_empty() && *owner {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         let stdin = io::stdin();
         let original = tcgetattr(&stdin)?;
         let (reader, writer) = UnixStream::pair()?;
@@ -258,6 +360,7 @@ impl TerminalGuard {
         let session = Arc::new(Session {
             stdin,
             original,
+            entry: Entry::new(),
             active: AtomicBool::new(false),
             emergency_reset,
             responses: table,
@@ -268,9 +371,12 @@ impl TerminalGuard {
             session,
             reader,
             previous: Vec::with_capacity(signals.len()),
-            _owner: owner,
+            owner,
         };
-        CURRENT.store(Arc::as_ptr(&guard.session).cast_mut(), Ordering::SeqCst);
+        if !signals.is_empty() {
+            *guard.owner = true;
+            CURRENT.store(Arc::as_ptr(&guard.session).cast_mut(), Ordering::SeqCst);
+        }
         for signal in signals {
             let previous = Kernel(handle).install(signal)?;
             guard.previous.push((signal, previous));
@@ -304,7 +410,8 @@ impl TerminalGuard {
     ///
     /// # Errors
     ///
-    /// Returns the error of `tcsetattr` if it fails.
+    /// Returns `EINTR` if emergency exit has begun, or the error of
+    /// `tcflush` or `tcsetattr` if either fails.
     pub fn enter(&mut self) -> io::Result<()> {
         let mut mode = self.session.original.clone();
         mode.local_modes.insert(LocalModes::ISIG);
@@ -321,14 +428,21 @@ impl TerminalGuard {
             .remove(OutputModes::from_bits_retain(libc::TAB3));
         mode.special_codes[SpecialCodeIndex::VMIN] = 1;
         mode.special_codes[SpecialCodeIndex::VTIME] = 0;
-        // Arm emergency restoration before the kernel changes the mode.
+        // Discard input separately: TCSAFLUSH could leave a worker's fatal
+        // signal waiting indefinitely for output to drain. Between begin
+        // and finish use only operations safe if a worker was interrupted.
+        if !self.session.entry.begin() {
+            return Err(io::Error::from_raw_os_error(libc::EINTR));
+        }
         // A failed re-entry must not disarm an earlier successful entry.
         let was_active = self.session.active.swap(true, Ordering::AcqRel);
-        if let Err(error) = tcsetattr(&self.session.stdin, OptionalActions::Flush, &mode) {
+        let result = tcflush(&self.session.stdin, QueueSelector::IFlush)
+            .and_then(|()| tcsetattr(&self.session.stdin, OptionalActions::Now, &mode));
+        if result.is_err() {
             self.session.active.store(was_active, Ordering::Release);
-            return Err(error.into());
         }
-        Ok(())
+        self.session.finish_entry();
+        Ok(result?)
     }
 
     /// Restores stdin to its original mode, leaving handlers installed for
@@ -412,7 +526,34 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use super::TerminalEvent::{Continue, Quit, Resize, Suspend};
+    use super::{
+        Entry,
+        TerminalEvent::{Continue, Quit, Resize, Suspend},
+    };
+
+    #[test]
+    fn a_worker_can_prevent_entry_or_leave_exit_to_the_owner() {
+        let entry = Entry::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(entry.request_exit(libc::SIGTERM)));
+        });
+        assert!(!entry.begin());
+
+        let entry = Entry::new();
+        assert!(entry.begin());
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(!entry.request_exit(libc::SIGTERM)));
+        });
+        assert_eq!(entry.finish(), Err(libc::SIGTERM));
+        assert!(!entry.begin());
+    }
+
+    #[test]
+    fn an_interrupted_owner_can_exit_immediately() {
+        let entry = Entry::new();
+        assert!(entry.begin());
+        assert!(entry.request_exit(libc::SIGTERM));
+    }
 
     #[test]
     fn a_burst_needs_one_wakeup_and_only_the_latest_job_control_event() {
