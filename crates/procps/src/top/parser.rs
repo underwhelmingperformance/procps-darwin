@@ -116,8 +116,7 @@ impl Restrictions {
         Self::Secure(interval)
     }
 
-    fn options(self) -> Options {
-        let mut options = Options::default();
+    fn apply(self, mut options: Options) -> Options {
         if let Self::Secure(interval) = self {
             options.secure = true;
             options.delay = interval;
@@ -331,7 +330,12 @@ impl Parser<'_, '_> {
             mode: self.options.mode,
             tasks: self.options.tasks,
             secure: self.options.secure,
-            ..self.context.restrictions.options()
+            delay: if self.options.secure {
+                self.options.delay
+            } else {
+                Options::default().delay
+            },
+            ..Options::default()
         })))
     }
 
@@ -473,11 +477,15 @@ fn width(value: Option<&OsStr>) -> Result<Width, UsageError> {
 /// procps-ng's `parse_args` reads it. procps-ng reads `toprc` first, and the
 /// command-line options then override the defaults within the system
 /// restrictions.
-pub(crate) fn parse(arguments: Vec<OsString>, context: &Context<'_>) -> Result<Command, TopError> {
+pub(crate) fn parse(
+    arguments: Vec<OsString>,
+    context: &Context<'_>,
+    initial: Options,
+) -> Result<Command, TopError> {
     let posixly_correct = context.system.variable("POSIXLY_CORRECT").is_some();
     let mut parser = Parser {
         getopt: Getopt::new(arguments, SHORT, LONG, posixly_correct),
-        options: context.restrictions.options(),
+        options: context.restrictions.apply(initial),
         delay: None,
         context,
     };
@@ -572,7 +580,7 @@ mod tests {
             myself: MYSELF,
             restrictions,
         };
-        let actual = parse(vec!["top".into()], &context)?;
+        let actual = parse(vec!["top".into()], &context, Options::default())?;
         assert_eq!(
             actual,
             run(|options| {
@@ -582,12 +590,45 @@ mod tests {
                 }
             })
         );
-        let delay = parse(vec!["top".into(), "-d0".into()], &context);
+        let delay = parse(
+            vec!["top".into(), "-d0".into()],
+            &context,
+            Options::default(),
+        );
         if expected.is_some() {
             assert_matches!(delay, Err(TopError::Usage(UsageError::SecureDelay)));
         } else {
             assert_eq!(delay?, run(|options| options.delay = Duration::ZERO));
         }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::normal("-A", false, 1500)]
+    #[case::explicit_secure("-sA", true, 750)]
+    fn defaults_keep_the_configured_delay_only_in_secure_mode(
+        #[case] flag: &str,
+        #[case] secure: bool,
+        #[case] millis: u64,
+    ) -> Result<(), TopError> {
+        let system = FakeSystem::default();
+        let context = Context {
+            system: &system,
+            myself: MYSELF,
+            restrictions: super::Restrictions::None,
+        };
+        let initial = Options {
+            delay: Duration::from_millis(750),
+            task_scale: Scale::Gibibytes,
+            ..Options::default()
+        };
+        assert_eq!(
+            parse(vec!["top".into(), flag.into()], &context, initial)?,
+            run(|options| {
+                options.secure = secure;
+                options.delay = Duration::from_millis(millis);
+            })
+        );
         Ok(())
     }
 
@@ -600,7 +641,11 @@ mod tests {
             restrictions: super::Restrictions::Secure(Duration::from_secs(5)),
         };
         assert_eq!(
-            parse(vec!["top".into(), "-A".into()], &context)?,
+            parse(
+                vec!["top".into(), "-A".into()],
+                &context,
+                Options::default()
+            )?,
             run(|options| {
                 options.secure = true;
                 options.delay = Duration::from_secs(5);
@@ -623,7 +668,7 @@ mod tests {
             restrictions: super::Restrictions::None,
         };
 
-        parse(arguments, &context)
+        parse(arguments, &context, Options::default())
     }
 
     fn parsed(arguments: &[&str]) -> Result<Command, TopError> {
