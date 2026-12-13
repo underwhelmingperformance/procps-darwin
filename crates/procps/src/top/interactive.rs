@@ -52,6 +52,16 @@ fn signals(responses: Vec<(i32, SignalResponse)>) -> impl Iterator<Item = (i32, 
         ])
 }
 
+fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
+    if pending.contains(&TerminalEvent::Quit) {
+        return TerminalEvent::Quit;
+    }
+    if pending.contains(&TerminalEvent::Continue) {
+        return TerminalEvent::Continue;
+    }
+    TerminalEvent::Suspend
+}
+
 #[derive(Default)]
 struct Display {
     lines: Vec<Line>,
@@ -269,13 +279,16 @@ impl<'a> Monitor<'a> {
         stdout: &mut impl Write,
         busy: bool,
     ) -> io::Result<bool> {
+        let event = if event == TerminalEvent::Suspend {
+            guard.restore()?;
+            emit(stdout, &self.caps.suspend(self.rows()))?;
+            after_restore(&guard.drain()?)
+        } else {
+            event
+        };
         match event {
             TerminalEvent::Quit => return Ok(true),
-            TerminalEvent::Suspend => {
-                guard.restore()?;
-                emit(stdout, &self.caps.suspend(self.rows()))?;
-                kill_process(getpid(), Signal::STOP)?;
-            }
+            TerminalEvent::Suspend => kill_process(getpid(), Signal::STOP)?,
             TerminalEvent::Continue => {
                 guard.enter()?;
                 emit(stdout, &self.caps.setup())?;
@@ -373,7 +386,19 @@ mod tests {
     use procps_core::Charset;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    use super::{Monitor, Worker};
+    use super::{Monitor, TerminalEvent, Worker, after_restore};
+
+    #[rstest::rstest]
+    #[case::resume(&[TerminalEvent::Continue], TerminalEvent::Continue)]
+    #[case::quit(&[TerminalEvent::Quit, TerminalEvent::Continue], TerminalEvent::Quit)]
+    #[case::resize(&[TerminalEvent::Resize], TerminalEvent::Suspend)]
+    #[case::stop(&[], TerminalEvent::Suspend)]
+    fn a_signal_during_terminal_restoration_can_cancel_the_stop(
+        #[case] pending: &[TerminalEvent],
+        #[case] expected: TerminalEvent,
+    ) {
+        assert_eq!(after_restore(pending), expected);
+    }
     use crate::{
         system::testing::system,
         top::{
