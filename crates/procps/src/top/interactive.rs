@@ -507,6 +507,7 @@ mod tests {
         monitor.action(help, &mut output)?;
         let page = std::mem::take(&mut output);
         assert_ne!(page, cached);
+        let separated = |bytes: &[u8]| [b"\n".as_slice(), bytes].concat();
         if warning {
             monitor.display.terminal_log_writes =
                 crate::observability::terminal_log_writes().wrapping_sub(1);
@@ -517,7 +518,10 @@ mod tests {
                 1
             );
             assert!(!monitor.complete(&mut worker, &mut output)?);
-            assert_eq!((output, monitor.count, monitor.due), (page, 1, None));
+            assert_eq!(
+                (output, monitor.count, monitor.due),
+                (separated(&page), 1, None)
+            );
             return Ok(());
         }
 
@@ -526,7 +530,7 @@ mod tests {
         resume.send(())?;
         assert_eq!(
             (output, monitor.count, monitor.due.is_some()),
-            (cached, 1, true)
+            (separated(&cached), 1, true)
         );
         Ok(())
     }
