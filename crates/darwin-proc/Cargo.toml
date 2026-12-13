@@ -30,7 +30,7 @@ tracing.workspace = true
 assert_matches.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
-rustix = { workspace = true, features = ["fs", "pty"] }
+rustix = { workspace = true, features = ["fs", "pty", "stdio"] }
 tempfile.workspace = true
 
 [features]
