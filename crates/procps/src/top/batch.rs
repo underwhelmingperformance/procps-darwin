@@ -769,6 +769,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn memory_graphs_show_the_current_frame_even_without_swap() -> Result<(), SourceError> {
+        let mut later = host(&[ticks(0, 0, 0)]);
+        later.memory.free = 4 << 30;
+        later.swap.total = 0;
+        later.swap.used = 0;
+        later.swap.available = 0;
+        let source = Sequence::new(vec![
+            snapshot(100.0, vec![], host(&[ticks(0, 0, 0)])),
+            snapshot(100.2, vec![], host(&[ticks(0, 0, 0)])),
+            snapshot(100.4, vec![], later),
+        ]);
+        let mut options = once();
+        options.iterations = NonZeroU32::new(2);
+        options.window.flags = WindowFlags::VIEW_MEMORY;
+        options.window.fields = vec![(Field::Pid, true)];
+        assert_eq!(
+            render(&options, &source)?,
+            "GiB Mem : 62.5/16.0     [            ]   GiB Swap: 25.0/4.0      [            ] \n\
+             \nPID\n\n\
+             GiB Mem : 50.0/16.0     [            ]   GiB Swap:  0.0/0.0      [            ] \n\
+             \nPID\n\n"
+        );
+        Ok(())
+    }
+
     #[rstest]
     #[case::idle(true, "\n   10     -   -   -")]
     #[case::busy_only(false, "")]

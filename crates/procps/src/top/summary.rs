@@ -10,7 +10,9 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`summary_show` and its
 // helpers, `show_special`, and the graph sizes of `adj_geometry`), from
-// src/top/top_nls.c, and from library/uptime.c.
+// src/top/top_nls.c, and from library/uptime.c. The signed counts in
+// `sum_tics` and the numeric memory lines follow procps-ng v4.0.8
+// src/top/top.c and src/top/top_nls.c.
 
 use darwin_proc::{CalendarTime, LoadAverage};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, TaskState};
@@ -429,7 +431,7 @@ impl Summary {
     /// The line of one processor, or of every processor together (`sum_tics`).
     fn ticks(&mut self, cpu: &LinuxCpu, prefix: &[u8], alone: bool) -> i64 {
         let mut idle = cpu.idle;
-        let mut total = cpu.total();
+        let mut total = cpu.total().cast_signed();
 
         if total < 1 {
             idle = 1;
@@ -439,12 +441,11 @@ impl Summary {
         let graphs = self.graphs.0;
 
         if self.window.graph_cpus != Graph::Numbers {
-            let signed = |ticks: u64| i64::try_from(ticks).unwrap_or(i64::MAX);
             let drawn = draw(
                 &graphs,
-                signed(total),
-                signed(cpu.user + cpu.nice),
-                signed(cpu.system + cpu.irq + cpu.softirq),
+                total,
+                (cpu.user + cpu.nice).cast_signed(),
+                (cpu.system + cpu.irq + cpu.softirq).cast_signed(),
             );
             let line = if self.window.double_up > 1 {
                 [
@@ -479,7 +480,7 @@ impl Summary {
         let share = {
             let scale = (100.0 / f64::from(total as f32)) as f32;
 
-            move |ticks: u64| ticks as f32 * scale
+            move |ticks: u64| ticks.cast_signed() as f32 * scale
         };
         let line = [
             prefix,
@@ -577,10 +578,10 @@ impl Summary {
             b" Mem :~3 ",
             &nine(memory.total),
             b"~2total,~3 ",
-            &nine(memory.free),
-            b"~2free,~3 ",
             &nine(memory.used),
             b"~2used,~3 ",
+            &nine(memory.available),
+            b"~2avail,~3 ",
             &nine(memory.buff_cache),
             b"~2buff/cache~3 ~1    ",
         ]
@@ -590,12 +591,12 @@ impl Summary {
             b" Swap:~3 ",
             &nine(swap.total),
             b"~2total,~3 ",
-            &nine(swap.free),
-            b"~2free,~3 ",
             &nine(swap.used),
-            b"~2used.~3 ",
-            &nine(memory.available),
-            b"~2avail Mem ~3",
+            b"~2used,~3 ",
+            &nine(swap.free),
+            b"~2free.~3  ",
+            &nine(memory.free),
+            b"~2free Mem ~3",
         ]
         .concat();
 
@@ -892,8 +893,7 @@ mod tests {
         )
     }
 
-    fn written(window: &Window, columns: usize, scale: Scale) -> String {
-        let processors = processors();
+    fn written(window: &Window, columns: usize, scale: Scale, processors: &Processors) -> String {
         let time = CalendarTime::utc(3 * 3_600 + 28 * 60 + 49);
         let facts = Facts {
             program: b"top",
@@ -912,7 +912,7 @@ mod tests {
                 sleeping: 2,
                 ..Counts::default()
             },
-            processors: Some(&processors),
+            processors: Some(processors),
             memory: Some(memory()),
             scale,
         };
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn the_default_summary_shows_two_graphs_on_a_line() {
         assert_eq!(
-            written(&Window::default(), 80, Scale::Gibibytes),
+            written(&Window::default(), 80, Scale::Gibibytes, &processors()),
             "top - 03:28:49 up 3 days,  7:27,  0 users,  load average: 0.72, 0.96, 0.99\n\
              Tasks: 3 total, 1 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie\n\
              %Cpu0  :  30.0/10.0   40[            ]   %Cpu1  :   0.0/0.0     0[            ] \n\
@@ -946,7 +946,7 @@ mod tests {
         let bars = |count: usize, length: usize| format!("{:<length$}", "|".repeat(count));
 
         assert_eq!(
-            written(&window, 80, Scale::Kibibytes),
+            written(&window, 80, Scale::Kibibytes, &processors()),
             format!(
                 "top - 03:28:49 up 3 days,  7:27,  0 users,  load average: 0.72, 0.96, 0.99\n\
                  Tasks: 3 total, 1 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie\n\
@@ -969,12 +969,47 @@ mod tests {
         window.graph_memory = Graph::Numbers;
 
         assert_eq!(
-            written(&window, 120, Scale::Mebibytes),
+            written(&window, 120, Scale::Mebibytes, &processors()),
             "top - 03:28:49 up 3 days,  7:27,  0 users,  load average: 0.72, 0.96, 0.99\n\
              Tasks: 3 total, 1 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie\n\
              %Cpu(s): 15.0 us,  5.0 sy,  0.0 ni, 80.0 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st \n\
-             MiB Mem :  16384.0 total,   2048.0 free,  10240.0 used,   4096.0 buff/cache     \n\
-             MiB Swap:   4096.0 total,   3072.0 free,   1024.0 used.   6144.0 avail Mem \n"
+             MiB Mem :  16384.0 total,  10240.0 used,   6144.0 avail,   4096.0 buff/cache     \n\
+             MiB Swap:   4096.0 total,   1024.0 used,   3072.0 free.    2048.0 free Mem \n"
+        );
+    }
+
+    #[test]
+    fn sum_tics_compares_the_total_as_a_signed_count() {
+        let window = Window {
+            flags: WindowFlags::VIEW_STATES | WindowFlags::VIEW_CPUSUM,
+            double_up: 0,
+            ..Window::default()
+        };
+        let mut processors = processors();
+        processors.summary = LinuxCpu {
+            user: 1,
+            idle: (-2_i64).cast_unsigned(),
+            ..LinuxCpu::default()
+        };
+        assert_eq!(
+            written(&window, 80, Scale::Gibibytes, &processors),
+            "Tasks: 3 total, 1 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie\n\
+             %Cpu(s): 100.0/0.0   100[                                                     ] \n"
+        );
+    }
+
+    #[test]
+    fn a_narrow_screen_clips_both_lines_after_used_memory() {
+        let window = Window {
+            flags: WindowFlags::VIEW_MEMORY,
+            graph_memory: Graph::Numbers,
+            double_up: 0,
+            ..Window::default()
+        };
+        assert_eq!(
+            written(&window, 40, Scale::Kibibytes, &processors()),
+            "KiB Mem : 16777216 total, 10485760 used,\n\
+             KiB Swap:  4194304 total,  1048576 used,\n"
         );
     }
 
