@@ -860,10 +860,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::narrow(15)]
-    #[case::wide(80)]
+    #[case::narrow(15, false)]
+    #[case::hidden(80, false)]
+    #[case::visible(80, true)]
     fn state_summary_and_sort_do_not_depend_on_visible_columns(
         #[case] width: usize,
+        #[case] visible: bool,
     ) -> Result<(), SourceError> {
         let mut running = busy(10, 0, 0, 0);
         running.threads = Some(procps_core::Field::Failed);
@@ -872,36 +874,41 @@ mod tests {
         {
             task.running_threads = 1;
         }
+        let mut blocked = busy(30, 0, 0, 0);
+        blocked.threads = Some(procps_core::Field::Available(vec![
+            procps_core::testing::thread(31, b"io", darwin_proc::RunState::Uninterruptible),
+        ]));
         let source = Sequence::new(vec![snapshot(
             100.0,
-            vec![running, busy(20, 0, 0, 0)],
+            vec![running, busy(20, 0, 0, 0), blocked],
             host(&[ticks(0, 0, 0)]),
         )]);
         let mut options = once();
         options.window.flags.remove(WindowFlags::SHOW_FOREST);
         options.window.sort = Field::State;
-        let columns = Columns::new(&options.window, width, 1);
-        let request = request(&options, &columns);
-        let snapshot = source.snapshot(&request)?;
-        let mut counts = super::Counts::default();
-        for process in &snapshot.processes {
-            counts.add(process.linux_task().state());
-        }
+        options.window.fields = vec![(Field::Pid, true), (Field::State, visible)];
         options.width = Width::Columns(width);
         let output = render(&options, &source)?;
-        let pids: Vec<_> = output
-            .lines()
-            .filter_map(|line| line.split_whitespace().next()?.parse::<i32>().ok())
-            .collect();
+        let summary = "Tasks: 3 total, 1 running, 1 sleep, 1 d-sleep, 0 stopped, 0 zombie";
+        let rows = if visible {
+            "  PID S\n   20 S\n   10 R\n   30 D\n\n"
+        } else {
+            "  PID\n   20\n   10\n   30\n\n"
+        };
+        let prime = SnapshotRequest::default()
+            .with(FieldGroup::Usage)
+            .with_system();
         assert_eq!(
             (
-                request.wants(FieldGroup::Threads),
-                request.wants(FieldGroup::Usage),
-                counts.running,
-                counts.sleeping,
-                pids
+                output.lines().nth(1),
+                output.split_once("  PID").map(|(_, tail)| tail),
+                source.1.take()
             ),
-            (true, true, 1, 1, vec![20, 10])
+            (
+                Some(summary.get(..width).unwrap_or(summary)),
+                rows.strip_prefix("  PID"),
+                vec![prime.clone(), prime.with(FieldGroup::Threads)]
+            )
         );
         Ok(())
     }
