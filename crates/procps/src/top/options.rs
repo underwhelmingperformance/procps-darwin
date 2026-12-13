@@ -34,6 +34,8 @@ bitflags::bitflags! {
         const SHOW_COLORS = 0x0000_0800;
         /// `b`: bold highlighting (`Show_HIBOLD`).
         const SHOW_HIBOLD = 0x0000_0400;
+        /// `B`: disable bold text (`View_NOBOLD`).
+        const VIEW_NOBOLD = 0x0000_0008;
         /// `y`: highlight running tasks (`Show_HIROWS`).
         const SHOW_HIROWS = 0x0000_0100;
         /// `c`: show command lines, not names (`Show_CMDLIN`).

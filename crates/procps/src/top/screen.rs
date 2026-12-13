@@ -9,7 +9,7 @@
 use std::io::{self, Write};
 
 use crate::top::{
-    options::WindowFlags,
+    options::{Options, WindowFlags},
     summary::Screen,
     terminfo::Capabilities,
     text::{delta, embody},
@@ -75,29 +75,47 @@ pub(crate) enum Cursor {
 
 /// The first window's palette (`DEF_RCFILE`), expanded once by `capsmk`.
 struct Palette {
-    red: Vec<u8>,
-    yellow: Vec<u8>,
+    summary: Vec<u8>,
+    messages: Vec<u8>,
+    heading: Vec<u8>,
+    task: Vec<u8>,
     highlight: Vec<u8>,
+    bold: Vec<u8>,
 }
 
 impl Palette {
-    fn new(caps: &Capabilities, flags: WindowFlags) -> Self {
+    fn new(caps: &Capabilities, options: &Options) -> Self {
+        let flags = options.window.flags;
         let colour = |index| {
-            if flags.contains(WindowFlags::SHOW_COLORS) {
-                caps.foreground(index)
-            } else {
-                Vec::new()
+            if flags.contains(WindowFlags::SHOW_COLORS)
+                && let Ok(index) = u8::try_from(index)
+            {
+                return caps.foreground(index);
             }
+            Vec::new()
         };
-        let highlight = if flags.contains(WindowFlags::SHOW_HIBOLD) {
-            caps.bold()
+        let bold = if flags.contains(WindowFlags::VIEW_NOBOLD) {
+            Vec::new()
         } else {
-            caps.reverse()
+            caps.bold().to_vec()
         };
+        let [summary, messages, heading, task, xy] =
+            options.saved.as_deref().map_or([1, 1, 3, -1, 1], |config| {
+                config.windows[config.current].colours
+            });
+        let mut highlight = colour(xy);
+        if flags.contains(WindowFlags::SHOW_HIBOLD) {
+            highlight.extend_from_slice(&bold);
+        } else {
+            highlight.extend_from_slice(caps.reverse());
+        }
         Self {
-            red: colour(1),
-            yellow: colour(3),
-            highlight: highlight.to_vec(),
+            summary: colour(summary),
+            messages: colour(messages),
+            heading: colour(heading),
+            task: colour(task),
+            highlight,
+            bold,
         }
     }
 }
@@ -155,10 +173,10 @@ pub(crate) struct Renderer<'a> {
 }
 
 impl<'a> Renderer<'a> {
-    pub(crate) fn new(caps: &'a Capabilities, flags: WindowFlags) -> Self {
+    pub(crate) fn new(caps: &'a Capabilities, options: &Options) -> Self {
         Self {
             caps,
-            palette: Palette::new(caps, flags),
+            palette: Palette::new(caps, options),
             screen: None,
             previous: Vec::new(),
             last_row_width: 0,
@@ -349,25 +367,23 @@ impl<'a> Renderer<'a> {
     fn attributes(&self, out: &mut Vec<u8>, style: Style) {
         let palette = &self.palette;
         match style {
-            Style::Normal | Style::Task => (),
-            Style::Bold => out.extend(self.caps.bold()),
-            Style::Summary => out.extend(&palette.red),
+            Style::Normal => (),
+            Style::Task => out.extend(&palette.task),
+            Style::Bold => out.extend(&palette.bold),
+            Style::Summary => out.extend(&palette.summary),
             Style::Message => {
-                out.extend(&palette.red);
+                out.extend(&palette.messages);
                 out.extend(self.caps.reverse());
             }
             Style::Prompt => {
-                out.extend(&palette.red);
-                out.extend(self.caps.bold());
+                out.extend(&palette.messages);
+                out.extend(&palette.bold);
             }
             Style::Header => {
-                out.extend(&palette.yellow);
+                out.extend(&palette.heading);
                 out.extend(self.caps.reverse());
             }
-            Style::Highlight => {
-                out.extend(&palette.red);
-                out.extend(&palette.highlight);
-            }
+            Style::Highlight => out.extend(&palette.highlight),
         }
     }
 }
@@ -382,7 +398,8 @@ mod tests {
     use crate::{
         system::testing::FakeSystem,
         top::{
-            options::WindowFlags,
+            config::Config,
+            options::Options,
             summary::Screen,
             terminfo::{self, Capabilities},
         },
@@ -436,9 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn the_current_window_selects_each_colour_independently() {
+        let caps = addressed();
+        let mut config = Config {
+            current: 2,
+            ..Config::default()
+        };
+        config.windows[2].colours = [6, 3, -1, 4, 5];
+        let options = Options::from(config);
+        let renderer = Renderer::new(&caps, &options);
+        let codes = [
+            Style::Summary,
+            Style::Message,
+            Style::Prompt,
+            Style::Header,
+            Style::Task,
+            Style::Highlight,
+        ]
+        .map(|style| {
+            let mut bytes = Vec::new();
+            renderer.attributes(&mut bytes, style);
+            String::from_utf8(bytes).expect("test attribute")
+        });
+        assert_eq!(
+            codes,
+            ["fg6", "fg3reverse", "fg3bold", "reverse", "fg4", "fg5bold"]
+        );
+    }
+
+    #[test]
     fn styles_change_even_when_the_bytes_do_not() -> io::Result<()> {
         let caps = addressed();
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let mut summary = Line::new(Style::Summary, "T:");
         summary.push(Style::Bold, " 3");
@@ -461,7 +507,7 @@ mod tests {
     #[test]
     fn the_monitor_cursor_follows_the_cached_final_row() -> io::Result<()> {
         let caps = addressed();
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let mut lines = [
             Line::default(),
@@ -493,7 +539,7 @@ mod tests {
     #[test]
     fn the_prompt_and_help_move_the_cursor_even_on_cached_lines() -> io::Result<()> {
         let caps = addressed();
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let mut prompt = Line::new(Style::Prompt, "d: ");
         prompt.push(Style::Normal, "1.2");
@@ -524,7 +570,7 @@ mod tests {
     #[test]
     fn dumb_repeats_whole_frames_and_clips_bytes_and_cells() -> io::Result<()> {
         let caps = terminal(&[]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let mut wide = Line::new(Style::Normal, "A");
         wide.push(Style::Bold, "日本語");
@@ -545,7 +591,7 @@ mod tests {
     #[test]
     fn dumb_separates_frames_only_after_a_row_of_text() -> io::Result<()> {
         let caps = terminal(&[]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [
             Line::new(Style::Normal, "top"),
@@ -562,7 +608,7 @@ mod tests {
     #[test]
     fn without_erase_do_not_pad_a_whole_terminal_of_unknown_height() -> io::Result<()> {
         let caps = terminal(&[(10, b"<%p1%d,%p2%d>")]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [
             Line::new(Style::Normal, "first"),
@@ -584,7 +630,7 @@ mod tests {
     #[test]
     fn missing_erase_capabilities_use_spaces_for_stale_cells() -> io::Result<()> {
         let caps = terminal(&[(5, b"clear"), (10, b"<%p1%d,%p2%d>")]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [
             Line::new(Style::Normal, "abcdef"),
@@ -605,7 +651,7 @@ mod tests {
     #[test]
     fn a_restricted_terminal_can_clear_but_not_address_rows() -> io::Result<()> {
         let caps = terminal(&[(5, b"clear"), (16, b"normal"), (27, b"bold"), (39, b"off")]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [Line::new(Style::Prompt, "delay")];
         renderer.render(
@@ -621,7 +667,7 @@ mod tests {
     #[test]
     fn c1_controls_are_not_commands_or_parts_of_wide_characters() -> io::Result<()> {
         let caps = terminal(&[]);
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [Line::new(Style::Normal, b"\x9b\xc2\x9b\xff\xe5\x9b\x9b12")];
         renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
@@ -632,7 +678,7 @@ mod tests {
     #[test]
     fn resize_invalidation_and_failed_writes_force_a_full_repaint() -> io::Result<()> {
         let caps = addressed();
-        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut renderer = Renderer::new(&caps, &Options::default());
         let mut output = Vec::new();
         let lines = [Line::new(Style::Normal, "abcdef")];
         renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
