@@ -182,6 +182,7 @@ impl<'a> Monitor<'a> {
 
     fn paint(&mut self, stdout: &mut impl Write) -> io::Result<()> {
         self.redraw = false;
+        self.input.start_message_timer(Instant::now());
         // The snapshot worker can log to the same terminal. Read the count
         // first so the next paint notices writes during this one.
         let writes = crate::observability::terminal_log_writes();
@@ -224,7 +225,7 @@ impl<'a> Monitor<'a> {
                     self.startup_message = Some(message);
                     return Ok(false);
                 }
-                self.input.message(message, Instant::now());
+                self.input.defer_message(message);
                 self.due = None;
                 self.redraw = true;
             }
@@ -307,7 +308,7 @@ impl<'a> Monitor<'a> {
         self.display
             .update(&mut frames, &mut self.sampler, self.options, &reading);
         if let Some(message) = self.startup_message.take() {
-            self.input.message(message, Instant::now());
+            self.input.defer_message(message);
             self.due = None;
         }
         self.paint(stdout)?;
@@ -373,12 +374,12 @@ impl<'a> Monitor<'a> {
             // input and signals, even during setup and the last frame of -n.
             let pending = stdout.pending();
             if pending.is_none() {
-                if finished {
-                    return Ok(());
-                }
                 if self.redraw {
                     self.paint(stdout)?;
                     continue;
+                }
+                if finished {
+                    return Ok(());
                 }
                 self.request(&mut worker)?;
             }
@@ -654,9 +655,12 @@ mod tests {
             assert!(!monitor.action(super::Action::Save, &mut output)?);
         }
         assert_eq!((monitor.redraw, output.as_slice()), (true, &[][..]));
+        let later = Instant::now() + Duration::from_secs(5);
+        assert_eq!(monitor.input.expire(later), super::Action::None);
         monitor.paint(&mut output)?;
         assert!(!monitor.redraw);
-        assert_ne!(output, Vec::<u8>::new());
+        assert!(monitor.input.deadline().is_some());
+        assert!(output.windows(6).any(|bytes| bytes == b"Failed"));
         Ok(())
     }
 

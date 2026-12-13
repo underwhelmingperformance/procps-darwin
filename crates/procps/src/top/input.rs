@@ -65,7 +65,10 @@ enum Page {
     Monitor,
     Help,
     Delay(Editor),
-    Message { text: String, until: Instant },
+    Message {
+        text: String,
+        until: Option<Instant>,
+    },
 }
 
 pub(super) struct Input {
@@ -201,7 +204,7 @@ impl Input {
 
     pub(super) const fn deadline(&self) -> Option<Instant> {
         match self.page {
-            Page::Message { until, .. } => Some(until),
+            Page::Message { until, .. } => until,
             _ => self.key_deadline,
         }
     }
@@ -307,12 +310,20 @@ impl Input {
         Action::Redraw
     }
 
-    pub(super) fn message(&mut self, text: impl Into<String>, now: Instant) -> Action {
-        self.page = Page::Message {
-            text: text.into(),
-            until: now + MESSAGE_TIME,
-        };
+    fn message(&mut self, text: &str, now: Instant) -> Action {
+        self.defer_message(text.to_owned());
+        self.start_message_timer(now);
         Action::Redraw
+    }
+
+    pub(super) fn defer_message(&mut self, text: String) {
+        self.page = Page::Message { text, until: None };
+    }
+
+    pub(super) fn start_message_timer(&mut self, now: Instant) {
+        if let Page::Message { until, .. } = &mut self.page {
+            until.get_or_insert_with(|| now + MESSAGE_TIME);
+        }
     }
 
     fn submit(&mut self, line: String, now: Instant) -> Action {
