@@ -21,6 +21,7 @@ workspace = true
 [dependencies]
 derive_more.workspace = true
 libc.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
@@ -29,7 +30,7 @@ tracing.workspace = true
 assert_matches.workspace = true
 pretty_assertions.workspace = true
 rstest.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs", "pty"] }
 tempfile.workspace = true
 
 [features]

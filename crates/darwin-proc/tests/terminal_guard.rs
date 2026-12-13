@@ -1,0 +1,224 @@
+// SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Runs each signal case in a child with a private pseudo-terminal on stdin.
+
+use std::{
+    io,
+    os::unix::process::ExitStatusExt,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use assert_matches::assert_matches;
+use darwin_proc::{Pid, TerminalEvent, TerminalGuard, TerminalSignal};
+use pretty_assertions::assert_eq;
+use rstest::rstest;
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{Mode, OFlags, open},
+    pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
+    termios::{
+        InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, tcgetattr,
+        tcsetattr, ttyname,
+    },
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const CASE: &str = "DARWIN_PROC_TERMINAL_CASE";
+const SLAVE: &str = "DARWIN_PROC_TERMINAL_SLAVE";
+
+fn notify(event: TerminalEvent) -> TerminalSignal {
+    TerminalSignal::Notify(event)
+}
+
+fn check_events(guard: &mut TerminalGuard) -> Result<()> {
+    let timeout = Timespec::try_from(Duration::from_secs(2))?;
+    assert_eq!(guard.drain()?, vec![]);
+    for (signal, event) in [
+        (libc::SIGWINCH, TerminalEvent::Resize),
+        (libc::SIGTSTP, TerminalEvent::Suspend),
+        (libc::SIGTTIN, TerminalEvent::Suspend),
+        (libc::SIGTTOU, TerminalEvent::Suspend),
+        (libc::SIGCONT, TerminalEvent::Continue),
+        (libc::SIGHUP, TerminalEvent::Quit),
+    ] {
+        Pid::current().send_signal(signal)?;
+        let mut fds = [PollFd::new(&*guard, PollFlags::IN)];
+        assert_eq!(
+            rustix::io::retry_on_intr(|| poll(&mut fds, Some(&timeout)))?,
+            1
+        );
+        assert_eq!(guard.drain()?, vec![event]);
+        assert_eq!(guard.drain()?, vec![]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "the parent supplies a private pseudo-terminal"]
+fn child() -> Result<()> {
+    let case = std::env::var(CASE)?;
+    assert_eq!(
+        ttyname(io::stdin(), Vec::new())?.to_str()?,
+        std::env::var(SLAVE)?
+    );
+    let saved = tcgetattr(io::stdin())?;
+    let responses = [
+        (libc::SIGWINCH, notify(TerminalEvent::Resize)),
+        (libc::SIGCONT, notify(TerminalEvent::Continue)),
+        (libc::SIGTSTP, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTIN, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTOU, notify(TerminalEvent::Suspend)),
+        (libc::SIGHUP, notify(TerminalEvent::Quit)),
+        (
+            libc::SIGTERM,
+            TerminalSignal::Default {
+                message: b"fatal\n".to_vec(),
+            },
+        ),
+        (
+            libc::SIGURG,
+            TerminalSignal::Default {
+                message: b"ignored\n".to_vec(),
+            },
+        ),
+    ];
+    for &(signal, _) in &responses {
+        darwin_proc::unblock_signal(signal)?;
+    }
+    assert_matches!(
+        TerminalGuard::install([(libc::SIGKILL, notify(TerminalEvent::Quit))], vec![]).map(drop),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL)
+    );
+    let mut guard = TerminalGuard::install(responses, b"reset".to_vec())?;
+    assert_matches!(TerminalGuard::install([], vec![]).map(drop), Err(error) if error.raw_os_error() == Some(libc::EBUSY));
+    // Termios has no Eq; Debug includes all the flags, control bytes and
+    // speeds.
+    assert_eq!(
+        format!("{:?}", tcgetattr(io::stdin())?),
+        format!("{saved:?}")
+    );
+    guard.enter()?;
+    let mut expected = saved.clone();
+    expected.local_modes.insert(LocalModes::ISIG);
+    expected.local_modes.remove(
+        LocalModes::ECHO
+            | LocalModes::ECHOCTL
+            | LocalModes::ECHOE
+            | LocalModes::ICANON
+            | LocalModes::NOFLSH,
+    );
+    expected.input_modes.insert(InputModes::BRKINT);
+    expected.input_modes.remove(InputModes::IGNBRK);
+    expected
+        .output_modes
+        .remove(OutputModes::from_bits_retain(libc::TAB3));
+    expected.special_codes[SpecialCodeIndex::VMIN] = 1;
+    expected.special_codes[SpecialCodeIndex::VTIME] = 0;
+    assert_eq!(
+        format!("{:?}", tcgetattr(io::stdin())?),
+        format!("{expected:?}")
+    );
+
+    match case.as_str() {
+        "events" => {
+            check_events(&mut guard)?;
+            guard.restore()?;
+            assert_eq!(
+                format!("{:?}", tcgetattr(io::stdin())?),
+                format!("{saved:?}")
+            );
+            guard.enter()?;
+            assert_eq!(
+                format!("{:?}", tcgetattr(io::stdin())?),
+                format!("{expected:?}")
+            );
+            drop(guard);
+            drop(TerminalGuard::install([], vec![])?);
+        }
+        "fatal" | "ignored" => {
+            let signal = if case == "fatal" {
+                libc::SIGTERM
+            } else {
+                libc::SIGURG
+            };
+            Pid::current().send_signal(signal)?;
+            // Another libtest thread may receive the signal. Do not drop
+            // the guard while the kernel is still delivering it.
+            std::thread::park_timeout(Duration::from_secs(2));
+            return Err("the emergency handler did not exit".into());
+        }
+        "unwind" => panic!("unwinding while the guard owns the terminal"),
+        _ => return Err("unknown case".into()),
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::events("events", Some(0), None, b"")]
+#[case::unwind("unwind", Some(101), None, b"")]
+#[case::default_action("fatal", None, Some(libc::SIGTERM), b"fatal\n")]
+#[case::discarded("ignored", Some(1), None, b"ignored\n")]
+fn restores_the_original_terminal(
+    #[case] name: &str,
+    #[case] code: Option<i32>,
+    #[case] signal: Option<i32>,
+    #[case] diagnostic: &[u8],
+) -> Result<()> {
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+    grantpt(&controller)?;
+    unlockpt(&controller)?;
+    let path = ptsname(&controller, Vec::new())?;
+    let slave = open(
+        path.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )?;
+    let mut initial = tcgetattr(&slave)?;
+    initial.local_modes.remove(LocalModes::ISIG);
+    initial.local_modes.insert(LocalModes::NOFLSH);
+    initial
+        .output_modes
+        .insert(OutputModes::from_bits_retain(libc::TAB3));
+    initial.input_modes.insert(InputModes::IGNBRK);
+    initial.special_codes[SpecialCodeIndex::VMIN] = 4;
+    initial.special_codes[SpecialCodeIndex::VTIME] = 3;
+    tcsetattr(&slave, OptionalActions::Now, &initial)?;
+    let saved = tcgetattr(&slave)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["child", "--exact", "--ignored", "--quiet"])
+        .env(CASE, name)
+        .env("RUST_BACKTRACE", "0")
+        .env(SLAVE, path.to_str()?)
+        .stdin(slave.try_clone()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err("terminal child timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output()?;
+    assert_eq!(
+        (output.status.code(), output.status.signal()),
+        (code, signal),
+        "{output:?}"
+    );
+    assert!(
+        output.stdout.windows(5).any(|bytes| bytes == b"reset"),
+        "{output:?}"
+    );
+    if !diagnostic.is_empty() {
+        assert_eq!(output.stderr, diagnostic);
+    }
+    assert_eq!(format!("{:?}", tcgetattr(&slave)?), format!("{saved:?}"));
+    Ok(())
+}

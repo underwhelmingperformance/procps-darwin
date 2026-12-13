@@ -34,6 +34,7 @@ mod sysctl;
 mod system;
 mod task;
 mod terminal;
+mod terminal_guard;
 mod thread;
 mod time;
 mod user;
@@ -58,5 +59,6 @@ pub use startup::{
 pub use strerror::strerror;
 pub use system::{Host, LoadAverage, Memory, ProcessorTicks, Swap, TaskTotals};
 pub use task::{SchedulingPolicy, TaskInfo, TaskMemory};
+pub use terminal_guard::{TerminalEvent, TerminalGuard, TerminalSignal};
 pub use thread::{RunState, ThreadInfo};
 pub use user::{Gid, Uid};
