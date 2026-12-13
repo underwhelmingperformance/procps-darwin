@@ -1799,11 +1799,15 @@ cursor state with the Linux reference. See [verification][terminal-tests].
 #### 8.2 Configuration
 
 Read older `toprc` files and save with `W` in procps-ng 4.0.8's `o` format,
-including each window's `swap_off` setting. procps-ng 4.0.8 reads `~/.toprc` if
-it can open that file, and otherwise `$XDG_CONFIG_HOME/procps/toprc`, with
-`~/.config` in place of `$XDG_CONFIG_HOME` when that variable is unset or not an
-absolute path. When neither file can be opened, it reads `/etc/topdefaultrc`. A
-`toprc` from a Linux machine should load without errors.
+including each window's `swap_off` setting. Preserve all four windows and the
+reserved field entries. Do not interpret reserved entries as Darwin fields.
+
+Use the basename of `argv[0]`. For `top`, try `~/.toprc` first and then
+`$XDG_CONFIG_HOME/procps/toprc`. For `top-ng`, the corresponding paths are
+`~/.top-ngrc` and `$XDG_CONFIG_HOME/procps/top-ngrc`. Fall back to `~/.config`
+when `XDG_CONFIG_HOME` is unset or relative. Read `/etc/topdefaultrc` only when
+neither personal file opens. Validate the first file that opens before parsing
+options. Even `-A` and `-V` report an incompatible file and exit 1.
 
 #### 8.3 Sorting and fields
 
