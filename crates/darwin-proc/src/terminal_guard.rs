@@ -19,12 +19,18 @@ use std::{
     },
 };
 
-use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, OutputModes, QueueSelector, SpecialCodeIndex, Termios,
-    tcflush, tcgetattr, tcsetattr,
+use rustix::{
+    process::{Signal, getpid, kill_process},
+    termios::{
+        InputModes, LocalModes, OptionalActions, OutputModes, QueueSelector, SpecialCodeIndex,
+        Termios, tcflush, tcgetattr, tcsetattr,
+    },
 };
 
-use crate::catch::{self, Installer, Kernel, SIGNAL_COUNT};
+use crate::{
+    SignalSet,
+    catch::{self, Installer, Kernel, SIGNAL_COUNT},
+};
 
 /// Work for the terminal loop, not for the signal handler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,6 +164,47 @@ fn wake(writer: &UnixStream) {
     }
 }
 
+struct PreviousMask(libc::sigset_t);
+
+impl PreviousMask {
+    fn restore(&self) -> io::Result<()> {
+        // SAFETY: restore this thread's previous mask without requesting
+        // the temporary one.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, ptr::null_mut()) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PreviousMask {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+fn with_blocked<T>(signal: i32, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let mut block = 0;
+    let mut previous = 0;
+    // SAFETY: both signal sets are valid Darwin sigset_t values and
+    // pthread_sigmask writes the old mask to `previous` on success.
+    let result = unsafe {
+        libc::sigaddset(&raw mut block, signal);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const block, &raw mut previous)
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result));
+    }
+    let mask = PreviousMask(previous);
+    let value = action()?;
+    mask.restore()?;
+    // Drop handles errors and unwinding only.
+    std::mem::forget(mask);
+    Ok(value)
+}
+
 impl Session {
     fn notify(&self, event: TerminalEvent) {
         if event.queue(&self.pending) {
@@ -176,28 +223,9 @@ impl Session {
     /// with TOSTOP clear. Block it only while returning the tty, not when
     /// entering interactive mode. The emergency handler already blocks it.
     fn restore_input(&self) -> io::Result<()> {
-        let mut block = 0;
-        let mut previous = 0;
-        // SAFETY: both signal sets are valid Darwin sigset_t values and
-        // pthread_sigmask writes the old mask to `previous` on success.
-        let result = unsafe {
-            libc::sigaddset(&raw mut block, libc::SIGTTOU);
-            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const block, &raw mut previous)
-        };
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
-        }
-        let restored = rustix::io::retry_on_intr(|| self.reset_input());
-        // SAFETY: restore this thread's previous mask without requesting
-        // the temporary one.
-        let result = unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const previous, ptr::null_mut())
-        };
-        restored?;
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
-        }
-        Ok(())
+        with_blocked(libc::SIGTTOU, || {
+            Ok(rustix::io::retry_on_intr(|| self.reset_input())?)
+        })
     }
 
     fn finish_entry(&self) {
@@ -478,6 +506,64 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Blocks `SIGCONT` while starting a worker, so the worker inherits the
+    /// block and only the terminal owner can run the continue handler.
+    /// Restores the caller's previous mask even if the operation fails.
+    ///
+    /// ```
+    /// use darwin_proc::TerminalGuard;
+    ///
+    /// let worker = TerminalGuard::with_continue_blocked(|| std::thread::Builder::new().spawn(|| ()))?;
+    /// worker.join().expect("the worker finished");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from `pthread_sigmask` or the operation.
+    pub fn with_continue_blocked<T>(action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        with_blocked(libc::SIGCONT, action)
+    }
+
+    /// Sends this process `SIGSTOP` unless a continue or quit has been
+    /// queued since the last drain. Leaves events for the loop to drain.
+    /// Start all workers with [`Self::with_continue_blocked`] and call this
+    /// on the owner after restoring the terminal.
+    ///
+    /// ```no_run
+    /// # let mut guard = darwin_proc::TerminalGuard::install([], vec![])?;
+    /// guard.restore()?;
+    /// guard.stop_unless_continued()?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from `pthread_sigmask`, `sigpending` or `kill`.
+    pub fn stop_unless_continued(&self) -> io::Result<()> {
+        let owner = getpid();
+        Self::with_continue_blocked(|| {
+            // No continue handler can run between this check and SIGSTOP.
+            // Check the bits, not the socket: a wakeup may be in flight.
+            let cancel = TerminalEvent::Continue as u8 | TerminalEvent::Quit as u8;
+            if self.session.pending.load(Ordering::Acquire) & cancel != 0 {
+                return Ok(());
+            }
+            // Also honour a SIGCONT waiting in the kernel at the point
+            // we commit to stopping. Restoring the mask lets the handler
+            // queue Continue, just as it does after a normal resumption.
+            let mut pending = 0;
+            // SAFETY: sigpending writes one Darwin sigset_t on success.
+            if unsafe { libc::sigpending(&raw mut pending) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if !SignalSet::from(pending).contains(libc::SIGCONT) {
+                kill_process(owner, Signal::STOP)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Takes the pending events without waiting. Repeated notifications
     /// coalesce and only the latest suspension or continuation remains.
     /// A quit comes first so it can take precedence over suspension.
@@ -545,7 +631,35 @@ mod tests {
     use super::{
         Entry,
         TerminalEvent::{Continue, Quit, Resize, Suspend},
+        TerminalGuard,
     };
+
+    fn mask() -> libc::sigset_t {
+        let mut current = 0;
+        // SAFETY: a null new mask leaves the calling thread's mask
+        // unchanged. The old mask fits in `current`.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut current) };
+        assert_eq!(result, 0);
+        current
+    }
+
+    #[test]
+    fn only_the_worker_keeps_sigcont_blocked() -> io::Result<()> {
+        crate::unblock_signal(libc::SIGCONT).expect("unblock SIGCONT on the owner");
+        let original = mask();
+        let worker =
+            TerminalGuard::with_continue_blocked(|| std::thread::Builder::new().spawn(mask))?;
+        let inherited = worker.join().expect("the worker read its mask");
+        assert_eq!(
+            (inherited, mask()),
+            (original | (1 << (libc::SIGCONT - 1)), original)
+        );
+        let failed =
+            TerminalGuard::with_continue_blocked(|| Err::<(), _>(io::ErrorKind::Other.into()));
+        assert_eq!((failed.is_err(), mask()), (true, original));
+        Ok(())
+    }
 
     #[test]
     fn a_failed_wakeup_makes_the_reader_observe_eof() -> io::Result<()> {
