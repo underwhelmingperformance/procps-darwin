@@ -38,8 +38,9 @@ fn style(cell: &Cell) -> String {
     style
 }
 
-/// Only the default single-window summary with `-1` is used. Its graph
-/// blocks encode live measurements in their attributes as well as their
+/// With procps-ng 4.0.8's defaults, `-1` combines the per-CPU entries into
+/// one `%Cpu(s)` row. Terminal scripts must give `-1` exactly once.
+/// Graph blocks encode live measurements in their attributes as well as their
 /// text. Keep both brackets, the graph width and the styles outside it.
 fn mask_summary(text: &mut String, styles: &mut [String]) {
     if let Some(load) = text.strip_prefix("top - ") {
