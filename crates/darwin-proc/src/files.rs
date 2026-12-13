@@ -71,6 +71,31 @@ impl Pid {
     /// fails for another reason.
     #[tracing::instrument(level = "debug", err(level = "debug"))]
     pub fn file_descriptors(self) -> Result<Vec<RawFd>, Error> {
+        self.read_descriptors(|entries| entries.iter().map(|info| info.proc_fd).collect())
+    }
+
+    /// Counts open descriptors without copying their numbers into a second
+    /// list.
+    ///
+    /// ```
+    /// use darwin_proc::Pid;
+    ///
+    /// assert!(Pid::current().file_descriptor_count()? > 0);
+    /// # Ok::<(), darwin_proc::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::file_descriptors`].
+    #[tracing::instrument(level = "debug", err(level = "debug"))]
+    pub fn file_descriptor_count(self) -> Result<usize, Error> {
+        self.read_descriptors(<[_]>::len)
+    }
+
+    fn read_descriptors<T>(
+        self,
+        project: impl FnOnce(&[libc::proc_fdinfo]) -> T,
+    ) -> Result<T, Error> {
         let error = |source| self.live_error(Call::FileDescriptors, source);
 
         loop {
@@ -82,7 +107,7 @@ impl Pid {
             // after the kernel reported the size, so the list may be
             // incomplete.
             if let Some(count) = libproc::file_descriptors(self, &mut buffer).map_err(error)? {
-                return Ok(buffer[..count].iter().map(|info| info.proc_fd).collect());
+                return Ok(project(&buffer[..count]));
             }
         }
     }
