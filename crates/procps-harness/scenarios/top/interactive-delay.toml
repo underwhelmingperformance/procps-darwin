@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "the second delay prompt shows the value entered at the first prompt"
+command = ["top", "-1", "-c", "-d", "60", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { delay = "prompt" },
+  { seconds = 45 },
+  { enter = "monitor" },
+  { delay = "prompt" },
+  { enter = "monitor" },
+  { quit = "exit" },
+]
