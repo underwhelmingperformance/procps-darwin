@@ -11,7 +11,7 @@ use std::{
 use crate::{Call, Error};
 
 /// Darwin's signals are numbered from 1 to 31.
-const SIGNAL_COUNT: usize = 32;
+pub(crate) const SIGNAL_COUNT: usize = 32;
 
 /// What the handler that [`catch_signals`] installs does when a signal
 /// arrives. The handler first blocks every signal, and then writes the
@@ -88,13 +88,13 @@ static STATE: AtomicU8 = AtomicU8::new(IDLE);
 pub fn catch_signals(
     responses: impl IntoIterator<Item = (libc::c_int, SignalResponse)>,
 ) -> Result<(), Error> {
-    catch_with(responses, &mut Kernel)
+    catch_with(responses, &mut Kernel(handle))
 }
 
 /// How [`catch_signals`] replaces the action of a signal, so that tests can
 /// make `sigaction(2)` fail.
-trait Installer {
-    /// Installs [`handle`] for `signal`, and returns the action that it
+pub(crate) trait Installer {
+    /// Installs the handler for `signal`, and returns the action that it
     /// replaced.
     fn install(&mut self, signal: libc::c_int) -> io::Result<libc::sigaction>;
 
@@ -103,11 +103,11 @@ trait Installer {
     fn restore(&mut self, signal: libc::c_int, previous: &libc::sigaction);
 }
 
-/// The kernel, which installs handlers with `sigaction(2)`.
-struct Kernel;
+/// Installs an async-signal-safe handler with `sigaction(2)`.
+pub(crate) struct Kernel(pub(crate) extern "C" fn(libc::c_int));
 
 impl Installer for Kernel {
-    /// Installs [`handle`] for `signal`, with every signal blocked while it
+    /// Installs the handler for `signal`, with every signal blocked while it
     /// runs and without `SA_RESTART`, as procps-ng's `ps` installs its
     /// handler.
     fn install(&mut self, signal: libc::c_int) -> io::Result<libc::sigaction> {
@@ -119,15 +119,15 @@ impl Installer for Kernel {
         }
 
         let action = libc::sigaction {
-            sa_sigaction: handle as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            sa_sigaction: self.0 as libc::sighandler_t,
             // SAFETY: `sigfillset` initialised the set.
             sa_mask: unsafe { mask.assume_init() },
             sa_flags: 0,
         };
         let mut previous = MaybeUninit::<libc::sigaction>::uninit();
 
-        // SAFETY: `action` is a valid `sigaction` whose handler is `handle`,
-        // which only calls async-signal-safe functions, and `previous` has
+        // SAFETY: both handlers installed by this crate call only
+        // async-signal-safe functions, and `previous` has
         // room for the action that `sigaction` replaces.
         let result = unsafe { libc::sigaction(signal, &raw const action, previous.as_mut_ptr()) };
 
@@ -151,7 +151,7 @@ impl Installer for Kernel {
 
 /// The index of `signal` in a [`Table`], or `None` for a number outside
 /// Darwin's range.
-fn index(signal: libc::c_int) -> Option<usize> {
+pub(crate) fn index(signal: libc::c_int) -> Option<usize> {
     usize::try_from(signal)
         .ok()
         .filter(|index| (1..SIGNAL_COUNT).contains(index))
@@ -302,13 +302,11 @@ fn catch_with(
     Ok(())
 }
 
-/// Writes all of `bytes` on standard error, and ignores a failure, as
-/// procps-ng does in its handler.
-fn write_stderr(mut bytes: &[u8]) {
+/// Writes all of `bytes`, ignoring a failure as procps-ng does in its handler.
+pub(crate) fn write_bytes(fd: libc::c_int, mut bytes: &[u8]) {
     while !bytes.is_empty() {
         // SAFETY: `bytes` is valid for reads of its length.
-        let written =
-            unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
 
         match usize::try_from(written) {
             Ok(written) if written > 0 => bytes = &bytes[written..],
@@ -342,14 +340,14 @@ extern "C" fn handle(signal: libc::c_int) {
 
     match response {
         Some(SignalResponse::Exit { message, status }) => {
-            write_stderr(message);
+            write_bytes(libc::STDERR_FILENO, message);
 
             // SAFETY: `_exit` ends the process without running any code of
             // the process.
             unsafe { libc::_exit(libc::c_int::from(*status)) }
         }
         Some(SignalResponse::Default { message }) => {
-            write_stderr(message);
+            write_bytes(libc::STDERR_FILENO, message);
             take_default_action(signal);
         }
         None => take_default_action(signal),
@@ -359,7 +357,7 @@ extern "C" fn handle(signal: libc::c_int) {
 /// Restores the default action of `signal`, unblocks `signal` and sends it to
 /// this process, and exits with status 1 if the action does not end the
 /// process.
-fn take_default_action(signal: libc::c_int) {
+pub(crate) fn take_default_action(signal: libc::c_int) -> ! {
     let mut only = MaybeUninit::<libc::sigset_t>::uninit();
 
     // SAFETY: `SIG_DFL` installs no handler. `sigemptyset` and `sigaddset`
