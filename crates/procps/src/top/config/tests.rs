@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::io::Write;
+use std::{io::Write, time::Duration};
 
 use pretty_assertions::assert_eq;
 use rstest::rstest;
@@ -10,9 +10,69 @@ use rstest::rstest;
 use super::{Config, Invalid};
 use crate::top::{
     fields::Field,
-    options::{CpuMode, Graph, Scale, Window, WindowFlags},
+    options::{CpuMode, Graph, Options, Scale, Window, WindowFlags},
     parser,
 };
+
+#[test]
+fn a_save_updates_the_selected_window_and_the_live_delay() -> Result<(), Invalid> {
+    let mut expected = Config::decode(&linux(b'o'))?;
+    let mut options = Options::from(expected.clone());
+    options.window.sort = Field::Footprint;
+    options.summary_scale = Scale::Kibibytes;
+    let delay = Duration::from_millis(375);
+    expected.windows[2].window.sort = Field::Footprint;
+    expected.summary_scale = Scale::Kibibytes;
+    expected.delay = delay;
+    let bytes = Config::for_save(&options, delay).encode();
+    assert_eq!(Config::decode(&bytes)?, expected);
+    Ok(())
+}
+
+#[test]
+fn darwin_v1_round_trips_every_setting() {
+    let mut saved = Config {
+        current: 3,
+        alternate: true,
+        cpu_mode: CpuMode::Solaris,
+        delay: Duration::new(1_234, 1_234_567),
+        summary_scale: Scale::Exbibytes,
+        task_scale: Scale::Pebibytes,
+        fixed_widest: -1,
+        zero_suppress: true,
+        tics_scaled: 6,
+        trailing: b"\nfilter\t\xff\n\nfile\tA\t/path\0".to_vec(),
+        ..Config::default()
+    };
+    assert_eq!(saved.windows[0].window, Window::default());
+    for (i, window) in saved.windows.iter_mut().enumerate() {
+        window.window.fields.reverse();
+        window.window.fields[i].1 = true;
+        window.window.sort = window.window.fields[i].0;
+    }
+    let second = &mut saved.windows[1];
+    second.name = b"\xff".to_vec();
+    second.window.flags = WindowFlags::from_bits_retain(0xff00_0123);
+    second.window.max_tasks = 42;
+    second.window.graph_cpus = Graph::Numbers;
+    second.window.double_up = 7;
+    second.window.combine_cpus = 12;
+    second.colours = [-1, 255, 100, 30, 99];
+    second.core_types = 3;
+    second.cores_vs_cpus = true;
+    second.window.swap_off = 2;
+    let bytes = saved.encode();
+    assert!(bytes.windows(b"Darwin v1".len()).any(|w| w == b"Darwin v1"));
+    assert!(
+        bytes
+            .split(|&b| b == b'\n')
+            .nth(1)
+            .expect("header")
+            .starts_with(b"Id:D,")
+    );
+    assert!(bytes.ends_with(&saved.trailing));
+    assert_eq!(Config::decode(&bytes), Ok(saved));
+}
 
 fn linux(id: u8) -> Vec<u8> {
     let mut file = format!(
@@ -143,6 +203,7 @@ fn linux_versions(
             );
         }
     }
+    assert_eq!(Config::decode(&config.encode()), Ok(config));
 }
 
 #[rstest]
@@ -192,6 +253,20 @@ fn configs_file_keeps_missing_globals_and_resets_out_of_range_values() {
     file.extend_from_slice(b", Task_mscale=5, Zero_suppress=-1, Tics_scaled=7");
     expected.task_scale = Scale::Kibibytes;
     assert_eq!(Config::decode(&file), Ok(expected));
+}
+
+#[test]
+fn darwin_v1_requires_both_the_version_and_the_complete_record() {
+    let saved = Config::default();
+    let file = saved.encode();
+    assert_eq!(Config::decode(&file), Ok(saved));
+    let text = String::from_utf8(file).expect("ASCII defaults");
+    assert_eq!(
+        Config::decode(text.replace("Darwin v1", "Darwin v2").as_bytes()),
+        Err(Invalid::File)
+    );
+    let (truncated, _) = text.split_once("Fixed_widest").expect("globals");
+    assert_eq!(Config::decode(truncated.as_bytes()), Err(Invalid::File));
 }
 
 #[test]

@@ -5,9 +5,12 @@
 //! Checks how interactive `top` uses and restores its terminal.
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Write},
-    os::{fd::OwnedFd, unix::fs::FileExt},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::FileExt, process::CommandExt},
+    },
     process::{Child, Command},
     thread,
     time::{Duration, Instant},
@@ -38,7 +41,7 @@ struct Top {
     terminal: OwnedFd,
     original: Termios,
     stderr: File,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl Top {
@@ -52,6 +55,17 @@ impl Top {
         logging: bool,
         output: Option<File>,
         erase: Option<u8>,
+    ) -> io::Result<Self> {
+        Self::launch(args, source, logging, output, erase, tempfile::tempdir()?)
+    }
+
+    fn launch(
+        args: &[&str],
+        source: &str,
+        logging: bool,
+        output: Option<File>,
+        erase: Option<u8>,
+        home: tempfile::TempDir,
     ) -> io::Result<Self> {
         let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
         rustix::io::fcntl_setfd(&controller, rustix::io::FdFlags::CLOEXEC)?;
@@ -83,7 +97,6 @@ impl Top {
         tcsetattr(&terminal, OptionalActions::Now, &settings)?;
         let original = tcgetattr(&terminal)?;
 
-        let home = tempfile::tempdir()?;
         let stderr = tempfile::tempfile()?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_top"));
         command
@@ -111,7 +124,7 @@ impl Top {
             terminal,
             original,
             stderr,
-            _home: home,
+            home,
         })
     }
 
@@ -262,6 +275,74 @@ fn delay_prompt_uses_the_original_erase_setting(
     top.wait_for_text(expected)?;
     top.signal(Signal::TERM)?;
     top.exit(0)?;
+    Ok(())
+}
+
+#[rstest]
+#[case::version("top", "-V")]
+#[case::defaults("top-ng", "-A")]
+fn malformed_personal_settings_precede_options(
+    #[case] program: &str,
+    #[case] option: &str,
+) -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let legacy = home.path().join(format!(".{program}rc"));
+    fs::write(&legacy, b"invalid\n")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_top"))
+        .arg0(program)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("LC_ALL", "C")
+        .arg(option)
+        .output()?;
+    assert_eq!(
+        (output.status.code(), output.stdout, output.stderr),
+        (
+            Some(1),
+            Vec::new(),
+            format!(
+                "{program}: incompatible rcfile, you should delete '{}'\n",
+                legacy.display()
+            )
+            .into_bytes()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn write_saves_live_settings_and_replaces_the_personal_file() -> io::Result<()> {
+    let mut top = Top::start(&["-d", "60", "-o", "FOOT"], "local", false)?;
+    top.frame()?;
+    top.controller.write_all(b"d")?;
+    top.wait_for_text("Change delay from 60.0")?;
+    top.controller.write_all(b"7.25\r")?;
+    top.wait_for_text("\x1b[?25l")?;
+    top.controller.write_all(b"W")?;
+    top.wait_for_text("Wrote configuration")?;
+    top.controller.write_all(b"q")?;
+    top.exit(0)?;
+
+    let first = fs::read(top.home.path().join(".config/procps/toprc"))?;
+    let home = tempfile::tempdir()?;
+    let legacy = home.path().join(".toprc");
+    fs::write(&legacy, &first)?;
+    let mut next = Top::launch(&[], "local", false, None, None, home)?;
+    next.frame()?;
+    next.controller.write_all(b"d")?;
+    next.wait_for_text("Change delay from 7.2")?;
+    next.controller.write_all(b"9\r")?;
+    next.wait_for_text("\x1b[?25l")?;
+    next.controller.write_all(b"W")?;
+    next.wait_for_text("Wrote configuration")?;
+    next.controller.write_all(b"q")?;
+    next.exit(0)?;
+    let second = fs::read(&legacy)?;
+    assert_ne!(first, second);
+    let files = fs::read_dir(next.home.path())?
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(files, vec![legacy]);
     Ok(())
 }
 

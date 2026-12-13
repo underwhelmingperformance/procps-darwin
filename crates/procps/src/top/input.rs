@@ -37,6 +37,7 @@ pub(super) enum Action {
     Redraw,
     /// Return to monitoring and request a fresh data frame.
     Refresh,
+    Save,
     Quit,
 }
 
@@ -64,13 +65,14 @@ enum Page {
     Monitor,
     Help,
     Delay(Editor),
-    Message { text: &'static str, until: Instant },
+    Message { text: String, until: Instant },
 }
 
 pub(super) struct Input {
     page: Page,
     secure: bool,
     cumulative: bool,
+    window: Vec<u8>,
     delay: Duration,
     history: Vec<String>,
     overwrite: bool,
@@ -85,6 +87,14 @@ impl Input {
             page: Page::Monitor,
             secure: options.secure,
             cumulative: options.window.flags.contains(WindowFlags::SHOW_CTIMES),
+            window: options.saved.as_deref().map_or_else(
+                || b"1:Def".to_vec(),
+                |config| {
+                    let mut label = format!("{}:", config.current + 1).into_bytes();
+                    label.extend(&config.windows[config.current].name);
+                    label
+                },
+            ),
             delay: options.delay,
             history: Vec::new(),
             overwrite: false,
@@ -140,7 +150,7 @@ impl Input {
             Page::Monitor => View::Monitor,
             Page::Help => View::Help { lines: self.help() },
             Page::Message { text, .. } => {
-                let end = text.len().min(columns.saturating_sub(2));
+                let end = text.floor_char_boundary(columns.saturating_sub(2));
                 View::Message {
                     text: format!(" {} ", &text[..end]),
                 }
@@ -156,7 +166,7 @@ impl Input {
         title.push(Style::Normal, format!(" - procps-ng {PROCPS_NG_VERSION}"));
 
         let mut settings = Line::new(Style::Normal, "Window ");
-        settings.push(Style::Header, "1:Def");
+        settings.push(Style::Header, &self.window);
         settings.push(Style::Normal, ": ");
         settings.push(Style::Summary, "Cumulative mode ");
         settings.push(Style::Bold, on(self.cumulative));
@@ -181,6 +191,7 @@ impl Input {
             lines.push(Line::new(Style::Normal, "  d,s          Set delay"));
         }
         lines.extend([
+            Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
             Line::default(),
             Line::new(Style::Normal, "Type 'q' or <Esc> to continue "),
@@ -283,6 +294,7 @@ impl Input {
     fn command(&mut self, key: Key, now: Instant, has_tasks: bool) -> Action {
         self.page = match key {
             Key::Character('q') => return Action::Quit,
+            Key::Character('W') => return Action::Save,
             _ if !has_tasks => return Action::Refresh,
             Key::Character(' ') | Key::Enter => return Action::Refresh,
             Key::Character('h' | '?') => Page::Help,
@@ -295,9 +307,9 @@ impl Input {
         Action::Redraw
     }
 
-    fn message(&mut self, text: &'static str, now: Instant) -> Action {
+    pub(super) fn message(&mut self, text: impl Into<String>, now: Instant) -> Action {
         self.page = Page::Message {
-            text,
+            text: text.into(),
             until: now + MESSAGE_TIME,
         };
         Action::Redraw
@@ -573,6 +585,7 @@ mod tests {
             "  h,?          Show this help".into(),
             "  Enter,Space  Refresh the display".into(),
             "  d,s          Set delay".into(),
+            "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),
             "Type 'q' or <Esc> to continue ".into(),
