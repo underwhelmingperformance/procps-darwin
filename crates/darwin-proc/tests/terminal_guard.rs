@@ -66,6 +66,24 @@ fn check_events(guard: &mut TerminalGuard) -> Result<()> {
     Ok(())
 }
 
+fn continued_after_drain(guard: &mut TerminalGuard) -> Result<()> {
+    guard.restore()?;
+    assert_eq!(guard.drain()?, vec![]);
+    // Force the handler to queue Continue after the last drain. There is
+    // no second SIGCONT to rescue a stop based on that stale result.
+    Pid::current().send_signal(libc::SIGCONT)?;
+    let mut fds = [PollFd::new(&*guard, PollFlags::IN)];
+    let timeout = Timespec::try_from(Duration::from_secs(2))?;
+    assert_eq!(
+        rustix::io::retry_on_intr(|| poll(&mut fds, Some(&timeout)))?,
+        1
+    );
+    guard.stop_unless_continued()?;
+    assert_eq!(guard.drain()?, vec![TerminalEvent::Continue]);
+    guard.enter()?;
+    Ok(())
+}
+
 fn fail_enter(guard: &mut TerminalGuard) -> Result<()> {
     // Substitute the child's output pipe just for tcsetattr. Drop sees the
     // private terminal again, so a spurious restore would succeed.
@@ -192,6 +210,7 @@ fn child() -> Result<()> {
             );
             assert_eq!(hangup_disposition()?, previous);
         }
+        "continued" => continued_after_drain(&mut guard)?,
         "reentry" => fail_enter(&mut guard)?,
         "restore" => {
             assert_eq!(rustix::io::write(io::stdin(), b"x")?, 1);
@@ -257,6 +276,7 @@ fn full_pipe() -> Result<(io::PipeReader, io::PipeWriter, OFlags)> {
 #[case::drop_full_pipe("drop", Some(0), None, b"")]
 #[case::restore_queued("restore", Some(0), None, b"")]
 #[case::events("events", Some(0), None, b"")]
+#[case::continued_after_drain("continued", Some(0), None, b"")]
 #[case::unwind("unwind", Some(101), None, b"")]
 #[case::default_action("fatal", None, Some(libc::SIGTERM), b"fatal\n")]
 #[case::discarded("ignored", Some(1), None, b"ignored\n")]

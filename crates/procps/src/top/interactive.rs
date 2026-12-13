@@ -15,7 +15,6 @@ use procps_core::SourceChoice;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
-    process::{Signal, getpid, kill_process},
 };
 
 use super::{
@@ -311,7 +310,7 @@ impl<'a> Monitor<'a> {
         };
         match event {
             TerminalEvent::Quit => return Ok(true),
-            TerminalEvent::Suspend => kill_process(getpid(), Signal::STOP)?,
+            TerminalEvent::Suspend => guard.stop_unless_continued()?,
             TerminalEvent::Continue => {
                 guard.enter()?;
                 emit(stdout, &self.caps.setup())?;
@@ -327,7 +326,9 @@ impl<'a> Monitor<'a> {
         guard: &mut TerminalGuard,
         stdout: &mut impl Write,
     ) -> Result<(), TopError> {
-        let mut worker = Worker::start(|| SourceChoice::current().choose_interactive())?;
+        let mut worker = TerminalGuard::with_continue_blocked(|| {
+            Worker::start(|| SourceChoice::current().choose_interactive())
+        })?;
         let stdin = io::stdin();
         loop {
             self.request(&mut worker)?;
