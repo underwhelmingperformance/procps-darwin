@@ -8,6 +8,7 @@
 use std::{io::Write, path::Path, process::ExitCode, time::Duration};
 
 use procps_harness::{Error, Outcome, Runner, ScenarioFile};
+use rustix::{io::Errno, process::WaitOptions};
 
 #[derive(Debug, thiserror::Error)]
 enum ComparisonError {
@@ -64,7 +65,9 @@ fn compare() -> Result<(), ComparisonError> {
             .collect();
         let feature = feature(&file, &expected, scenario.get("terminal").is_some());
         let (result, detail) = if permitted(&file.tool, &command) {
-            run(&runner, &file, &expected)?
+            let result = run(&runner, &file, &expected)?;
+            reap_adopted_children()?;
+            result
         } else {
             ("non-comparable", "outside reviewed command set".to_owned())
         };
@@ -171,6 +174,19 @@ fn run(
     }
 }
 
+// As PID 1 we adopt the command and fixtures if the session leader dies
+// before reaping them. Wait only between runs, after the runner has reaped
+// the leader and decoys. A child still exiting can wait until the next run.
+fn reap_adopted_children() -> std::io::Result<()> {
+    loop {
+        match rustix::process::wait(WaitOptions::NOHANG) {
+            Ok(Some(_)) | Err(Errno::INTR) => {}
+            Ok(None) | Err(Errno::CHILD) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 // Count explicit refusals of successful invocations, not distinct missing
 // options. A different diagnostic for a reference error is still a failure.
 fn classify(expected: &Outcome, actual: &Outcome) -> &'static str {
@@ -191,11 +207,33 @@ fn classify(expected: &Outcome, actual: &Outcome) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
+    use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
     use procps_harness::{FixtureEnd, Outcome};
     use rstest::rstest;
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
 
-    use super::{classify, permitted};
+    use super::{Errno, WaitOptions, classify, permitted, reap_adopted_children};
+
+    #[test]
+    fn reaps_all_exited_children_between_runs() -> std::io::Result<()> {
+        for _ in 0..2 {
+            let child = Command::new("true").spawn()?;
+            rustix::process::waitid(
+                WaitId::Pid(Pid::from_child(&child)),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )?;
+        }
+
+        reap_adopted_children()?;
+        assert_matches!(
+            rustix::process::wait(WaitOptions::NOHANG),
+            Err(Errno::CHILD)
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::unscoped(&["pkill", "-9"], false)]
