@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, io::Write, path::Path, process::ExitCode, sync::Arc};
 
 use libtest_mimic::{Arguments, Failed, Trial};
-use pretty_assertions::Comparison;
+use pretty_assertions::{Comparison, assert_eq};
 use procps_harness::{FixtureEnd, Outcome, Runner, ScenarioFile};
 
 #[derive(Debug, thiserror::Error)]
@@ -124,6 +124,36 @@ fn running(fixtures: &[&str], stdout: &str) -> Outcome {
     }
 }
 
+fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
+    let linux = Outcome::read(&golden.join("top/interactive-help.toml"))?;
+    let mut darwin = linux.clone();
+    let (before, page) = linux
+        .stdout
+        .split_once("help 80x26 cursor 24,30 visible\n")
+        .expect("the Linux help screen");
+    let (help, after) = page
+        .split_once("monitor 80x26 cursor")
+        .expect("monitor after help");
+    let rows: Vec<_> = help.lines().collect();
+    assert_eq!(rows.len(), 26);
+    let title = rows[..3].join("\n");
+    let footer = rows[24];
+    let blank = format!("|{:80}|\n", "");
+    let commands = [
+        "  h,?          Show this help",
+        "  Enter,Space  Refresh the display",
+        "  d,s          Set delay",
+        "  q            Quit",
+    ]
+    .map(|line| format!("|{line:80}|\n"))
+    .concat();
+    darwin.stdout = format!(
+        "{before}help 80x26 cursor 8,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(17)
+    );
+    Ok(Difference { linux, darwin })
+}
+
 fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, ReferenceError> {
     let one = |text: &str| running(&["a1"], text);
     let both = |text: &str| running(&["a1", "b1"], text);
@@ -140,6 +170,7 @@ fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, Refe
     };
 
     Ok(BTreeMap::from([
+        ("top/interactive-help", interactive_help(golden)?),
         (
             "ps/threads-quick-pid-repeated",
             Difference {

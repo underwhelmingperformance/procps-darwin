@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "shrinking and growing the terminal redraw the summary and task row"
+command = ["top", "-1", "-c", "-d", "60", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [{ resize = [10, 72] }, { resize = [14, 96] }, { quit = "exit" }]
