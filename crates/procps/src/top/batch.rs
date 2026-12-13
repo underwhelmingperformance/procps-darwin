@@ -813,12 +813,13 @@ mod tests {
         unavailable.usage = None;
         let source = Sequence::new(vec![
             frame(100, busy(10, 5, 5, 0)),
-            frame(101, unavailable),
-            frame(102, busy(10, 50_000, 50, 1)),
-            frame(103, busy(10, 50_030, 60, 2)),
+            frame(101, unavailable.clone()),
+            frame(102, unavailable),
+            frame(103, busy(10, 50_000, 50, 1)),
+            frame(104, busy(10, 50_030, 60, 2)),
         ]);
         let mut options = once();
-        options.iterations = NonZeroU32::new(3);
+        options.iterations = NonZeroU32::new(4);
         options.window.flags = WindowFlags::SHOW_JRNUMS | WindowFlags::QSRT_NORMAL;
         options.window.flags.set(WindowFlags::SHOW_IDLEPS, idle);
         options.window.fields = vec![
@@ -832,7 +833,48 @@ mod tests {
         let gap = format!("{header}{other}{missing}\n\n");
         assert_eq!(
             render(&options, &source)?,
-            format!("{gap}{gap}{header}\n   10  30.0   1   9{other}\n\n")
+            format!("{gap}{gap}{gap}{header}\n   10  30.0   1   9{other}\n\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thread_cpu_needs_a_new_baseline_after_repeated_fallbacks() -> Result<(), SourceError> {
+        use procps_core::{Field as Value, testing::thread};
+
+        let worker = |ticks: u64| {
+            let mut worker = thread(42, b"worker", darwin_proc::RunState::Waiting);
+            worker.user_time = Duration::from_millis(ticks * 10);
+            Value::Available(vec![worker])
+        };
+        let frame = |seconds, cpu, threads| {
+            let mut process = busy(10, cpu, 0, 0);
+            process.threads = Some(threads);
+            snapshot(seconds, vec![process], host(&[ticks(0, 0, 0)]))
+        };
+        let source = Sequence::new(vec![
+            frame(100.0, 50, worker(50)),
+            frame(100.2, 54, worker(54)),
+            frame(101.2, 60, Value::Denied),
+            frame(102.2, 70, Value::Failed),
+            frame(103.2, 90, Value::Denied),
+            frame(104.2, 110, worker(110)),
+            frame(104.7, 125, worker(125)),
+        ]);
+        let mut options = once();
+        options.tasks = Tasks::Threads;
+        options.iterations = NonZeroU32::new(6);
+        options.window.flags = WindowFlags::SHOW_JRNUMS | WindowFlags::SHOW_IDLEPS;
+        options.window.fields = vec![(Field::Pid, true), (Field::Cpu, true)];
+
+        assert_eq!(
+            render(&options, &source)?,
+            "\n  PID  %CPU\n   42  20.0\n\n\
+             \n  PID  %CPU\n   10  60.0\n\n\
+             \n  PID  %CPU\n   10  10.0\n\n\
+             \n  PID  %CPU\n   10  20.0\n\n\
+             \n  PID  %CPU\n   42     -\n\n\
+             \n  PID  %CPU\n   42  30.0\n\n"
         );
         Ok(())
     }
