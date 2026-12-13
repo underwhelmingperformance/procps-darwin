@@ -50,6 +50,10 @@ process an unprivileged reader without the helper can usually tell only `Z`, `T`
 and `t`. Show `-` for unknown state. It does not match `pgrep -r`, even with
 `-r -`. Only `top`'s summary counts unknown states as sleeping.
 
+On Linux, `ps` can also report `Z` for a live process whose main thread has
+exited (`man/ps.1:837–847` in procps-ng 4.0.8). Darwin does not identify an
+exited main thread. The tools report `Z` only for `SZOMB`.
+
 Request both threads and task information whenever the process state matters,
 including for selection, sorting and `top`'s summary, regardless of the visible
 columns. For a live process's thread count and `l` modifier use the length of a
@@ -121,27 +125,29 @@ The third bit, `PF_MCE_PROCESS` (0x80), has no Darwin equivalent, so `f` is 0,
 
 ## Memory and swap in `top`'s summary
 
-procps-ng computes `top`'s memory line from Linux's `/proc/meminfo`. Darwin's
-`HOST_VM_INFO64` counts pages in other categories, so the tools compute each
-figure from the nearest Darwin categories:
+`top` takes memory and swap figures from each refresh, even when frames are less
+than a second apart. The default graphs use the same readings as the numeric
+layout. In that layout, the `Mem` line shows the first four figures below, in
+order. The `Swap` line ends with `free Mem`, not `avail`.
 
-| Figure       | Linux source                           | Darwin source                             |
+| Figure       | Linux `/proc/meminfo`                  | Darwin source                             |
 | ------------ | -------------------------------------- | ----------------------------------------- |
 | `total`      | `MemTotal`                             | `hw.memsize`                              |
-| `free`       | `MemFree`                              | free pages, without the speculative pages |
-| `buff/cache` | `Buffers`, `Cached` and `SReclaimable` | file-backed and purgeable pages           |
-| `avail Mem`  | `MemAvailable`                         | free, file-backed and purgeable pages     |
 | `used`       | `MemTotal` minus `MemAvailable`        | the total minus the available memory      |
+| `avail`      | `MemAvailable`                         | free, file-backed and purgeable pages     |
+| `buff/cache` | `Buffers`, `Cached` and `SReclaimable` | file-backed and purgeable pages           |
+| `free Mem`   | `MemFree`                              | free pages, without the speculative pages |
 
-XNU counts the speculative pages, which it reads ahead of use, as file-backed
-pages too, so the available memory does not add them again. The file-backed and
-purgeable pages together are what Activity Monitor shows as "Cached Files". As
-in procps-ng, the available memory falls back to the free memory when the sum of
-the free, file-backed and purgeable pages is 0 or larger than the total. The
-free, used and `buff/cache` figures do not add up to the total.
+Darwin's `HOST_VM_INFO64` supplies the page counts. XNU counts speculative pages
+as file-backed, so the available estimate counts them only once. File-backed and
+purgeable pages together correspond to Activity Monitor's "Cached Files". If the
+sum of free, file-backed and purgeable pages is zero or exceeds the total,
+`avail` falls back to free memory.
 
-The swap line uses `vm.swapusage`: its total, its available space as `free`, and
-the difference as `used`.
+The first three figures on the `Swap` line come from `vm.swapusage`: `total` is
+the size of the swap files, `used` is that size minus the available space and
+`free` is the available swap space. The final `free Mem` figure shows free
+physical memory even when the system has no swap.
 
 ## Processor states in `top`'s summary
 
@@ -657,6 +663,10 @@ process. The tools do not approximate the sizes of the data, the stack and the
 libraries, or the shared pages, so `vm_data`, `vm_stack`, `vm_lib` and `m_share`
 give every process the same value, as does `lim`.
 
+In procps-ng 4.0.8, `ps` sorts `htshr` by `Shared_Hugetlb` and `htprv` by
+`Private_Hugetlb` from `/proc/<pid>/smaps_rollup`. Darwin has no corresponding
+hugetlbfs counters. Both columns show `-` and all rows tie on either key.
+
 ## Character widths
 
 `ps` cuts a column's text to the screen cells that the column has, as procps-ng
@@ -729,7 +739,7 @@ procps-ng's `ps` installs a handler for each signal from 1 to 31 except
 for the signals that both systems have. Darwin's `SIGEMT` and `SIGINFO` keep
 their default actions, so `SIGINFO`, which the terminal sends for Control-T,
 does not end `ps`. The handler's message gives Darwin's number and procps-ng's
-name for the signal, such as `Signal 30 (USR1) caught by ps (4.0.7).`
+name for the signal, such as `Signal 30 (USR1) caught by ps (4.0.8).`
 
 For each signal that it reports as a bug, the handler then restores the signal's
 default action and sends the signal again, and for most of these signals the

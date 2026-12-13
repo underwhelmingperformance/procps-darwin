@@ -3,9 +3,9 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
 .\"
 .\" Original description of procps-darwin's batch implementation.
-.\" Interface reference: procps-ng v4.0.7 man/top.1 (Jim Warner, 2002-2026).
+.\" Interface reference: procps-ng v4.0.8 man/top.1 (Jim Warner, 2002-2026).
 .\" Its notice does not specify a GPL version. No upstream text is copied.
-.Dd December 12, 2026
+.Dd December 13, 2026
 .Dt TOP 1
 .Os
 .Sh NAME
@@ -44,7 +44,7 @@ Update scripts to use this name or put the plain package's bin directory
 first in
 .Ev PATH
 for the script only.
-Both spellings use procps-ng 4.0.7 options and layout.
+Both spellings use procps-ng 4.0.8 options and layout.
 Apple's
 .Pa /usr/bin/top
 uses different options, including
@@ -163,12 +163,16 @@ interrupt or stolen time counters.
 Their contributions are zero.
 Batch output renders the summary's block graphs as spaces.
 .Pp
-Available memory approximates free, file-backed and purgeable pages.
-The cache estimate uses file-backed and purgeable pages.
+Each frame uses fresh memory and swap figures, even for delays below one
+second.
+The default graphs summarise the figures in the numeric layout.
+In that layout, the memory line gives total, used and available memory,
+then buffers and cache.
+The cache estimate counts file-backed and purgeable pages.
+Available memory includes those pages and free memory.
 Used memory is the total minus the available estimate.
-Swap totals come from Darwin's system swap usage.
-Summary memory figures update at three-second intervals even with a shorter
-delay between frames.
+The swap line gives total, used and free swap from Darwin's system swap
+usage, then free physical memory, not available memory.
 .Ss Task columns
 The table normally shows PID, USER, priority (PR), nice value (NI), virtual
 and resident sizes (VIRT and RES), %CPU, %MEM, accumulated time (TIME+),

@@ -7,7 +7,7 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
 .\"
 .\" Adapted from procps-ng v4.0.7 man/ps.1 (GPL-2.0-or-later).
-.Dd December 12, 2026
+.Dd December 13, 2026
 .Dt PS 1
 .Os
 .Sh NAME
@@ -38,7 +38,7 @@ use that name from the plain package by putting its bin directory first in
 .Ev PATH
 for the script only, or change the script to call
 .Nm ps-ng .
-Both use procps-ng 4.0.7 syntax, not that of Apple's
+Both use procps-ng 4.0.8 syntax, not that of Apple's
 .Pa /bin/ps .
 .Pp
 UNIX options start with a dash, BSD options have no dash, and long options
@@ -253,6 +253,8 @@ for a zombie.
 .It Cm state , stat
 The state is running (R), sleeping (S), waiting uninterruptibly (D),
 stopped (T), stopped under tracing (t), zombie (Z) or unknown (-).
+On Darwin, Z means the process itself is a zombie.
+Linux can also show Z when the main thread has exited but others still run.
 .Cm stat
 can append < or N for negative or positive nice, s for a session leader,
 l for multiple threads and + for the foreground process group.
@@ -296,6 +298,11 @@ Linux-only columns such as
 and
 .Cm psr
 are accepted but show a dash.
+The shared and private huge-page columns
+.Cm htshr
+and
+.Cm htprv
+also show a dash and do not distinguish rows when sorting.
 Hardware counters can report zero in a virtual machine.
 .Sh ENVIRONMENT
 .Bl -tag -width Ds

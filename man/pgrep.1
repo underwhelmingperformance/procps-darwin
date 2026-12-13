@@ -8,7 +8,7 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
 .\"
 .\" Adapted from procps-ng v4.0.7 man/pgrep.1 (GPL-2.0-or-later).
-.Dd December 12, 2026
+.Dd December 13, 2026
 .Dt PGREP 1
 .Os
 .Sh NAME
@@ -41,7 +41,7 @@ Update scripts to use that spelling or put the plain package's bin
 directory first in
 .Ev PATH
 for the script only.
-Both names use procps-ng 4.0.7 syntax.
+Both names use procps-ng 4.0.8 syntax.
 Unlike Apple's
 .Pa /usr/bin/pgrep ,
 this command accepts only one pattern, includes ancestors by default and uses
@@ -104,8 +104,15 @@ Match PIDs, including in thread mode where these are the owners' PIDs.
 .It Fl P , Fl Fl parent Ar list
 Match direct children of the given PIDs.
 .It Fl F , Fl Fl pidfile Ar file
-Read a single PID from the beginning of the file or from standard input for
-.Sq - .
+Match any PID in the file, one decimal PID per line.
+Use
+.Sq -
+to read from standard input.
+A blank line ends the list.
+Keep lines short: the reader treats each chunk of up to 255 bytes as a
+separate record.
+An empty list, an invalid record or a read error rejects the whole list.
+Repeated PIDs do not repeat the output.
 Do not combine with
 .Fl p .
 .It Fl L , Fl Fl logpidfile

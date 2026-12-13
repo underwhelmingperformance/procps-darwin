@@ -16,8 +16,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 - `procps` implements the four commands. Private modules share frame inputs,
   clock conversions, sort values, display widths and account lookups. Each tool
   has its own layout and rendering rules.
-- `procps-harness` generates Linux reference outcomes and runs the same
-  scenarios on Darwin.
+- `procps-harness` records the results of procps-ng 4.0.8 on Linux and runs the
+  same scenarios on Darwin.
 - `procps-test-child` supplies controlled macOS processes and typed readiness
   reports for integration tests.
 
@@ -34,8 +34,12 @@ program built against the macOS 27 SDK.
 ## Data model and sources
 
 A `Snapshot` contains an immutable index of processes in strictly increasing PID
-order. A separate command selection keeps the requested order and duplicate
-PIDs. A `ProcessIdentity` combines a PID with its unrounded Darwin start time. A
+order. A separate command selection keeps the requested order and duplicate PIDs
+for `ps` quick mode. In contrast, `pgrep` and `pkill` validate the whole `-F`
+list before requesting a snapshot and test membership just as for `-p`. Repeated
+PIDs cannot cause repeated signals.
+
+A `ProcessIdentity` combines a PID with its unrounded Darwin start time. A
 thread's history also depends on the owner's identity. Linux's rounded start
 ticks are appropriate for display and selection, not identity checks.
 

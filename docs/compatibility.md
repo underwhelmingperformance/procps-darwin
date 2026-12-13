@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
 SPDX-License-Identifier: GPL-3.0-or-later
 -->
 
-# Compatibility with procps-ng 4.0.7
+# Compatibility with procps-ng 4.0.8
 
 The first release targets `ps`, `pgrep`, `pkill` and batch `top` (`-b`) on arm64
 macOS 27. Interactive `top` follows later. This is the release contract, not a
@@ -12,7 +12,7 @@ list of completed changes. See the [roadmap](../PLAN.md) for outstanding work,
 [mappings](mappings.md) for Darwin values and [the helper](helper.md) for access
 to other users' data.
 
-Match procps-ng 4.0.7's syntax, output bytes, diagnostics, order and exit status
+Match procps-ng 4.0.8's syntax, output bytes, diagnostics, order and exit status
 except for the documented differences. Use `-` for unavailable values unless a
 mapping specifies a fallback. Reject unsupported selectors and actions. Both
 installation layouts follow these rules. There is no strictness switch.
@@ -30,16 +30,58 @@ first in `PATH` in that script only. For one shell, change `PATH` in that shell.
 Never replace system files. `/bin/ps`, `/usr/bin/top`, `/usr/bin/pgrep` and
 `/usr/bin/pkill` still call Apple's tools.
 
+## Changes since 4.0.7
+
+References are to the [procps-ng 4.0.8 source tree][upstream] and its manuals.
+Named scenarios refer to [Linux goldens][golden].
+
+[upstream]: https://gitlab.com/procps-ng/procps/-/tree/v4.0.8
+[golden]: ../crates/procps-harness/golden
+
+**Check every PID file before upgrading.** In 4.0.7, `pgrep -F` and `pkill -F`
+read only the first PID. Both now read one PID per line (`man/pgrep.1:110–118`,
+`src/pgrep.c:375–426,1344–1360`). The same file can select more processes. Use
+`-F -` for standard input. Keep each PID on a short line of its own:
+
+- Each read ends at a newline, at EOF or after 255 bytes, whichever comes first.
+  A long line can supply more than one record.
+- The reader accepts leading whitespace and an optional sign. The decimal number
+  must fit in a signed 64-bit integer. Whitespace or a NUL after it ends the
+  number and the reader ignores the rest of that record.
+- A blank record ends the list. If the reader finds no initial number, it treats
+  the record as blank only if the first byte is whitespace or a NUL. An empty
+  list, an invalid record such as `60x`, numeric overflow or a read error gives
+  status 1 before either tool acts.
+
+For example, records `60`, `61`, `60` match both PIDs once each. A blank second
+record leaves only `60`. If the second record is `x`, both tools reject the
+whole file, even if the first PID matches.
+
+`pkill -e` now prints the target's name even without a pattern. The
+`echo-without-pattern` scenario recorded blank names on 4.0.7. In 4.0.8,
+`src/pgrep.c:919–935,969–971,1454–1457` prepares the name for `--echo` and
+prints it on success, as `man/pgrep.1:98–101` specifies. Linux and Darwin now
+agree on the whole outcome. Scripts should expect a name before `killed`.
+
+`ps --sort=htshr` now uses the shared huge-page counter, not the private counter
+for `htprv` (`man/ps.1:1384–1392`, `src/ps/output.c:1741–1742`). Neither counter
+exists on Darwin. Both columns still show `-` and neither key breaks a tie.
+
+Batch `top` now updates memory and swap figures on every refresh
+(`src/top/top.c:2797–2811`). Version 4.0.7 reused the same figures for three
+seconds. Block graphs remain the default. In the numeric layout
+(`man/top.1:584–605`, `src/top/top.c:6911–6925`), the memory line shows `total`,
+`used`, `avail` and `buff/cache`. The swap line gives total, used and free swap,
+then **free physical memory**, not available memory. See the [Darwin memory
+figures][mem].
+
+[mem]: mappings.md#memory-and-swap-in-tops-summary
+
 ## Deliberate differences
 
-References below are to the [4.0.7 source tree][upstream], including its
-manuals. The previous results describe that code and the port at `011b207`
-unless noted. Named scenarios refer to [Linux goldens][golden]. The examples
-with fixed IDs are regression cases for fixtures, not fresh Linux measurements
-or commands to run against a live process table.
-
-[upstream]: https://gitlab.com/procps-ng/procps/-/tree/v4.0.7
-[golden]: ../crates/procps-harness/golden
+The original comparisons used procps-ng 4.0.7 and the port at `011b207` unless
+noted. The examples with fixed IDs are regression cases for fixtures, not fresh
+Linux measurements or commands to run against a live process table.
 
 ### `ps`: combining selections
 
@@ -67,7 +109,7 @@ including `r`, `-A` or `-a`, with the selection conflict diagnostic and
 status 1. Use `r -p 60,61` to filter instead. Repeated quick options, sorting,
 forests and negation remain errors.
 
-`library/readproc.c:1541–1554` reuses a thread directory for adjacent repeats.
+`library/readproc.c:1549–1562` reuses a thread directory for adjacent repeats.
 `src/ps/display.c:333–351` also merges groups by PID. For `A,X,A` with X
 missing, upstream can crash; the original port listed A's threads once. Expand
 every occurrence in order, including its whole group, skipping only missing
@@ -109,14 +151,14 @@ both `m` spellings.
 
 ### `pgrep` and `pkill`: namespaces and age
 
-`man/pgrep.1:244–251` describes namespace matching. `src/pgrep.c:1267–1273` uses
+`man/pgrep.1:244–251` describes namespace matching. `src/pgrep.c:1296–1302` uses
 a value that converts to zero as a run-state list instead. On Darwin, `--ns R`
 could therefore select running tasks and repeated `--ns` could undo a refusal.
 Reject every `--ns`, including zero, malformed and repeated values. Validate
 `--nslist` and reject it too. Darwin has no such namespaces.
 
 `man/pgrep.1:159–160` specifies seconds for `-O` or `--older`.
-`src/pgrep.c:1231–1234,875–876` uses `atoi`, so junk or overflow can remove the
+`src/pgrep.c:1260–1263,904–905` uses `atoi`, so junk or overflow can remove the
 restriction while still satisfying the requirement for a criterion. Require a
 complete non-negative decimal in range. Reject empty input, `-1`, `x`, `0x` and
 overflow. Keep `-O 0` as a valid criterion and include processes exactly at the
@@ -126,14 +168,14 @@ widen the selection.
 ### `pkill`: targets and signals
 
 `man/pgrep.1:221–228` disables thread mode for `pkill`, but the long option in
-`src/pgrep.c:1080,1258–1260,843–846,1419–1427` allows one action per thread. The
+`src/pgrep.c:1109,1287–1289,872–875,1448–1456` allows one action per thread. The
 original port repeated the action on the owner. Reject `pkill --lightweight`
 with status 2 even for a single thread. Leave `-w` unavailable to `pkill` and
 keep both spellings for `pgrep`. **Darwin thread IDs are not PIDs.** Do not feed
 `pgrep -w` output to a signalling command.
 
 `man/pgrep.1:58–66` describes a numeric or symbolic signal. The pre-scan in
-`src/pgrep.c:974–990,1109–1133` removes the first signal-looking argument even
+`src/pgrep.c:1003–1019,1138–1162` removes the first signal-looking argument even
 after `--` or in a value position. `--signal` can override it or accept a
 numeric prefix. Specify one unambiguous action. Validate the whole token and
 Darwin range, preserving zero as a probe. Recognise `-<signal>` only in option
@@ -146,7 +188,7 @@ become an action.
 
 ### `pkill`: inverse matches and echo
 
-`man/pgrep.1:212–219` negates matching. `src/pgrep.c:848–919` inverts a boolean.
+`man/pgrep.1:212–219` negates matching. `src/pgrep.c:877–948` inverts a boolean.
 In the port an unreadable environment could count as a non-match and so
 authorise an inverted action. Negate the whole conjunction: any definite failure
 makes it false, all matches make it true, otherwise it is unknown. Unknown stays
@@ -155,19 +197,15 @@ environment alone (no action) and with a definite PID mismatch (the inverse
 matches). Keep the self and PID zero exclusions, documented fallback values and
 ordinary `pgrep` inversion.
 
-`man/pgrep.1:98–101` promises the target's name and PID. The buffer in
-`src/pgrep.c:824,890–906,940–943,1425–1427` can be stale or uninitialised.
-`echo-without-pattern` recorded blank names; the port starts with empty text.
-Build `-e` output from each successful target. PID 20 must give
-`cat killed (pid 20)` both without a pattern and after an inverse match against
-PID 10 (`sleep`), not the previous blank or `sleep` prefix. Keep explicit
-listing and quoting options. Do not echo failures. `-c` still counts selections,
-not successes, and exit status still depends on success.
+Check echo output after inversion too. PID 20 must give `cat killed (pid 20)`
+after an inverse match against PID 10 (`sleep`), not a stale `sleep` prefix.
+Keep explicit listing and quoting options. Do not echo failures. `-c` still
+counts selections, not successes, and exit status still depends on success.
 
 ### Batch `top`: changes between frames
 
-`man/top.1:658–660,1287–1294` describes changes since the last refresh.
-`library/pids.c:765–779` and the original port key history by numeric ID. For
+`man/top.1:659–661,1288–1295` describes changes since the last refresh.
+`library/pids.c:768–782` and the original port key history by numeric ID. For
 PID 10 reused between frames, the port's fixture went from 50 ticks, 100 faults
 and 10 page-ins to 5, 3 and 1. It gave deltas of 4294967251 ticks, −9 major and
 −88 minor faults. Treat the new generation as unseen: expect 5, 0 and 0. Check
@@ -177,6 +215,11 @@ consecutive readings of that counter are available. Scripts must tolerate
 missing intervals. See the [Darwin sampling rules](mappings.md#fields-of-top).
 
 ## Keeping the reference independent
+
+Six scenarios still need paired outcomes: the five `ps` cases above for repeated
+thread groups, sorting and signal names, and
+`pkill/signal-option-before-signal-value`. Compare `pkill/echo-without-pattern`
+directly with its Linux golden.
 
 Keep the complete Linux outcome. For each approved scenario difference check
 both the upstream and local standard output, standard error, status and fixture
