@@ -117,6 +117,7 @@ pub(crate) enum Item {
     Signals,
     Sigpending,
     SmapHugeTlbprv,
+    SmapHugeTlbshr,
     SmapPrvTotal,
     SmapPss,
     State,
@@ -258,6 +259,7 @@ impl Item {
             | Self::Signals
             | Self::Sigpending
             | Self::SmapHugeTlbprv
+            | Self::SmapHugeTlbshr
             | Self::SmapPss
             | Self::Supgids
             | Self::Supgroups
@@ -451,6 +453,7 @@ impl Item {
             | Self::Signals
             | Self::Sigpending
             | Self::SmapHugeTlbprv
+            | Self::SmapHugeTlbshr
             | Self::SmapPss
             | Self::WchanName
             | Self::MemShrPgs

@@ -6,7 +6,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Translated from procps-ng v4.0.7 src/ps/output.c.
+// Translated from procps-ng v4.0.7 src/ps/output.c, updated for v4.0.8.
 
 use crate::ps::{print::Printer, sort::Item};
 
@@ -210,7 +210,7 @@ static SPECIFIERS: [Specifier; 281] = {
         Specifier::new("gid",         "GID",         Printer::Egid,         Item::IdEgid,         5,  ET, RIGHT),
         Specifier::new("group",       "GROUP",       Printer::Egroup,       Item::IdEgroup,       8,  ET, USER),
         Specifier::new("htprv",       "HTPRV",       Printer::Hugetblprv,   Item::SmapHugeTlbprv, 5,  PO, RIGHT),
-        Specifier::new("htshr",       "HTSHR",       Printer::Hugetblshr,   Item::SmapHugeTlbprv, 5,  PO, RIGHT),
+        Specifier::new("htshr",       "HTSHR",       Printer::Hugetblshr,   Item::SmapHugeTlbshr, 5,  PO, RIGHT),
         Specifier::new("ignored",     "IGNORED",     Printer::Sigignore,    Item::Sigignore,      9,  TO, SIGNAL),
         Specifier::new("inblk",       "INBLK",       Printer::Nop,          Item::Noop,           5,  AN, RIGHT),
         Specifier::new("inblock",     "INBLK",       Printer::Nop,          Item::Noop,           5,  AN, RIGHT),
@@ -700,6 +700,13 @@ mod tests {
         AIX_DESCRIPTORS, EXTENSIONS, Justification, MACROS, SPECIFIERS, aix_descriptor, find,
         find_macro, listing, sort_code,
     };
+
+    #[test]
+    fn shared_and_private_huge_pages_use_different_sort_items() {
+        let private = find(b"htprv").expect("private huge pages");
+        let shared = find(b"htshr").expect("shared huge pages");
+        assert_ne!(private.sort, shared.sort);
+    }
 
     #[test]
     fn the_tables_are_sorted_for_a_binary_search() {
