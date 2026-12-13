@@ -63,12 +63,19 @@ or Escape to return.
 .It Cm d , s
 Edit the delay in seconds, unless secure mode is active.
 Press Enter to accept the value or Escape to cancel.
+.It Cm W
+Save the current settings in Darwin format.
+Replace the personal configuration file atomically without prompting or
+keeping a backup.
+Linux
+.Nm top
+cannot read the resulting file.
 .El
 .Pp
 The monitor adapts to changes in terminal size.
 Help and redraws do not count towards
 .Fl n .
-Personal configuration, field editing and process actions are not yet available.
+Field editing and process actions are not yet available.
 .Sh OPTIONS
 .Ss Sampling
 .Bl -tag -width Ds
@@ -90,7 +97,8 @@ This does not change access to process data.
 Request built-in settings.
 No other command-line argument is allowed.
 Used alone it does not enable batch mode.
-Omit it for normal batch use: the defaults already apply.
+An invalid configuration file still causes an error before option parsing.
+Secure mode keeps its delay.
 .El
 .Ss Selection
 Use at most one of the PID, effective user and any user filters.
@@ -278,7 +286,35 @@ A protocol mismatch switches to local reads for the rest of the run.
 .It Pa /etc/toprc
 For users with a nonzero real UID, a nonempty file enables secure mode.
 The second line can specify the delay in seconds.
+.It Pa ~/.top-ngrc , Pa ~/.toprc
+Legacy personal files for
+.Nm top-ng
+and
+.Nm top ,
+respectively.
+.It Pa $XDG_CONFIG_HOME/procps/top-ngrc , Pa $XDG_CONFIG_HOME/procps/toprc
+If the legacy file cannot be opened, read and save here.
+Use
+.Pa ~/.config
+when
+.Ev XDG_CONFIG_HOME
+is unset or relative.
+.It Pa /etc/topdefaultrc
+Read only when neither personal file opens.
+.Cm W
+never writes this file.
 .El
+.Pp
+Both modes read Linux formats
+.Sq a
+and
+.Sq f
+through
+.Sq o ,
+as well as Darwin v1.
+The limit is 1 MiB.
+Only the selected window is displayed.
+The other windows, filters and inspection entries are preserved.
 .Sh EXIT STATUS
 Exit 0 after successful reporting or an information request.
 Errors give status 1.

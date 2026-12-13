@@ -1678,10 +1678,9 @@ interactive mode because scripts depend on its exact output.
 and of procps-ng's `parse_args`. When `getopt_long` gives an option no argument,
 `parse_args` takes the next argument as the option's value if that argument does
 not start with `-`. The errors exit with status 1 and procps-ng's messages.
-`top` reads the system restrictions from `/etc/toprc` before parsing the command
-line. It does not read personal settings yet (task 8.2). `-A` restores the
-defaults but preserves the system restrictions and the effects of `-b`, `-H` and
-`-s` earlier in its cluster.
+`top` reads the system restrictions and personal settings (task 8.2) before
+parsing the command line. `-A` restores the defaults but preserves the system
+restrictions and the effects of `-b`, `-H` and `-s` earlier in its cluster.
 
 `-h`, `-V` and `-O` work without `-b`. Interactive mode checks the terminal
 before changing its settings. Both of the following errors give status 1:
@@ -1795,7 +1794,7 @@ cursor state with the Linux reference. See [verification][terminal-tests].
 
 [terminal-tests]: docs/verification.md#interactive-top
 
-#### 8.2 Configuration
+#### 8.2 Configuration (done)
 
 Import Linux `toprc` files through procps-ng 4.0.8's `o` format. Preserve all
 four windows, each window's `swap_off` setting and the reserved field entries.
