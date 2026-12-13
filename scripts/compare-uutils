@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# After generating the 4.0.8 goldens, run scripts/compare-uutils >comparison.tsv.
+# Pass the reported SHA to replay instead of measuring today's default branch.
+# HARNESS_REFERENCE may name a procps-harness directory with fresh goldens.
+# Join tool/scenario with the Darwin reference test; its approved differences
+# and additions are not exact matches. Omit non-comparable rows on both sides.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+reference=$(cd "${HARNESS_REFERENCE:-crates/procps-harness}" && pwd)
+revision=${1:-$(curl -qfsSL https://api.github.com/repos/uutils/procps/commits/HEAD |
+	awk -F '"' '/^  "sha":/ {print $4}')}
+if [[ $# -gt 1 || ! $revision =~ ^[0-9a-f]{40}$ ]]; then
+	echo 'usage: scripts/compare-uutils [uutils-commit-sha]' >&2
+	exit 2
+fi
+printf 'uutils/procps %s; standalone binaries, cargo build --locked --release\n' "$revision" >&2
+
+# Send only source files needed to compile the example and the reference data.
+# Neither build nor test gets a checkout, a home directory or a Docker socket.
+image="procps-compare-$$-$RANDOM"
+sources=()
+while IFS= read -r -d '' source; do
+	sources+=("$source")
+done < <(find crates/procps-harness/src -type f -name '*.rs' -print0)
+cd crates/procps-harness
+scenarios=(scenarios/*/*.toml)
+cd ../..
+COPYFILE_DISABLE=1 tar -cf - scripts/compare-uutils.Dockerfile Cargo.toml Cargo.lock \
+	crates/*/Cargo.toml crates/{darwin-proc,procps,procps-core,procps-test-child,procps-helperd}/src/lib.rs \
+	crates/procps/src/bin/procps-test-child.rs crates/procps/tests/reference.rs \
+	"${sources[@]}" crates/procps-harness/examples/compare_uutils.rs \
+	-C crates/procps-harness "${scenarios[@]}" -C "$reference" "${scenarios[@]/scenarios\//golden/}" |
+	docker build --platform linux/arm64 --build-arg "REVISION=$revision" \
+		--file scripts/compare-uutils.Dockerfile --tag "$image" - >&2
+trap 'docker image rm "$image" >/dev/null' EXIT
+
+# Only the trusted entry script needs capabilities: bind the same private
+# pid_max as harness-generate, then drop all capabilities and run as nobody.
+docker run --rm --platform linux/arm64 --network none --read-only \
+	--tmpfs /tmp:exec,nosuid,nodev --pids-limit 256 --memory 1g \
+	--security-opt no-new-privileges --cap-drop ALL --cap-add SYS_ADMIN \
+	--cap-add SETPCAP --cap-add SETUID --cap-add SETGID "$image" sh -ec '
+	uname -msr >&2
+	rustc -V >&2
+	cargo -V >&2
+	getconf GNU_LIBC_VERSION >&2
+	cat /versions >&2
+	echo 100000 >/tmp/pid_max
+	mount --bind /tmp/pid_max /proc/sys/kernel/pid_max
+	exec setpriv --reuid=65534 --regid=65534 --clear-groups --bounding-set=-all /compare
+' | awk -F '\t' '
+	NR > 1 {
+		counts[$1 "\t" $2 "\t" $4]++
+		counts[$1 "\tall\t" $4]++
+	}
+	{ print }
+	END { for (key in counts) print key "\t" counts[key] | "LC_ALL=C sort >&2" }
+'
