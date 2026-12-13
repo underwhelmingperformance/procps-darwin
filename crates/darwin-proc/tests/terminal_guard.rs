@@ -35,6 +35,29 @@ fn notify(event: TerminalEvent) -> TerminalSignal {
     TerminalSignal::Notify(event)
 }
 
+fn responses() -> [(i32, TerminalSignal); 8] {
+    [
+        (libc::SIGWINCH, notify(TerminalEvent::Resize)),
+        (libc::SIGCONT, notify(TerminalEvent::Continue)),
+        (libc::SIGTSTP, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTIN, notify(TerminalEvent::Suspend)),
+        (libc::SIGTTOU, notify(TerminalEvent::Suspend)),
+        (libc::SIGHUP, notify(TerminalEvent::Quit)),
+        (
+            libc::SIGTERM,
+            TerminalSignal::Default {
+                message: b"fatal\n".to_vec(),
+            },
+        ),
+        (
+            libc::SIGURG,
+            TerminalSignal::Default {
+                message: b"ignored\n".to_vec(),
+            },
+        ),
+    ]
+}
+
 fn check_events(guard: &mut TerminalGuard) -> Result<()> {
     let timeout = Timespec::try_from(Duration::from_secs(2))?;
     assert_eq!(guard.drain()?, vec![]);
@@ -93,26 +116,7 @@ fn child() -> Result<()> {
         return failed_first_enter();
     }
     let saved = tcgetattr(io::stdin())?;
-    let responses = [
-        (libc::SIGWINCH, notify(TerminalEvent::Resize)),
-        (libc::SIGCONT, notify(TerminalEvent::Continue)),
-        (libc::SIGTSTP, notify(TerminalEvent::Suspend)),
-        (libc::SIGTTIN, notify(TerminalEvent::Suspend)),
-        (libc::SIGTTOU, notify(TerminalEvent::Suspend)),
-        (libc::SIGHUP, notify(TerminalEvent::Quit)),
-        (
-            libc::SIGTERM,
-            TerminalSignal::Default {
-                message: b"fatal\n".to_vec(),
-            },
-        ),
-        (
-            libc::SIGURG,
-            TerminalSignal::Default {
-                message: b"ignored\n".to_vec(),
-            },
-        ),
-    ];
+    let responses = responses();
     for &(signal, _) in &responses {
         darwin_proc::unblock_signal(signal)?;
     }
@@ -168,6 +172,16 @@ fn child() -> Result<()> {
             drop(TerminalGuard::install([], vec![])?);
         }
         "reentry" => fail_enter(&mut guard)?,
+        "restore" => {
+            assert_eq!(rustix::io::write(io::stdin(), b"x")?, 1);
+            guard.restore()?;
+        }
+        "drop" => {
+            let stdout = rustix::io::dup(io::stdout())?;
+            dup2_stdout(io::stderr())?;
+            drop(guard);
+            dup2_stdout(stdout)?;
+        }
         "fatal" | "ignored" | "queued" | "full" => {
             if case == "queued" {
                 // Nobody reads the controller. A draining restore will hang.
@@ -214,6 +228,8 @@ fn full_pipe() -> Result<(io::PipeReader, io::PipeWriter, OFlags)> {
 #[case::failed_reentry("reentry", Some(0), None, b"")]
 #[case::undrained_terminal("queued", None, Some(libc::SIGTERM), b"fatal\n")]
 #[case::full_pipe("full", None, Some(libc::SIGTERM), b"")]
+#[case::drop_full_pipe("drop", Some(0), None, b"")]
+#[case::restore_queued("restore", Some(0), None, b"")]
 #[case::events("events", Some(0), None, b"")]
 #[case::unwind("unwind", Some(101), None, b"")]
 #[case::default_action("fatal", None, Some(libc::SIGTERM), b"fatal\n")]
@@ -246,7 +262,9 @@ fn restores_the_original_terminal(
     initial.special_codes[SpecialCodeIndex::VERASE] = 0;
     tcsetattr(&slave, OptionalActions::Now, &initial)?;
     let saved = tcgetattr(&slave)?;
-    let full = (name == "full").then(full_pipe).transpose()?;
+    let full = matches!(name, "full" | "drop")
+        .then(full_pipe)
+        .transpose()?;
     let stderr = if let Some((_, writer, _)) = &full {
         Stdio::from(writer.try_clone()?)
     } else {
@@ -282,7 +300,7 @@ fn restores_the_original_terminal(
     assert_eq!(format!("{:?}", tcgetattr(&slave)?), format!("{saved:?}"));
     assert_eq!(
         output.stdout.windows(5).any(|bytes| bytes == b"reset"),
-        !matches!(name, "failed" | "full"),
+        !matches!(name, "failed" | "full" | "drop" | "restore"),
         "{output:?}"
     );
     if !diagnostic.is_empty() {

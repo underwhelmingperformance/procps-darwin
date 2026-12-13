@@ -105,6 +105,13 @@ impl Session {
         }
     }
 
+    fn reset_input(&self) -> rustix::io::Result<()> {
+        // TCSAFLUSH waits for output. Restore immediately, then flush
+        // input to clear the PENDIN that Darwin sets on entering ICANON.
+        tcsetattr(&self.stdin, OptionalActions::Now, &self.original)?;
+        tcflush(&self.stdin, QueueSelector::IFlush)
+    }
+
     /// A background job's tcsetattr would itself generate SIGTTOU, even
     /// with TOSTOP clear. Block it only while returning the tty, not when
     /// entering interactive mode. The emergency handler already blocks it.
@@ -120,9 +127,7 @@ impl Session {
         if result != 0 {
             return Err(io::Error::from_raw_os_error(result));
         }
-        let restored = rustix::io::retry_on_intr(|| {
-            tcsetattr(&self.stdin, OptionalActions::Flush, &self.original)
-        });
+        let restored = rustix::io::retry_on_intr(|| self.reset_input());
         // SAFETY: restore this thread's previous mask without requesting
         // the temporary one.
         let result = unsafe {
@@ -137,11 +142,7 @@ impl Session {
 
     fn emergency_exit(&self, signal: libc::c_int, message: &[u8]) -> ! {
         if self.active.load(Ordering::Acquire) {
-            // TCSAFLUSH waits for output. Restore immediately, then flush
-            // input to clear the PENDIN that Darwin sets on entering ICANON.
-            if tcsetattr(&self.stdin, OptionalActions::Now, &self.original).is_ok() {
-                let _ = tcflush(&self.stdin, QueueSelector::IFlush);
-            }
+            let _ = self.reset_input();
             emergency_write(libc::STDOUT_FILENO, &self.emergency_reset);
         }
         emergency_write(libc::STDERR_FILENO, message);
@@ -390,7 +391,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.session.active.load(Ordering::Acquire) {
             let _ = self.restore();
-            catch::write_bytes(libc::STDOUT_FILENO, &self.session.emergency_reset);
+            emergency_write(libc::STDOUT_FILENO, &self.session.emergency_reset);
         }
         for (signal, previous) in self.previous.iter().rev() {
             Kernel(handle).restore(*signal, previous);
