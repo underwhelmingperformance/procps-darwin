@@ -151,6 +151,7 @@ pub(crate) struct Renderer<'a> {
     screen: Option<Screen>,
     previous: Vec<Line>,
     last_row_width: usize,
+    needs_separator: bool,
 }
 
 impl<'a> Renderer<'a> {
@@ -161,6 +162,7 @@ impl<'a> Renderer<'a> {
             screen: None,
             previous: Vec::new(),
             last_row_width: 0,
+            needs_separator: false,
         }
     }
 
@@ -189,9 +191,14 @@ impl<'a> Renderer<'a> {
         let fresh = self.screen != Some(screen);
         let addressed = self.changes(lines, rows, screen.columns, cursor, fresh);
         let reusable = addressed.is_some();
-        let bytes =
-            addressed.unwrap_or_else(|| self.sequential(lines, rows, screen.columns, cursor));
+        let (bytes, needs_separator) = addressed.map_or_else(
+            || self.sequential(lines, rows, screen.columns, cursor),
+            |bytes| (bytes, false),
+        );
         let result = output.write_all(&bytes).and_then(|()| output.flush());
+        if result.is_ok() {
+            self.needs_separator = needs_separator;
+        }
         if result.is_ok() && reusable {
             self.screen = Some(screen);
             lines.clone_into(&mut self.previous);
@@ -274,26 +281,36 @@ impl<'a> Renderer<'a> {
     }
 
     /// `frame_make` disables the pseudo-screen when it cannot address rows.
-    fn sequential(&self, lines: &[Line], rows: usize, columns: usize, cursor: Cursor) -> Vec<u8> {
+    fn sequential(
+        &self,
+        lines: &[Line],
+        rows: usize,
+        columns: usize,
+        cursor: Cursor,
+    ) -> (Vec<u8>, bool) {
         let mut out = self.caps.reset().to_vec();
-        if self.caps.clear_screen().is_empty() {
-            out.extend(self.caps.home());
-        } else {
+        if !self.caps.clear_screen().is_empty() {
             out.extend(self.caps.clear_screen());
+        } else if !self.caps.home().is_empty() {
+            out.extend(self.caps.home());
+        } else if self.needs_separator {
+            out.push(b'\n');
         }
+        let mut ends_in_text = false;
         for (index, line) in lines.iter().enumerate() {
             if index != 0 {
                 out.push(b'\n');
             }
             out.extend(self.caps.clear_eol());
-            self.line(&mut out, line, columns);
+            ends_in_text = self.line(&mut out, line, columns) > 0;
         }
         if cursor == Cursor::Monitor && lines.len() < rows {
             out.push(b'\n');
             out.extend(self.caps.clear_eos());
+            ends_in_text = false;
         }
         out.extend(self.visibility(cursor));
-        out
+        (out, ends_in_text)
     }
 
     fn visibility(&self, cursor: Cursor) -> &[u8] {
@@ -522,6 +539,23 @@ mod tests {
             renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
         }
         assert_eq!(output, b"A\xe6\x97\xa5\xe6\x9c\xac\n~6\xff?[H\n".repeat(2));
+        Ok(())
+    }
+
+    #[test]
+    fn dumb_separates_frames_only_after_a_row_of_text() -> io::Result<()> {
+        let caps = terminal(&[]);
+        let mut renderer = Renderer::new(&caps, WindowFlags::DEFAULT);
+        let mut output = Vec::new();
+        let lines = [
+            Line::new(Style::Normal, "top"),
+            Line::default(),
+            Line::new(Style::Task, "task"),
+        ];
+        for frame in [&lines[..], &lines[..], &lines[..1], &lines[..]] {
+            renderer.render(&mut output, SCREEN, frame, Cursor::Monitor)?;
+        }
+        assert_eq!(output, b"top\n\ntask\ntop\n\ntask\ntop\ntop\n\ntask");
         Ok(())
     }
 
