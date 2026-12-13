@@ -78,6 +78,21 @@ fall back to local reads on failure. [The helper guide][helper] describes
 
 [helper]: helper.md
 
+## Interactive `top`
+
+Batch and interactive mode share request planning, sampling, task ordering and
+frame calculations. Batch mode reads synchronously. The interactive loop owns
+stdin, terminal modes and output. It polls stdin and two sockets: one for signal
+notifications and one for the snapshot worker. Signal handlers record pending
+events. The main thread restores stdin before stopping the process and reapplies
+the display settings on continuation.
+
+The worker selects a source once. Each request includes at most one extra
+snapshot for missing session IDs. Only one request can be outstanding. Resize
+changes the window generation, so an old reply cannot replace the new window.
+Repainting cached lines does not advance the sampler. Quitting closes the
+channels without waiting for an uninterruptible kernel call.
+
 ## Helper daemon
 
 `procps-helperd` runs as root under launchd with socket activation. launchd

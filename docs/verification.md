@@ -34,6 +34,89 @@ builds. The separate CI step runs all seven sandbox scenarios without
 
 [compatibility]: compatibility.md
 
+## Interactive `top`
+
+The Linux reference uses the procps-ng 4.0.8 release archive (tag `v4.0.8`,
+commit `6ff6549fe68d1d1211570f0784e29a4de35b478b`). Its SHA-256 is
+`sha256-qAmjcaVoo119gnq1hQYeDOo0Sylnw6+GTP09O6PC0LM=`. The nixpkgs build uses
+glibc 2.44, `--enable-watch8bit` and `--with-systemd`. The harness removes
+`--disable-modern-top` to test the upstream display defaults.
+
+Use the `interactive-window`, `interactive-refresh`, `interactive-resize`,
+`interactive-delay` and `interactive-help` scenarios under
+`crates/procps-harness/scenarios/top`. The harness opens a private PTY with
+`TERM=xterm-256color`, selects a sleeping fixture and waits for the expected
+screen before each input or resize. The independent `vt100` parser records rows,
+cell attributes, colours and cursor state. It checks the screen again at exit.
+The harness compares the final termios settings with the original ones. The
+snapshot masks cover live summary values, graph fills and the specified volatile
+columns. The help comparison substitutes the shorter command list and its cursor
+position. Batch comparisons still check bytes.
+
+Run `cargo test --locked -p procps --test interactive` for restoration on quit,
+iteration limits, signals, suspension and continuation, failed writes and a
+missing forced helper. The last check requires an absent helper socket. With the
+Linux reference, both `TERM=dumb` and `TERM=xterm-256color` allowed redirected
+stdout with terminal input. Both rejected non-terminal stdin with
+`failed tty get` and status 1.
+
+## Comparing uutils/procps
+
+Generate the Linux goldens and run the Darwin reference tests as above. Then run
+the following command twice with Docker. Omit the SHA to refresh the upstream
+revision and use the reported SHA to reproduce that run.
+
+```sh
+scripts/compare-uutils 767200033502cb7e2e80c8bc91a40493d96c7b73 > comparison.tsv
+```
+
+The comparison builds the four standalone binaries with
+`cargo build --locked --release` on arm64 Linux (Debian 12, glibc 2.36, Rust and
+Cargo 1.99.1, uutils/procps 0.0.1). It runs the commands as UID 65534 without
+capabilities in a private PID namespace. The TSV gives each scenario's
+classification and details of mismatches. Compare the first four columns: live
+values in failure diagnostics can vary.
+
+Two runs agreed on all 402 classifications. Exclude four unscoped `pkill`
+invocations from both scores: `help`, `help-after-unsupported-option`,
+`no-criteria` and `signal-without-criteria`. On the remaining **398 cases**,
+Darwin matched **389** exactly and uutils matched **54**. This measures only
+these fixtures, not platform support. The nine Darwin differences comprise the
+seven paired outcomes and the extra Darwin fields in `ps L` and `top -O`. Darwin
+had no failures or unsupported cases on this corpus. No deliberate uutils
+differences were assumed. An explicit rejection of a successful reference
+invocation counts as unsupported. Other mismatches, including different error
+messages, count as failures.
+
+| Tool    | Feature             | Darwin exact | Deliberate | uutils exact | Unsupported | Failed | Excluded |
+| ------- | ------------------- | -----------: | ---------: | -----------: | ----------: | -----: | -------: |
+| `pgrep` | diagnostics         |           35 |          0 |            3 |           0 |     32 |        0 |
+| `pgrep` | help                |            3 |          0 |            0 |           0 |      3 |        0 |
+| `pgrep` | matching-output     |           45 |          0 |           34 |           6 |      5 |        0 |
+| `pgrep` | pidfile             |           10 |          0 |            1 |           0 |      9 |        0 |
+| `pgrep` | regex               |           30 |          0 |            5 |           1 |     24 |        0 |
+| `pkill` | actions             |           14 |          0 |            9 |           5 |      0 |        0 |
+| `pkill` | diagnostics         |            5 |          1 |            0 |           0 |      6 |        2 |
+| `pkill` | help                |            0 |          0 |            0 |           0 |      0 |        2 |
+| `pkill` | pidfile             |            1 |          0 |            0 |           0 |      1 |        0 |
+| `ps`    | diagnostics         |           89 |          0 |            0 |           0 |     89 |        0 |
+| `ps`    | formatting          |           47 |          0 |            0 |          18 |     29 |        0 |
+| `ps`    | help                |           10 |          1 |            0 |           2 |      9 |        0 |
+| `ps`    | ordering            |           16 |          0 |            0 |          14 |      2 |        0 |
+| `ps`    | selection           |           15 |          0 |            1 |           5 |      9 |        0 |
+| `ps`    | threads-signals     |           15 |          5 |            0 |          16 |      4 |        0 |
+| `top`   | batch               |           21 |          0 |            0 |          21 |      0 |        0 |
+| `top`   | diagnostics         |           22 |          0 |            1 |           0 |     21 |        0 |
+| `top`   | help                |            2 |          1 |            0 |           0 |      3 |        0 |
+| `top`   | pty                 |            4 |          1 |            0 |           5 |      0 |        0 |
+| `top`   | terminal-validation |            5 |          0 |            0 |           0 |      5 |        0 |
+| Total   | All                 |          389 |          9 |           54 |          93 |    251 |        4 |
+
+The uutils `top` rejected `-b` in all 21 batch cases and `-1` before the first
+frame in all five PTY cases. Those results do not test its key handling. The
+uutils `ps` rejected 14 ordering cases and 16 thread or signal cases. The uutils
+`pgrep` matched five of the 30 regular expression cases.
+
 ## Measurement procedure
 
 Build with `cargo build --release --locked -p procps`. Record the revision,

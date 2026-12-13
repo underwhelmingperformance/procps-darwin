@@ -1678,14 +1678,13 @@ interactive mode because scripts depend on its exact output.
 and of procps-ng's `parse_args`. When `getopt_long` gives an option no argument,
 `parse_args` takes the next argument as the option's value if that argument does
 not start with `-`. The errors exit with status 1 and procps-ng's messages.
-`top` does not read `toprc` yet (task 8.2) or `/etc/toprc` (task 8.9), so it
-starts from procps-ng's defaults, as procps-ng does without those files. `-A`
-restores those defaults, and keeps the effect of `-b`, `-H` and `-s` earlier in
-its cluster, because procps-ng keeps those settings outside `Rc`.
+`top` reads the system restrictions from `/etc/toprc` before parsing the command
+line. It does not read personal settings yet (task 8.2). `-A` restores the
+defaults but preserves the system restrictions and the effects of `-b`, `-H` and
+`-s` earlier in its cluster.
 
-`-h`, `-V` and `-O` work without `-b`. A command that would show the tasks
-without `-b` exits with status 1, as procps-ng's interactive mode does when it
-cannot start.
+`-h`, `-V` and `-O` work without `-b`. Interactive mode checks the terminal
+before changing its settings. Both of the following errors give status 1:
 
 - procps-ng's `setupterm` exits silently when `TERM` is unset, when ncurses
   finds no usable terminfo entry for it, and when the entry is generic (`gn`) or
@@ -1701,7 +1700,6 @@ cannot start.
   letter and the hexadecimal subdirectory of each directory.
 - When standard input is not a terminal, procps-ng prints `failed tty get`, and
   so does `top`.
-- Otherwise `top` prints a message that interactive mode is not implemented yet.
 
 In batch mode, `top` ignores `SIGHUP`, as procps-ng does. procps-ng's handler
 for `SIGINT`, `SIGTERM` and the other signals that end `top` writes the output
@@ -1783,12 +1781,20 @@ Each task adds a group of commands to the interactive display. Configuration is
 the second task, so that the later tasks can save the settings of their commands
 with `W`, in procps-ng's `toprc` format.
 
-#### 8.1 Terminal
+#### 8.1 Terminal (done)
 
-First bound interactive helper waits and retry backoff without changing batch
-timeouts. Test responsiveness and recovery of deltas with a controlled clock.
-Then add terminal setup and restoration, resizing, the refresh loop and its
-delay (`d`, `s`), help (`h`, `?`) and quit (`q`).
+The first window supports quit (`q` or EOF), refresh (Enter or Space), delay
+editing (`d` or `s`), help (`h` or `?`) and resize. Help lists only working
+commands. The system policy in `/etc/toprc` applies before option parsing. The
+real UID 0 bypasses that file, but `-s` also restricts root.
+
+One worker collects snapshots. Interactive helper requests have a one-second
+deadline and automatic retries back off to 30 seconds. Batch mode still reads
+synchronously. The main thread restores the terminal before suspension and on
+exit. Private PTYs test the lifecycle and compare visible cells, attributes and
+cursor state with the Linux reference. See [verification][terminal-tests].
+
+[terminal-tests]: docs/verification.md#interactive-top
 
 #### 8.2 Configuration
 
@@ -1825,13 +1831,15 @@ to hide the swap line but keep the memory line.
 
 Locate (`L`, `&`) and inspect (`Y`).
 
-#### 8.9 Secure mode
+#### 8.9 Secure-mode audit
 
-`-s` and the system-wide secure-mode configuration in `/etc/toprc`.
+Check every restricted command, alias and help page with `-s` and `/etc/toprc`,
+including the real UID 0 exception for the file.
 
 ### Phase 9: interactive documentation
 
-Extend `top`'s man page and README examples to cover the interactive commands.
+Complete the manual and examples as the remaining commands become available.
+Repeat the Linux and uutils comparisons and review the remaining differences.
 
 ## Testing
 

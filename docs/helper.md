@@ -36,11 +36,20 @@ controls that choice:
 
 In automatic mode a failed helper request makes the tool read that snapshot
 locally. A missing socket, failed socket or peer identity check, or protocol
-version mismatch makes it use local reads for the rest of that invocation. After
-a temporary failure, such as a refused connection, busy helper or timeout, the
-next snapshot tries the helper again. A field denied in a successful reply is
-not a failed request. Local reads can leave gaps in `top` and change what
-`pgrep -f` or `pkill -f` matches. See [Darwin mappings](mappings.md).
+version mismatch makes it use local reads for the rest of that invocation. A
+field denied in a successful reply is not a failed request. Local reads can
+leave gaps in `top` and change what `pgrep -f` or `pkill -f` matches. See
+[Darwin mappings][fallback].
+
+After a temporary failure such as a refused connection, busy helper or timeout,
+the next snapshot tries the helper again, except in interactive `top`. There,
+the client allows one second for connection, request and reply together. An
+automatic fallback gets a separate second for local collection. The worker
+checks that budget between reads but cannot interrupt a kernel call. Automatic
+retries wait 1, 2, 4, 8, 16 and then 30 seconds after successive failures. A
+success resets the delay. Forced helper mode reports the first error.
+
+[fallback]: mappings.md
 
 Fallback normally produces no diagnostic. To check the helper from a build of
 this project, run:

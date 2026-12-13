@@ -212,9 +212,10 @@ next connection, but the connections that were open fail. The helper answers
 every request by its time limit, so the watchdog catches only a connection whose
 own reads or writes are stuck.
 
-A timeout or `Busy` does not make a tool stop using the helper. While
-connections get stuck, each of `top`'s refreshes can therefore wait up to 30
-seconds before `top` reads process data itself.
+After a timeout or `Busy`, batch `top` can still wait up to 30 seconds for each
+reply. Interactive `top` allows one second for the whole exchange and backs off
+before retrying automatically. The shorter client deadline does not cancel a
+running kernel read or release a daemon worker.
 
 ### Logs
 
@@ -263,10 +264,9 @@ different results.
   the tool, and learns with `getpeereid` which user connected and when.
 - It can move another system daemon's socket, which root owns, to the helper's
   path. That socket passes both checks. A daemon that accepts the connection and
-  never replies makes each request wait for the tool's 30-second deadline. A
-  timeout does not make a tool stop using the helper, so `top` waits on every
-  refresh. The process learns which users connect, and can return false data,
-  only if it also controls that daemon.
+  never replies can delay each batch request by 30 seconds. Interactive requests
+  time out after one second. The process learns which users connect and can
+  return false data only if it also controls that daemon.
 
 Only root and processes in the `daemon` group can do either.
 
