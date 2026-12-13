@@ -6,12 +6,17 @@
 //! them, with procps-ng's handling of write errors.
 
 use std::{
+    collections::VecDeque,
     io::{self, IsTerminal, Write},
     os::fd::AsFd,
 };
 
 use darwin_proc::{ClosedStreams, StandardStream};
-use rustix::io::Errno;
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{FileType, OFlags, fcntl_getfl, fstat},
+    io::Errno,
+};
 
 /// The capacity of a buffer for a pipe or a file. glibc sizes a stream's
 /// buffer by the block size of the file, which is 4096 bytes for a pipe, and
@@ -171,6 +176,73 @@ impl<F: AsFd> Write for Stream<F> {
     }
 }
 
+/// A pipe can stop accepting screen updates while the terminal still has
+/// input. Keep unsent bytes out of `Stream` so that `Output::close` cannot
+/// retry them after the terminal owner has restored the signal handlers.
+/// `flush` sends what it can now. Poll `pending` before trying again.
+pub(crate) struct InteractiveOutput<'a> {
+    stdout: &'a mut Stream<io::StdoutLock<'static>>,
+    pipe: bool,
+    pending: VecDeque<u8>,
+}
+
+impl InteractiveOutput<'_> {
+    pub(crate) fn pending(&self) -> Option<PollFd<'_>> {
+        (!self.pending.is_empty()).then(|| PollFd::new(&self.stdout.fd, PollFlags::OUT))
+    }
+
+    fn flush_pipe(&mut self) -> rustix::io::Result<()> {
+        while let Some(mut fd) = self.pending() {
+            if poll(std::slice::from_mut(&mut fd), Some(&Timespec::default()))? == 0 {
+                break;
+            }
+            // Darwin reports a closed reader as POLLHUP. Avoid raising
+            // SIGPIPE; the terminal handler covers a close after poll.
+            if fd.revents().intersects(PollFlags::HUP | PollFlags::ERR) {
+                return Err(Errno::PIPE);
+            }
+            if !fd.revents().contains(PollFlags::OUT) {
+                return Err(Errno::BADF);
+            }
+            // POLLOUT promises space for PIPE_BUF, not a whole frame. As
+            // with any readiness check another writer can take that space.
+            // O_NONBLOCK would also change the caller's copies of stdout.
+            let bytes = self.pending.as_slices().0;
+            let count =
+                rustix::io::write(&self.stdout.fd, &bytes[..bytes.len().min(libc::PIPE_BUF)])?;
+            if count == 0 {
+                return Err(Errno::IO);
+            }
+            self.pending.drain(..count);
+        }
+        Ok(())
+    }
+}
+
+impl Write for InteractiveOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.pipe {
+            return self.stdout.write(bytes);
+        }
+        self.pending.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pipe {
+            return self.stdout.flush();
+        }
+        match self.flush_pipe() {
+            Ok(()) | Err(Errno::INTR | Errno::AGAIN) => Ok(()),
+            Err(error) => {
+                self.pending.clear();
+                self.stdout.error = Some(error);
+                Err(error.into())
+            }
+        }
+    }
+}
+
 /// A failed write that procps-ng's `close_stdout` reports.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteFailure {
@@ -211,6 +283,17 @@ impl Default for Output {
 }
 
 impl Output {
+    pub(crate) fn interactive(&mut self) -> io::Result<InteractiveOutput<'_>> {
+        let fd = &self.stdout.fd;
+        let pipe = FileType::from_raw_mode(fstat(fd)?.st_mode) == FileType::Fifo
+            && fcntl_getfl(fd)?.intersects(OFlags::WRONLY | OFlags::RDWR);
+        Ok(InteractiveOutput {
+            stdout: &mut self.stdout,
+            pipe,
+            pending: VecDeque::new(),
+        })
+    }
+
     pub(crate) const fn stdout_failed(&self) -> bool {
         self.stdout.error.is_some()
     }
