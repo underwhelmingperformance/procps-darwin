@@ -91,14 +91,6 @@ impl UsageError {
     }
 }
 
-/// A part of `top` that this project does not implement yet.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub(crate) enum Unimplemented {
-    /// The interactive display (task 8.1).
-    #[error("interactive mode is not implemented yet, so give -b")]
-    Interactive,
-}
-
 /// The exit status of every error, as procps-ng's `error_exit` and
 /// `bye_bye` give it.
 const STATUS: u8 = 1;
@@ -122,10 +114,8 @@ pub(crate) enum TopError {
     /// (`FAIL_tty_get_txt`).
     #[error("failed tty get")]
     NoTerminal,
-    /// The command line needs a part of `top` that this project does not
-    /// implement yet.
     #[error(transparent)]
-    Unimplemented(#[from] Unimplemented),
+    Terminal(#[from] std::io::Error),
     /// `PROCPS_DARWIN_SOURCE` is set to a value that is not a source.
     #[error(transparent)]
     Choice(#[from] procps_core::ChoiceError),
@@ -151,7 +141,7 @@ impl TopError {
         match self {
             Self::Getopt(message) => full_line(message),
             Self::Usage(error) => line(&error.message()),
-            Self::NoTerminal | Self::Unimplemented(_) => line(self.to_string().as_bytes()),
+            Self::NoTerminal | Self::Terminal(_) => line(self.to_string().as_bytes()),
             Self::Choice(error) => line(describe(error).as_bytes()),
             // procps-ng's message contains the line of `top.c` with the failed
             // call, which differs for the processor statistics.

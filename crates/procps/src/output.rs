@@ -201,7 +201,7 @@ pub enum WriteFailure {
 #[derive(Debug)]
 pub struct Output {
     stdout: Stream<io::StdoutLock<'static>>,
-    stderr: Stream<io::StderrLock<'static>>,
+    stderr: Stream<io::Stderr>,
 }
 
 impl Default for Output {
@@ -211,6 +211,10 @@ impl Default for Output {
 }
 
 impl Output {
+    pub(crate) const fn stdout_failed(&self) -> bool {
+        self.stdout.error.is_some()
+    }
+
     /// The process's standard output, which is line-buffered on a terminal
     /// and fully buffered otherwise, and its standard error, which is
     /// unbuffered.
@@ -229,7 +233,7 @@ impl Output {
 
         Self {
             stdout: Stream::new(stdout.lock(), buffering),
-            stderr: Stream::new(io::stderr().lock(), Buffering::Unbuffered),
+            stderr: Stream::new(io::stderr(), Buffering::Unbuffered),
         }
     }
 

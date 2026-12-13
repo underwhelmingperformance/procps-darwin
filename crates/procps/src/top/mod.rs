@@ -10,14 +10,18 @@ mod error;
 mod fields;
 mod frame;
 mod getopt;
+mod input;
+mod interactive;
 mod number;
 mod options;
 mod parser;
 mod row;
 mod sample;
+mod screen;
 mod summary;
 mod terminfo;
 mod text;
 mod window;
+mod worker;
 
 pub use entry::entry;

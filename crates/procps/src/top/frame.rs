@@ -235,6 +235,8 @@ pub(super) fn cpu_maximum(options: &Options, processors: usize) -> f32 {
 pub(super) struct Frames<'a> {
     options: &'a Options,
     invocation: &'a Invocation<'a>,
+    /// The screen that the frames fill.
+    pub(super) screen: Screen,
     /// The window, as procps-ng finishes it after start-up.
     pub(super) window: Window,
     /// The columns of the window.
@@ -305,6 +307,7 @@ impl<'a> Frames<'a> {
         Self {
             options,
             invocation,
+            screen,
             window,
             columns,
             cpu_maximum: cpu_maximum(options, processors),
