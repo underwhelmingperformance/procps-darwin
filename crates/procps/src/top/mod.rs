@@ -8,6 +8,7 @@ mod batch;
 mod entry;
 mod error;
 mod fields;
+mod frame;
 mod getopt;
 mod number;
 mod options;
