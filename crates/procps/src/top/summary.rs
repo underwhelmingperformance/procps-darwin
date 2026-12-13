@@ -622,8 +622,14 @@ impl Summary {
         ]
         .concat();
 
-        self.rows += self.see(&memory_line, false);
-        self.rows += self.see(&swap_line, true);
+        self.memory_lines(&memory_line, &swap_line);
+    }
+
+    fn memory_lines(&mut self, memory: &[u8], swap: &[u8]) {
+        self.rows += self.see(memory, self.window.swap_off != 0);
+        if self.window.swap_off == 0 {
+            self.rows += self.see(swap, true);
+        }
     }
 
     /// The memory and swap lines with graphs.
@@ -672,8 +678,7 @@ impl Summary {
             &swap_graph.graph,
         );
 
-        self.rows += self.see(&memory_line, false);
-        self.rows += self.see(&swap_line, true);
+        self.memory_lines(&memory_line, &swap_line);
     }
 }
 

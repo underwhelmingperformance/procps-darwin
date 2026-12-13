@@ -9,7 +9,10 @@ use std::{num::NonZeroU32, time::Duration};
 
 use darwin_proc::Pid;
 
-use crate::top::fields::{Field, default_fields};
+use crate::top::{
+    config::Config,
+    fields::{Field, default_fields},
+};
 
 bitflags::bitflags! {
     /// A window's mode flags, with procps-ng's values, which `toprc` stores.
@@ -76,13 +79,6 @@ pub(crate) enum Graph {
     /// Numbers, without a graph.
     Numbers,
     /// Bars of `|`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "toprc and the interactive t and m commands select bars, in tasks 8.2 and 8.5"
-        )
-    )]
     Bars,
     /// Blocks, which are spaces in reverse video on a terminal.
     Blocks,
@@ -160,6 +156,7 @@ pub(crate) struct Window {
     pub(crate) graph_cpus: Graph,
     /// How the memory lines draw their graphs (`graph_mems`).
     pub(crate) graph_memory: Graph,
+    pub(crate) swap_off: u8,
     /// How many more summary lines share a line with each one (`double_up`).
     pub(crate) double_up: usize,
     /// The number of processors whose statistics each summary entry adds
@@ -177,6 +174,7 @@ impl Default for Window {
             max_tasks: 0,
             graph_cpus: Graph::Blocks,
             graph_memory: Graph::Blocks,
+            swap_off: 0,
             double_up: 1,
             combine_cpus: 0,
         }
@@ -265,6 +263,24 @@ pub(crate) struct Options {
     pub(crate) fixed_widest: i32,
     pub(crate) zero_suppress: bool,
     pub(crate) tics_scaled: u8,
+    pub(super) saved: Option<Box<Config>>,
+}
+
+impl From<Config> for Options {
+    fn from(config: Config) -> Self {
+        Self {
+            window: config.windows[config.current].window.clone(),
+            delay: config.delay,
+            cpu_mode: config.cpu_mode,
+            summary_scale: config.summary_scale,
+            task_scale: config.task_scale,
+            fixed_widest: config.fixed_widest,
+            zero_suppress: config.zero_suppress,
+            tics_scaled: config.tics_scaled,
+            saved: Some(Box::new(config)),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Options {
@@ -286,6 +302,7 @@ impl Default for Options {
             fixed_widest: 0,
             zero_suppress: false,
             tics_scaled: 0,
+            saved: None,
         }
     }
 }

@@ -10,6 +10,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write,
     os::unix::ffi::OsStrExt,
+    path::PathBuf,
     process::ExitCode,
 };
 
@@ -105,6 +106,11 @@ pub(crate) enum TopError {
     /// The command line has an error.
     #[error(transparent)]
     Usage(#[from] UsageError),
+    #[error("{reason}: {}", path.display())]
+    Config {
+        path: PathBuf,
+        reason: super::config::Invalid,
+    },
     /// Interactive mode could not use a terminal description for `TERM`.
     /// ncurses writes its message to standard error, which procps-ng has
     /// redirected to `/dev/null` by then, and exits with status 1.
@@ -141,6 +147,21 @@ impl TopError {
         match self {
             Self::Getopt(message) => full_line(message),
             Self::Usage(error) => line(&error.message()),
+            Self::Config { path, reason } => {
+                let advice = match reason {
+                    super::config::Invalid::File => ", you should delete '",
+                    super::config::Invalid::Window(_) => ", please delete '",
+                };
+                line(
+                    &[
+                        reason.to_string().as_bytes(),
+                        advice.as_bytes(),
+                        path.as_os_str().as_bytes(),
+                        b"'",
+                    ]
+                    .concat(),
+                )
+            }
             Self::NoTerminal | Self::Terminal(_) => line(self.to_string().as_bytes()),
             Self::Choice(error) => line(describe(error).as_bytes()),
             // procps-ng's message contains the line of `top.c` with the failed

@@ -5,6 +5,8 @@
 //! `top`.
 
 mod batch;
+mod config;
+mod config_file;
 mod entry;
 mod error;
 mod fields;

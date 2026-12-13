@@ -1,0 +1,19 @@
+status = 0
+stdout = """
+top -
+Tasks: 3 total, 0 running, 3 sleep, 0 d-sleep, 0 stopped, 0 zombie
+%Cpu(s):
+GiB Mem :
+
+  PID  PPID  PR  NI S COMMAND
+{three} {session}  20   0 S harness-gamma
+{one} {session}  20   0 S harness-beta
+{two} {session}  20   0 S harness-alpha
+
+"""
+stderr = ""
+
+[fixtures]
+one = "running"
+three = "running"
+two = "running"
