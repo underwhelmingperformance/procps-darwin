@@ -194,7 +194,9 @@ impl Input {
         }
         let incomplete = !self.pending.is_empty() && self.pending != b"\x1b";
         self.clear_key();
-        if incomplete {
+        // Dismissing a message pauses sampling until the key completes or
+        // expires.
+        if incomplete && !matches!(self.page, Page::Monitor) {
             return Action::None;
         }
         self.page = Page::Monitor;
@@ -600,6 +602,17 @@ mod tests {
         assert_eq!((input.view(80), input.deadline()), (View::Monitor, None));
         input.feed(b"W", end, true, 80);
         assert_eq!(input.feed(b"q", end, true, 80), Action::Quit);
+    }
+
+    #[test]
+    fn a_partial_key_that_dismisses_a_message_resumes_monitoring_on_expiry() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        assert_eq!(input.feed(b"~", now, true, 80), Action::Redraw);
+        assert_eq!(input.feed(b"\x1b[", now, true, 80), Action::Redraw);
+        let end = input.deadline().expect("a partial key sets a deadline");
+        assert_eq!(input.expire(end), Action::Refresh);
+        assert_eq!((input.view(80), input.deadline()), (View::Monitor, None));
     }
 
     #[rstest]
