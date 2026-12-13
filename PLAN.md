@@ -1777,9 +1777,8 @@ in `REUSE.toml`.
 
 ### Phase 8: interactive `top`
 
-Each task adds a group of commands to the interactive display. Configuration is
-the second task, so that the later tasks can save the settings of their commands
-with `W`, in procps-ng's `toprc` format.
+Each task adds a group of commands to the interactive display. Later tasks
+extend the settings that `W` saves.
 
 #### 8.1 Terminal (done)
 
@@ -1798,9 +1797,14 @@ cursor state with the Linux reference. See [verification][terminal-tests].
 
 #### 8.2 Configuration
 
-Read older `toprc` files and save with `W` in procps-ng 4.0.8's `o` format,
-including each window's `swap_off` setting. Preserve all four windows and the
-reserved field entries. Do not interpret reserved entries as Darwin fields.
+Import Linux `toprc` files through procps-ng 4.0.8's `o` format. Preserve all
+four windows, each window's `swap_off` setting and the reserved field entries.
+Do not interpret reserved entries as Darwin fields.
+
+`W` writes a distinct, versioned Darwin format so that Darwin-only columns and
+sort keys persist without colliding with Linux field numbers. Replace the
+personal file atomically without prompting or creating a backup. Linux `top`
+cannot read the resulting file. Never write to the system defaults.
 
 Use the basename of `argv[0]`. For `top`, try `~/.toprc` first and then
 `$XDG_CONFIG_HOME/procps/toprc`. For `top-ng`, the corresponding paths are
