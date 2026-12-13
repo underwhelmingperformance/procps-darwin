@@ -159,7 +159,7 @@ impl<'a> Monitor<'a> {
             options,
             invocation,
             caps,
-            renderer: Renderer::new(caps, options.window.flags),
+            renderer: Renderer::new(caps, options),
             screen: caps.screen(options.width, invocation.system),
             display: Display::default(),
             input: Input::with_terminal(options, caps),
