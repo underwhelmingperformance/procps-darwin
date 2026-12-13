@@ -64,6 +64,7 @@ fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
 
 #[derive(Default)]
 struct Display {
+    terminal_log_writes: u64,
     lines: Vec<Line>,
     message: usize,
     has_tasks: bool,
@@ -166,6 +167,13 @@ impl<'a> Monitor<'a> {
     }
 
     fn paint(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        // The snapshot worker can log to the same terminal. Read the count
+        // first so the next paint notices writes during this one.
+        let writes = crate::observability::terminal_log_writes();
+        if writes != self.display.terminal_log_writes {
+            self.renderer.invalidate();
+            self.display.terminal_log_writes = writes;
+        }
         let view = self.input.view(self.screen.columns);
         if let View::Help { lines } = view {
             let row = lines.len().saturating_sub(1);
@@ -387,7 +395,7 @@ mod tests {
     use procps_core::Charset;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    use super::{Monitor, TerminalEvent, Worker, after_restore};
+    use super::{Line, Monitor, Style, TerminalEvent, Worker, after_restore};
 
     #[rstest::rstest]
     #[case::resume(&[TerminalEvent::Continue], TerminalEvent::Continue)]
@@ -408,6 +416,52 @@ mod tests {
             terminfo,
         },
     };
+
+    #[test]
+    fn a_terminal_log_from_the_worker_forces_one_full_repaint() -> std::io::Result<()> {
+        let mut system = system();
+        system.variables.insert("TERM", "test");
+        // A compiled entry with clear (5) and cursor addressing (10).
+        let strings = b"clear\0<%p1%d,%p2%d>\0";
+        let length = i16::try_from(strings.len()).expect("short string table");
+        let mut entry: Vec<_> = [0o432, 2, 0, 0, 11, length]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        entry.extend(b"t\0");
+        entry.extend(
+            [-1, -1, -1, -1, -1, 0, -1, -1, -1, -1, 6]
+                .into_iter()
+                .flat_map(i16::to_le_bytes),
+        );
+        entry.extend(strings);
+        let caps = terminfo::load(&system, &|_, _| Some(entry.clone())).expect("test terminal");
+        let invocation = Invocation {
+            program: "top".as_ref(),
+            euid: 501,
+            egid: 20,
+            charset: Charset::Utf8,
+            calendar: CalendarTime::utc,
+            system: &system,
+        };
+        let options = Options::default();
+        let mut monitor = Monitor::new(&options, &invocation, &caps);
+        monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
+        let mut output = Vec::new();
+        monitor.paint(&mut output)?;
+        assert_eq!(std::mem::take(&mut output), b"clear<1,0>PID<2,0>");
+        monitor.paint(&mut output)?;
+        assert_eq!(std::mem::take(&mut output), b"<2,0>");
+
+        std::thread::spawn(crate::observability::tests::helper_warning)
+            .join()
+            .expect("the worker logged its warning");
+        monitor.paint(&mut output)?;
+        assert_eq!(std::mem::take(&mut output), b"clear<1,0>PID<2,0>");
+        monitor.paint(&mut output)?;
+        assert_eq!(output, b"<2,0>");
+        Ok(())
+    }
 
     #[test]
     fn resize_during_collection_repaints_and_discards_the_old_request()

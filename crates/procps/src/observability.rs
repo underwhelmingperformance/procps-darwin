@@ -6,7 +6,8 @@
 
 use std::{
     ffi::OsStr,
-    io::{IsTerminal, Write},
+    io::{self, IsTerminal, Write},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use tracing_subscriber::{EnvFilter, filter::ParseError};
@@ -14,6 +15,32 @@ use tracing_subscriber::{EnvFilter, filter::ParseError};
 /// The environment variable that turns on logging. Its value is an
 /// `EnvFilter` directive.
 const LOG: &str = "PROCPS_DARWIN_LOG";
+
+static TERMINAL_LOG_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of non-empty log writes to a terminal.
+pub(crate) fn terminal_log_writes() -> u64 {
+    TERMINAL_LOG_WRITES.load(Ordering::Acquire)
+}
+
+struct TerminalLog<'a, W> {
+    writer: W,
+    writes: &'a AtomicU64,
+}
+
+impl<W: Write> Write for TerminalLog<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        if written != 0 {
+            self.writes.fetch_add(1, Ordering::Release);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
 
 /// When `PROCPS_DARWIN_LOG` is set, installs a subscriber that writes to
 /// standard error, in a readable format on a terminal and as JSON otherwise.
@@ -32,25 +59,29 @@ pub fn init() {
         Ok(filter) => filter,
         Err(error) => {
             let _ = writeln!(
-                std::io::stderr(),
+                io::stderr(),
                 "{LOG} is not a valid filter directive: {error}"
             );
             return;
         }
     };
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
 
-    let installed = if std::io::stderr().is_terminal() {
-        subscriber.pretty().try_init()
+    let installed = if io::stderr().is_terminal() {
+        subscriber
+            .pretty()
+            .with_writer(|| TerminalLog {
+                writer: io::stderr().lock(),
+                writes: &TERMINAL_LOG_WRITES,
+            })
+            .try_init()
     } else {
-        subscriber.json().try_init()
+        subscriber.json().with_writer(io::stderr).try_init()
     };
 
     if let Err(error) = installed {
         let _ = writeln!(
-            std::io::stderr(),
+            io::stderr(),
             "cannot install the logging subscriber: {error}"
         );
     }
@@ -62,11 +93,44 @@ fn filter(directive: &OsStr) -> Result<EnvFilter, ParseError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::{
+        io::{self, Write},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::filter;
+    use super::{TERMINAL_LOG_WRITES, TerminalLog, filter};
+
+    pub(crate) fn helper_warning() {
+        let subscriber = tracing_subscriber::fmt()
+            .pretty()
+            .with_writer(|| TerminalLog {
+                writer: io::sink(),
+                writes: &TERMINAL_LOG_WRITES,
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("the helper failed, switching to local reads");
+        });
+    }
+
+    #[test]
+    fn terminal_log_counts_only_writes_that_reach_the_terminal() -> io::Result<()> {
+        let writes = AtomicU64::new(0);
+        let mut bytes = [0; 3];
+        let mut log = TerminalLog {
+            writer: &mut bytes[..],
+            writes: &writes,
+        };
+        assert_eq!(log.write(b"warning")?, 3);
+        assert_eq!(log.write(b"more")?, 0);
+        log.flush()?;
+        assert_eq!((bytes, writes.load(Ordering::Relaxed)), (*b"war", 1));
+        Ok(())
+    }
 
     #[rstest]
     #[case::level("debug", Ok("debug"))]
