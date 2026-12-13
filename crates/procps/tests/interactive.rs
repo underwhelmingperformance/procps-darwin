@@ -16,7 +16,8 @@ use std::{
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use rustix::{
-    fs::{Mode, OFlags},
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{Mode, OFlags, fcntl_getfl},
     process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{
@@ -151,6 +152,17 @@ impl Top {
         })
     }
 
+    fn wait_for_full_pipe(&self, writer: &io::PipeWriter) -> io::Result<()> {
+        wait_for("interactive mode and a full pipe", || {
+            let active = !tcgetattr(&self.terminal)?
+                .local_modes
+                .contains(LocalModes::ICANON);
+            let mut fds = [PollFd::new(writer, PollFlags::OUT)];
+            let full = poll(&mut fds, Some(&Timespec::default()))? == 0;
+            Ok((active && full).then_some(()))
+        })
+    }
+
     fn frame(&mut self) -> io::Result<()> {
         self.wait_for_text("COMMAND")?;
         let active = tcgetattr(&self.terminal)?;
@@ -250,6 +262,83 @@ fn delay_prompt_uses_the_original_erase_setting(
     top.wait_for_text(expected)?;
     top.signal(Signal::TERM)?;
     top.exit(0)?;
+    Ok(())
+}
+
+fn fill_pipe(writer: &io::PipeWriter) -> io::Result<usize> {
+    rustix::io::ioctl_fionbio(writer, true)?;
+    let mut count = 0;
+    loop {
+        match rustix::io::write(writer, &[0; 4096]) {
+            Ok(n) => count += n,
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    rustix::io::ioctl_fionbio(writer, false)?;
+    Ok(count)
+}
+
+#[rstest]
+#[case::setup_key(true, None)]
+#[case::setup_signal(true, Some(Signal::TERM))]
+#[case::frame_key(false, None)]
+#[case::frame_signal(false, Some(Signal::TERM))]
+fn a_full_pipe_does_not_delay_quit(
+    #[case] setup: bool,
+    #[case] signal: Option<Signal>,
+) -> io::Result<()> {
+    let (mut reader, writer) = io::pipe()?;
+    fill_pipe(&writer)?;
+    if !setup {
+        // Leave room for setup and part of a frame, without having to
+        // collect enough snapshots to fill a whole pipe.
+        reader.read_exact(&mut [0; 2 * libc::PIPE_BUF])?;
+    }
+    let flags = fcntl_getfl(&writer)?;
+    let stdout = File::from(OwnedFd::from(writer.try_clone()?));
+    let mut top = Top::with_terminal(&["-d", "0"], "local", false, Some(stdout), None)?;
+    top.wait_for_full_pipe(&writer)?;
+    assert_eq!(fcntl_getfl(&writer)?, flags);
+    if let Some(signal) = signal {
+        top.signal(signal)?;
+    } else {
+        top.controller.write_all(b"q")?;
+    }
+    top.exit(0)?;
+    assert_eq!(top.diagnostics()?, "");
+    assert_eq!(fcntl_getfl(&writer)?, flags);
+    Ok(())
+}
+
+#[test]
+fn a_closed_pipe_restores_the_terminal_without_a_diagnostic() -> io::Result<()> {
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let stdout = File::from(OwnedFd::from(writer));
+    let mut top = Top::with_terminal(&["-n", "1"], "local", false, Some(stdout), None)?;
+    top.exit(0)?;
+    assert_eq!(top.diagnostics()?, "");
+    Ok(())
+}
+
+#[test]
+fn a_pipe_that_drains_receives_setup_frame_and_teardown() -> io::Result<()> {
+    let (mut reader, writer) = io::pipe()?;
+    let count = fill_pipe(&writer)?;
+    reader.read_exact(&mut [0; 2 * libc::PIPE_BUF])?;
+    let stdout = File::from(OwnedFd::from(writer.try_clone()?));
+    let mut top = Top::with_terminal(&["-n", "1"], "local", false, Some(stdout), None)?;
+    top.wait_for_full_pipe(&writer)?;
+    drop(writer);
+    reader.read_exact(&mut vec![0; count - 2 * libc::PIPE_BUF])?;
+    top.exit(0)?;
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output)?;
+    assert!(output.starts_with(b"\x1b[?1h\x1b="));
+    assert!(contains(&output, "COMMAND"));
+    assert!(contains(&output, "\x1b[?1l\x1b>"));
+    assert_eq!(top.diagnostics()?, "");
     Ok(())
 }
 

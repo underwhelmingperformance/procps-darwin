@@ -154,7 +154,7 @@ fn run(
     options: &Options,
     program: &OsStr,
     system: &dyn System,
-    stdout: &mut impl Write,
+    output: &mut Output,
 ) -> Result<(), TopError> {
     let invocation = Invocation {
         program,
@@ -168,7 +168,13 @@ fn run(
         let caps = interactive(system, &terminfo::read_prefix, || {
             rustix::termios::isatty(io::stdin())
         })?;
-        return super::interactive::run(options, &invocation, &caps, responses(program), stdout);
+        return super::interactive::run(
+            options,
+            &invocation,
+            &caps,
+            responses(program),
+            &mut output.interactive()?,
+        );
     }
 
     // procps-ng ignores a hang-up in batch mode, so that `top` can run
@@ -179,7 +185,13 @@ fn run(
 
     let source = SourceChoice::current().choose()?;
 
-    batch::run(options, &invocation, &source, &mut Sleep, stdout)?;
+    batch::run(
+        options,
+        &invocation,
+        &source,
+        &mut Sleep,
+        output.streams().0,
+    )?;
 
     Ok(())
 }
@@ -238,7 +250,7 @@ pub fn entry() -> ExitCode {
             let _ = stdout.write_all(&field_names());
             Ok(())
         }
-        Ok(Command::Run(options)) => run(&options, &program, &host, stdout),
+        Ok(Command::Run(options)) => run(&options, &program, &host, &mut output),
         Err(error) => Err(error),
     };
     let status = match result {

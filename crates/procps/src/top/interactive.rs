@@ -28,6 +28,7 @@ use super::{
     terminfo::Capabilities,
     worker::Worker,
 };
+use crate::output::InteractiveOutput;
 
 fn signals(responses: Vec<(i32, SignalResponse)>) -> impl Iterator<Item = (i32, TerminalSignal)> {
     use TerminalEvent::{Continue, Quit, Resize, Suspend};
@@ -324,20 +325,35 @@ impl<'a> Monitor<'a> {
     fn monitor(
         &mut self,
         guard: &mut TerminalGuard,
-        stdout: &mut impl Write,
+        stdout: &mut InteractiveOutput<'_>,
     ) -> Result<(), TopError> {
         let mut worker = TerminalGuard::with_continue_blocked(|| {
             Worker::start(|| SourceChoice::current().choose_interactive())
         })?;
         let stdin = io::stdin();
+        let mut finished = false;
+        let mut redraw = false;
         loop {
-            self.request(&mut worker)?;
+            // Do not collect more frames while a pipe is full. Keep polling
+            // input and signals, even during setup and the last frame of -n.
+            let pending = stdout.pending();
+            if pending.is_none() {
+                if finished {
+                    return Ok(());
+                }
+                if std::mem::take(&mut redraw) {
+                    self.paint(stdout)?;
+                    continue;
+                }
+                self.request(&mut worker)?;
+            }
+            let writing = pending.is_some();
             let mut fds = [
                 PollFd::new(guard, PollFlags::IN),
                 PollFd::new(&stdin, PollFlags::IN),
-                PollFd::new(&worker, PollFlags::IN),
+                pending.unwrap_or_else(|| PollFd::new(&worker, PollFlags::IN)),
             ];
-            match poll(&mut fds, self.timeout(worker.busy()).as_ref()) {
+            match poll(&mut fds, self.timeout(writing || worker.busy()).as_ref()) {
                 Err(Errno::INTR) => continue,
                 Err(error) => return Err(io::Error::from(error).into()),
                 Ok(_) => (),
@@ -368,8 +384,18 @@ impl<'a> Monitor<'a> {
             } else {
                 self.input.expire(now)
             };
-            if self.action(action, stdout)? || (ready && self.complete(&mut worker, stdout)?) {
+            if writing && action == Action::Redraw {
+                self.due = None;
+                redraw = true;
+            } else if self.action(action, stdout)? {
                 return Ok(());
+            }
+            if ready {
+                if writing {
+                    stdout.flush()?;
+                } else {
+                    finished = self.complete(&mut worker, stdout)?;
+                }
             }
         }
     }
@@ -385,7 +411,7 @@ pub(super) fn run(
     invocation: &Invocation<'_>,
     caps: &Capabilities,
     responses: Vec<(i32, SignalResponse)>,
-    stdout: &mut impl Write,
+    stdout: &mut InteractiveOutput<'_>,
 ) -> Result<(), TopError> {
     let mut monitor = Monitor::new(options, invocation, caps);
     let mut guard = TerminalGuard::install(signals(responses), caps.teardown(monitor.rows()))?;
