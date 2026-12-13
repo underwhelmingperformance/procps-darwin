@@ -222,6 +222,14 @@ pub(crate) struct Pty {
     parser: vt100::Parser,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RunError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{0}")]
+    Check(String),
+}
+
 impl Pty {
     pub(crate) fn open(script: &Terminal) -> io::Result<Self> {
         let pair = openpty(None, None)?;
@@ -281,8 +289,8 @@ impl Pty {
         script: &Terminal,
         mask: &Mask,
         pid: &str,
-    ) -> io::Result<(u32, Output)> {
-        let original = tcgetattr(&self.slave)?;
+    ) -> Result<(u32, Output), RunError> {
+        let original = tcgetattr(&self.slave).map_err(io::Error::from)?;
         let mut child = command
             .env("TERM", "xterm-256color")
             .stdin(self.slave.try_clone()?)
@@ -316,9 +324,9 @@ impl Pty {
                 .pty
                 .send(*steps.next().expect("validated exit step"))?;
         };
-        if tcgetattr(&session.pty.slave)? != original {
-            return Err(io::Error::other(
-                "top did not restore the terminal attributes",
+        if tcgetattr(&session.pty.slave).map_err(io::Error::from)? != original {
+            return Err(RunError::Check(
+                "top did not restore the terminal attributes".into(),
             ));
         }
         Ok((
@@ -343,7 +351,7 @@ struct Session<'a> {
 impl Session<'_> {
     /// Drain the rest of the update after the expected state appears.
     /// The outer runner bounds the whole group.
-    fn wait(&mut self, next: Checkpoint, pid: &str) -> io::Result<Option<ExitStatus>> {
+    fn wait(&mut self, next: Checkpoint, pid: &str) -> Result<Option<ExitStatus>, RunError> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let settle = Timespec::try_from(Duration::from_millis(25)).map_err(io::Error::other)?;
         let mut polled = 2;
@@ -366,7 +374,7 @@ impl Session<'_> {
                 return Ok(status);
             }
             if status.is_some() || Instant::now() >= deadline {
-                return Err(io::Error::other(format!(
+                return Err(RunError::Check(format!(
                     "waiting for {next}: {status:?}; screen: {:?}; stderr: {:?}",
                     self.pty.parser.screen().contents(),
                     String::from_utf8_lossy(&self.stderr)
@@ -376,7 +384,7 @@ impl Session<'_> {
                 PollFd::new(&self.pty.controller, PollFlags::IN),
                 PollFd::new(&self.errors, PollFlags::IN),
             ];
-            let ready = poll(&mut fds[..polled], Some(&settle))?;
+            let ready = poll(&mut fds[..polled], Some(&settle)).map_err(io::Error::from)?;
             // A closed stderr pipe stays readable forever. Drain it once
             // more above, but do not let it prevent the screen settling.
             if fds[1].revents().contains(PollFlags::HUP) {
@@ -402,7 +410,7 @@ fn drain(
     reader: &mut impl Read,
     remaining: &mut usize,
     mut consume: impl FnMut(&[u8]),
-) -> io::Result<bool> {
+) -> Result<bool, RunError> {
     let mut bytes = [0; 8192];
     let mut received = false;
     loop {
@@ -411,12 +419,12 @@ fn drain(
             Ok(count) => {
                 *remaining = remaining
                     .checked_sub(count)
-                    .ok_or_else(|| io::Error::other("terminal output exceeds 1 MiB"))?;
+                    .ok_or_else(|| RunError::Check("terminal output exceeds 1 MiB".into()))?;
                 consume(&bytes[..count]);
                 received = true;
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(received)

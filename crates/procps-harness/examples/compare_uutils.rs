@@ -65,7 +65,7 @@ fn compare() -> Result<(), ComparisonError> {
             .collect();
         let feature = feature(&file, &expected, scenario.get("terminal").is_some());
         let (result, detail) = if permitted(&file.tool, &command) {
-            let result = run(&runner, &file, &expected)?;
+            let result = comparison_row(&expected, runner.run(&file.scenario))?;
             reap_adopted_children()?;
             result
         } else {
@@ -149,12 +149,11 @@ fn feature(file: &ScenarioFile, expected: &Outcome, pty: bool) -> &'static str {
     }
 }
 
-fn run(
-    runner: &Runner,
-    file: &ScenarioFile,
+fn comparison_row(
     expected: &Outcome,
+    result: Result<Outcome, Error>,
 ) -> Result<(&'static str, String), Error> {
-    match runner.run(&file.scenario) {
+    match result {
         Ok(actual) => {
             let detail = if expected == &actual {
                 String::new()
@@ -165,6 +164,7 @@ fn run(
         }
         Err(
             error @ (Error::Timeout { .. }
+            | Error::PtyRun { .. }
             | Error::LeaderSignalled(_)
             | Error::LeaderStopped(_)
             | Error::DecoyDisturbed { .. }
@@ -211,11 +211,48 @@ mod tests {
 
     use assert_matches::assert_matches;
     use pretty_assertions::assert_eq;
-    use procps_harness::{FixtureEnd, Outcome};
+    use procps_harness::{Error, FixtureEnd, Outcome};
     use rstest::rstest;
     use rustix::process::{Pid, WaitId, WaitIdOptions};
 
-    use super::{Errno, WaitOptions, classify, permitted, reap_adopted_children};
+    use super::{Errno, WaitOptions, classify, comparison_row, permitted, reap_adopted_children};
+
+    #[test]
+    fn a_missed_checkpoint_fails_only_its_own_row() -> Result<(), Error> {
+        let expected = Outcome::default();
+        let results = [
+            Err(Error::PtyRun {
+                message: "waiting for monitor".into(),
+            }),
+            Ok(expected.clone()),
+        ];
+        let rows = results
+            .into_iter()
+            .map(|result| comparison_row(&expected, result))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            rows,
+            [
+                (
+                    "failure",
+                    r#"PtyRun { message: "waiting for monitor" }"#.to_owned()
+                ),
+                ("exact", String::new()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_failure_stops_the_comparison() {
+        let error = Error::Session {
+            message: "cannot start a session".into(),
+        };
+        assert_matches!(
+            comparison_row(&Outcome::default(), Err(error)),
+            Err(Error::Session { message }) if message == "cannot start a session"
+        );
+    }
 
     #[test]
     fn reaps_all_exited_children_between_runs() -> std::io::Result<()> {
