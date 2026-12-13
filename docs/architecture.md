@@ -87,12 +87,12 @@ notifications and one for the snapshot worker. Signal handlers record pending
 events. The main thread restores stdin before stopping the process and reapplies
 the display settings on continuation.
 
-When stdout is a full pipe, the loop polls it instead of the worker until the
-pending screen update fits. It still handles keys and signals. Each write takes
-at most `PIPE_BUF` bytes after a readiness check. Another writer could take the
-space first, but setting `O_NONBLOCK` would also affect the caller's copies of
-stdout. On exit, `top` restores stdin, writes as much of the remaining display
-and reset as the pipe accepts straight away, then discards the rest.
+When stdout is a full pipe, the loop polls for space and defers worker replies
+until the pending update drains. It still handles keys and signals. Each write
+takes at most `PIPE_BUF` bytes after a readiness check. A second writer may take
+the space first, but setting `O_NONBLOCK` would also affect the caller's copies
+of stdout. On exit, `top` restores stdin, writes as much of the remaining
+display and reset as the pipe accepts straight away, then discards the rest.
 
 The worker selects a source once. Each request includes at most one extra
 snapshot for missing session IDs. Only one request can be outstanding. Resize
