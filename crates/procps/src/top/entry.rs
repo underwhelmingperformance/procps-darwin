@@ -20,9 +20,10 @@ use crate::{
     output::Output,
     system::{Host, System},
     top::{
-        batch::{self, Invocation, Sleep},
+        batch::{self, Sleep},
         error::{TopError, Unimplemented},
         fields::Field,
+        frame::Invocation,
         options::{Command, Mode, Options},
         parser::{self, Context},
         terminfo::{self, terminal_is_known},

@@ -6,32 +6,19 @@
 // Translated from procps-ng v4.0.7 src/top/top.c (`main`, `frame_make`,
 // `build_headers`, `adj_geometry` and `zap_fieldstab`).
 
-use std::{
-    ffi::OsStr,
-    io::Write,
-    os::unix::ffi::OsStrExt,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
 
-use darwin_proc::{CalendarTime, Gid, Uid};
-use procps_core::{
-    Charset, FieldGroup, ProcessSource, Snapshot, SnapshotRequest, SourceError, helper::Caller,
-};
+use procps_core::{ProcessSource, SourceError};
 
 use crate::{
     c_number::{Base, whole_strtol},
-    linux::{self, Clock},
-    names::Names,
     system::System,
     top::{
-        fields::Field,
-        options::{CpuMode, Options, Tasks, Width, Window, WindowFlags},
-        row::{Row, Settings},
-        sample::{Sample, Sampler, Selection},
-        summary::{Counts, Facts, Screen, Summary},
-        window::{Columns, Scroll, TaskArea},
+        frame::{Frames, Invocation, PRIMING, Plan, selection},
+        options::{Options, Width},
+        sample::Sampler,
+        summary::{Screen, Summary},
     },
-    values::Frame,
 };
 
 /// The columns of the `dumb` terminal, which procps-ng's batch mode asks
@@ -43,9 +30,6 @@ const COLUMNS: (usize, usize) = (3, 512);
 
 /// The fewest rows that `LINES` can give (`W_MIN_ROW`).
 const MINIMUM_ROWS: i64 = 3;
-
-/// The pause after the first read, before the first frame (`LIB_USLEEP`).
-const PRIMING: Duration = Duration::from_millis(200);
 
 /// Waits between frames, so tests can replace the wait.
 pub(crate) trait Pause {
@@ -60,23 +44,6 @@ impl Pause for Sleep {
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }
-}
-
-/// What batch mode needs to know about `top` itself and the system.
-pub(crate) struct Invocation<'a> {
-    /// The name that `top` was run as, without its directory (`Myname`).
-    pub(crate) program: &'a OsStr,
-    /// The effective user and group of `top`, which decide whether it may see
-    /// the values that Linux shows only to a process's owner and to root.
-    pub(crate) euid: u32,
-    /// The effective group of `top`.
-    pub(crate) egid: u32,
-    /// The locale's character encoding.
-    pub(crate) charset: Charset,
-    /// Breaks a time down in the local time zone.
-    pub(crate) calendar: fn(i64) -> Option<CalendarTime>,
-    /// The users, the environment and the terminal.
-    pub(crate) system: &'a dyn System,
 }
 
 /// The screen that batch mode fills, as procps-ng's `adj_geometry` computes
@@ -122,278 +89,6 @@ pub(crate) fn screen(width: Width, system: &dyn System) -> Screen {
     }
 }
 
-/// Inputs of a field, whether shown or used only for sorting.
-fn groups(field: Field, flags: WindowFlags) -> &'static [FieldGroup] {
-    use FieldGroup::{
-        Arguments, Environment, FileDescriptorCount, RegionTotals, TaskMemory, Unique, Usage,
-    };
-
-    match field {
-        Field::Command if flags.contains(WindowFlags::SHOW_CMDLIN) => &[Arguments],
-        Field::Environment => &[Environment],
-        Field::OpenFiles => &[FileDescriptorCount],
-        Field::Code | Field::Data => &[RegionTotals],
-        Field::Unique => &[Usage, Unique],
-        Field::Swap | Field::ResidentAnonymous | Field::ResidentFile => &[TaskMemory],
-        Field::Used => &[Usage, TaskMemory],
-        Field::Priority
-        | Field::Threads
-        | Field::Cpu
-        | Field::Time
-        | Field::TimeHundredths
-        | Field::Memory
-        | Field::Virtual
-        | Field::Resident
-        | Field::SmapsResident
-        | Field::MajorFaults
-        | Field::MinorFaults
-        | Field::MajorFaultsDelta
-        | Field::MinorFaultsDelta
-        | Field::ReadBytes
-        | Field::WriteBytes
-        | Field::ResidentLocked
-        | Field::Footprint
-        | Field::MaxFootprint
-        | Field::ContextSwitches
-        | Field::Cycles
-        | Field::Instructions
-        | Field::Energy
-        | Field::Utilization
-        | Field::UtilizationWithChildren
-        | Field::Class => &[Usage],
-        Field::State => FieldGroup::STATE,
-        Field::Pid
-        | Field::Ppid
-        | Field::Euid
-        | Field::Euser
-        | Field::Ruid
-        | Field::Ruser
-        | Field::Suid
-        | Field::Suser
-        | Field::Egid
-        | Field::Egroup
-        | Field::Pgrp
-        | Field::Tty
-        | Field::Tpgid
-        | Field::Sid
-        | Field::Nice
-        | Field::LastCpu
-        | Field::Shared
-        | Field::DirtyPages
-        | Field::Command
-        | Field::Wchan
-        | Field::Flags
-        | Field::Cgroups
-        | Field::SupplementaryGids
-        | Field::SupplementaryGroups
-        | Field::Tgid
-        | Field::OomAdjustment
-        | Field::OomScore
-        | Field::NamespaceIpc
-        | Field::NamespaceMount
-        | Field::NamespaceNet
-        | Field::NamespacePid
-        | Field::NamespaceUser
-        | Field::NamespaceUts
-        | Field::Lxc
-        | Field::ResidentShared
-        | Field::CgroupName
-        | Field::NumaNode
-        | Field::LoginId
-        | Field::Executable
-        | Field::Proportional
-        | Field::ProportionalAnonymous
-        | Field::ProportionalFile
-        | Field::ProportionalShared
-        | Field::ReadOperations
-        | Field::WriteOperations
-        | Field::AutogroupId
-        | Field::AutogroupNice
-        | Field::Started
-        | Field::Elapsed
-        | Field::NamespaceCgroup
-        | Field::NamespaceTime
-        | Field::Docker
-        | Field::Architecture => &[],
-    }
-}
-
-/// The field groups that the frames need, as procps-ng's `build_headers`
-/// chooses its items: the shown fields, the sort field, and the state, which
-/// the task counts need.
-fn request(options: &Options, columns: &Columns) -> SnapshotRequest {
-    let flags = options.window.flags;
-    let fields = columns
-        .fields
-        .iter()
-        .map(|&(field, _)| field)
-        .chain([options.window.sort, Field::State]);
-    let request = fields
-        .flat_map(|field| groups(field, flags))
-        .copied()
-        .fold(SnapshotRequest::default(), SnapshotRequest::with)
-        .with_system();
-
-    match options.filter.pids() {
-        Some(pids) => request.for_processes(pids.iter().copied()),
-        None => request,
-    }
-}
-
-/// The request of the first read, which gives the next read its deltas:
-/// the tasks' times and faults, and the system statistics. With `-H`, a
-/// thread's time needs the threads.
-fn priming_request(options: &Options) -> SnapshotRequest {
-    let mut request = SnapshotRequest::default()
-        .with(FieldGroup::Usage)
-        .with_system();
-
-    if options.tasks == Tasks::Threads {
-        request = request.with(FieldGroup::Threads);
-    }
-
-    match options.filter.pids() {
-        Some(pids) => request.for_processes(pids.iter().copied()),
-        None => request,
-    }
-}
-
-/// `window` after procps-ng's start-up in batch mode (`wins_stage_2`), on a
-/// system with `processors` processors.
-fn finished(window: &Window, processors: usize) -> Window {
-    let mut window = window.clone();
-
-    if window.combine_cpus >= processors {
-        window.combine_cpus = 0;
-    }
-
-    if window
-        .flags
-        .intersects(WindowFlags::VIEW_CPUSUM | WindowFlags::VIEW_CPUNOD)
-    {
-        window.double_up = 0;
-    }
-
-    window.flags.remove(WindowFlags::VIEW_SCROLL);
-    window
-}
-
-/// The highest `%CPU` (`Cpu_pmax`): 99.9, or in Irix mode with several
-/// processors and without `-H`, 100 for each processor, limited by the
-/// number of digits that the column has room for.
-fn cpu_maximum(options: &Options, processors: usize) -> f32 {
-    if options.cpu_mode == CpuMode::Solaris || processors <= 1 || options.tasks == Tasks::Threads {
-        return 99.9;
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "procps-ng computes the maximum as a float"
-    )]
-    let maximum = 100.0 * processors as f32;
-    let limit = match processors {
-        1001.. => 9_999_999.0,
-        101.. => 999_999.0,
-        11.. => 99_999.0,
-        _ => 999.9,
-    };
-
-    maximum.min(limit)
-}
-
-/// What every frame of a run shares.
-struct Frames<'a> {
-    options: &'a Options,
-    invocation: &'a Invocation<'a>,
-    /// The screen that the frames fill.
-    screen: Screen,
-    /// The window, as procps-ng finishes it after start-up.
-    window: Window,
-    /// The columns of the window.
-    columns: Columns,
-    /// The highest `%CPU`.
-    cpu_maximum: f32,
-    /// Where the task area starts.
-    scroll: Scroll,
-}
-
-impl Frames<'_> {
-    /// The frame of `sample`, as procps-ng's `frame_make` writes it in batch
-    /// mode: the summary area, the task area, and an empty line.
-    fn frame(&mut self, sample: Sample<'_>, peers: Option<&Snapshot>) -> Vec<u8> {
-        let invocation = self.invocation;
-        let mut context = Frame {
-            identities: sample.snapshot,
-            peers,
-            caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
-            clock: Clock::new(sample.snapshot),
-            charset: invocation.charset,
-            names: Names::new(invocation.system),
-        };
-        let tasks = sample.tasks;
-        let mut counts = Counts::default();
-
-        for (task, _) in &tasks {
-            counts.add(task.state());
-        }
-
-        let system = sample.snapshot.system.as_ref();
-        let taken = sample
-            .snapshot
-            .taken
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
-        let time = (invocation.calendar)(taken);
-        let facts = Facts {
-            program: invocation.program.as_bytes(),
-            time: time.as_ref(),
-            uptime: sample.snapshot.uptime.as_secs_f64(),
-            users: system.map_or(0, |system| system.users),
-            load: system.map_or(
-                darwin_proc::LoadAverage {
-                    one_minute: 0.0,
-                    five_minutes: 0.0,
-                    fifteen_minutes: 0.0,
-                },
-                |system| system.load_average,
-            ),
-            tasks: self.options.tasks,
-            counts,
-            processors: sample.processors.as_ref(),
-            memory: sample.memory,
-            scale: self.options.summary_scale,
-        };
-        let (summary, summary_rows) = Summary::write(&facts, self.screen, &self.window);
-        let settings = Settings {
-            flags: self.window.flags,
-            scale: self.options.task_scale,
-            cpu_scale: sample.scale,
-            cpu_maximum: self.cpu_maximum,
-            memory_total: sample.memory.map(|(memory, _)| memory.total / 1024),
-        };
-        let area = TaskArea {
-            window: &self.window,
-            columns: &self.columns,
-            user: self.options.filter.user(),
-            settings: &settings,
-        };
-        let rows = tasks
-            .into_iter()
-            .map(|(task, delta)| Row {
-                task,
-                delta,
-                level: 0,
-            })
-            .collect();
-        let lines = self.screen.rows - summary_rows - 1;
-        let task_area = area.write(rows, lines, &mut self.scroll, &mut context);
-
-        [summary, task_area, b"\n\n".to_vec()].concat()
-    }
-}
-
 /// Writes frames of `options` from `source` to `stdout`, as procps-ng's
 /// batch mode does: after a first read, a frame for each refresh, until the
 /// number of `-n` is reached.
@@ -408,32 +103,15 @@ pub(crate) fn run(
     pause: &mut impl Pause,
     stdout: &mut impl Write,
 ) -> Result<(), SourceError> {
-    let selection = Selection {
-        tasks: options.tasks,
-        pids: options.filter.pids(),
-    };
+    let selection = selection(options);
     let screen = screen(options.width, invocation.system);
-
-    let first = source.snapshot(&priming_request(options))?;
+    let first = Plan::prime(options).collect(source)?.snapshot;
     let processors = first
         .system
         .as_ref()
         .map_or(1, |system| system.processors.len());
-    let window = finished(&options.window, processors);
-    let columns = Columns::new(&window, screen.columns, processors);
-    let request = request(options, &columns);
-    let needs_peers = selection.pids.is_some()
-        && (window.sort == Field::Sid
-            || columns.fields.iter().any(|&(field, _)| field == Field::Sid));
-    let mut frames = Frames {
-        options,
-        invocation,
-        screen,
-        window,
-        columns,
-        cpu_maximum: cpu_maximum(options, processors),
-        scroll: Scroll::default(),
-    };
+    let mut frames = Frames::new(options, invocation, screen, processors);
+    let plan = frames.plan();
     let mut sampler = Sampler::default();
     let mut count = 0_u64;
 
@@ -445,31 +123,19 @@ pub(crate) fn run(
         count += 1;
 
         let _refresh = tracing::debug_span!("refresh", frame = count).entered();
-        let snapshot = source.snapshot(&request)?;
-        let sample = sampler.sample(&snapshot, &selection, options.cpu_mode);
-
-        // A zombie's only surviving group peer can be outside `-p`. Never
-        // include those peers in the sample or request their expensive fields.
-        let peers = if needs_peers
-            && snapshot
-                .processes
-                .iter()
-                .any(|process| linux::session(&snapshot, process).is_none())
-        {
-            match source.snapshot(&SnapshotRequest::default()) {
-                Ok(peers) => Some(peers),
-                Err(error) => {
-                    tracing::debug!(%error, "cannot read additional process group members");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        // A failed write is reported when `top` closes its output, as
-        // procps-ng's `close_stdout` reports it.
-        let _ = stdout.write_all(&frames.frame(sample, peers.as_ref()));
+        let reading = plan.collect(source)?;
+        let sample = sampler.sample(&reading.snapshot, &selection, options.cpu_mode);
+        let bytes = frames.render(
+            sample,
+            reading.peers.as_ref(),
+            |facts, area, rows, scroll, context| {
+                let (summary, summary_rows) = Summary::write(facts, screen, area.window);
+                let lines = screen.rows - summary_rows - 1;
+                let tasks = area.write(rows, lines, scroll, context);
+                [summary, tasks, b"\n\n".to_vec()].concat()
+            },
+        );
+        let _ = stdout.write_all(&bytes);
         let _ = stdout.flush();
 
         if options
@@ -495,7 +161,7 @@ mod tests {
     };
     use rstest::rstest;
 
-    use super::{Invocation, Pause, cpu_maximum, finished, request, run, screen};
+    use super::{Invocation, Pause, run, screen};
     use crate::{
         system::{
             WindowSize,
@@ -503,6 +169,7 @@ mod tests {
         },
         top::{
             fields::Field,
+            frame::{cpu_maximum, finished, request},
             options::{CpuMode, Filter, Mode, Options, Scale, Tasks, Width, Window, WindowFlags},
             sample::tests::{busy, snapshot, system as host, ticks},
             summary::Screen,
