@@ -145,16 +145,7 @@ impl Input {
                     text: format!(" {} ", &text[..end]),
                 }
             }
-            Page::Delay(editor) => {
-                let label = prompt(self.delay, columns);
-                View::Prompt {
-                    cursor: (label.len() + cells(&editor.text[..editor.position]))
-                        .min(columns.saturating_sub(1)),
-                    label,
-                    text: editor.text.clone(),
-                    overwrite: self.overwrite,
-                }
-            }
+            Page::Delay(editor) => editor.view(self.delay, columns, self.overwrite),
         }
     }
 
@@ -417,6 +408,37 @@ struct Editor {
 }
 
 impl Editor {
+    fn view(&self, delay: Duration, columns: usize, overwrite: bool) -> View {
+        // A line recalled from a wider window may need the label's space.
+        const SHORT_LABEL: &str = "Delay: ";
+        let mut label = prompt(delay, columns);
+        let mut text = self.text.as_str();
+        let length = cells(text);
+        if label.len() + length >= columns {
+            label.clear();
+            if SHORT_LABEL.len() + length < columns {
+                label.push_str(SHORT_LABEL);
+            }
+        }
+
+        let (before, after) = text.split_at(self.position);
+        let mut cursor = label.len() + cells(before);
+        let cursor_width = after.chars().next().and_then(width).unwrap_or(1).max(1);
+        for ch in before.chars() {
+            if cursor + cursor_width <= columns {
+                break;
+            }
+            text = &text[ch.len_utf8()..];
+            cursor -= width(ch).unwrap_or(1);
+        }
+        View::Prompt {
+            label,
+            text: text.into(),
+            cursor,
+            overwrite,
+        }
+    }
+
     fn edit(&mut self, key: Key, history: &[String], overwrite: &mut bool, room: usize) {
         match key {
             Key::Insert => *overwrite = !*overwrite,
@@ -784,6 +806,53 @@ mod tests {
             input.feed(key, now, true, 80);
         }
         assert_eq!(input.view(80), prompt("2", 1, false));
+    }
+
+    #[test]
+    fn ioline_shows_the_whole_recalled_delay_after_a_resize() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        input.feed(b"0.125\n", now, true, 80);
+        input.feed(b"d", now, true, 80);
+        input.feed(b"2\n", now, true, 80);
+        input.resize();
+        input.feed(b"d", now, true, 28);
+        input.feed(b"\x1b[A\x1b[A", now, true, 28);
+        let recalled = |cursor| View::Prompt {
+            label: "Delay: ".into(),
+            text: "0.125".into(),
+            cursor,
+            overwrite: false,
+        };
+        assert_eq!(input.view(28), recalled(12));
+        input.feed(b"\x1b[H", now, true, 28);
+        assert_eq!(input.view(28), recalled(7));
+        input.feed(b"\x1b[F", now, true, 28);
+        assert_eq!(input.view(28), recalled(12));
+        assert_eq!(input.feed(b"\n", now, true, 28), Action::Refresh);
+        assert_eq!(input.delay(), Duration::from_millis(125));
+    }
+
+    #[test]
+    fn ioline_scrolls_recalled_text_wider_than_the_screen_by_whole_characters() {
+        let now = Instant::now();
+        let mut input = Input::new(&Options::default());
+        input.feed(b"d", now, true, 80);
+        input.feed("12界34\n".as_bytes(), now, true, 80);
+        input.feed(b"d", now, true, 4);
+        input.feed(b"\x1b[A", now, true, 4);
+        let recalled = |text: &str, cursor| View::Prompt {
+            label: String::new(),
+            text: text.into(),
+            cursor,
+            overwrite: false,
+        };
+        assert_eq!(input.view(4), recalled("34", 2));
+        input.feed(b"\x1b[D\x1b[D", now, true, 4);
+        assert_eq!(input.view(4), recalled("2界34", 3));
+        input.feed(b"\x1b[H", now, true, 4);
+        assert_eq!(input.view(4), recalled("12界34", 0));
     }
 
     #[test]
