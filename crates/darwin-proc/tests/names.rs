@@ -4,7 +4,7 @@
 
 //! Looks up the names of users, groups and terminals.
 
-use std::{ffi::OsString, os::unix::fs::MetadataExt};
+use std::{ffi::OsString, os::unix::fs::MetadataExt, path::PathBuf};
 
 use darwin_proc::{Gid, Pid, Terminal, Uid};
 use pretty_assertions::assert_eq;
@@ -16,6 +16,18 @@ use rstest::rstest;
 #[case::unknown(4_000_000_000, None)]
 fn a_user_is_named(#[case] uid: u32, #[case] expected: Option<&str>) -> std::io::Result<()> {
     assert_eq!(Uid::from(uid).name()?, expected.map(OsString::from));
+
+    Ok(())
+}
+
+#[rstest]
+#[case::root(0, Some("/var/root"))]
+#[case::unknown(4_000_000_000, None)]
+fn a_home_directory_comes_from_the_user_database(
+    #[case] uid: u32,
+    #[case] expected: Option<&str>,
+) -> std::io::Result<()> {
+    assert_eq!(Uid::from(uid).home()?, expected.map(PathBuf::from));
 
     Ok(())
 }
