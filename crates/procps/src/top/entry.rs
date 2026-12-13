@@ -226,7 +226,7 @@ pub fn entry() -> ExitCode {
             terminfo::read_prefix(OsStr::new("/etc/toprc"), parser::Restrictions::LIMIT).as_deref(),
         ),
     };
-    let command = parser::parse(arguments, &context);
+    let command = parser::parse(arguments, &context, Options::default());
     if !matches!(&command, Ok(Command::Run(options)) if options.mode == Mode::Interactive)
         && let Err(error) = darwin_proc::catch_signals(responses(&program))
     {
