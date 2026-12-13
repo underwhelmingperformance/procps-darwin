@@ -37,7 +37,10 @@ fn alone() -> MutexGuard<'static, ()> {
 /// returns its exit status and standard error.
 fn run(tool: &str, arguments: &str, redirection: &str) -> std::io::Result<(Option<i32>, String)> {
     let script = format!("exec \"$0\" {arguments} {redirection}");
+    let home = tempfile::tempdir()?;
     let output = Command::new("/bin/sh")
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
         .args(["-c", &script, tool])
         .output()?;
 
@@ -161,7 +164,13 @@ fn top_writes_to_standard_error_when_standard_output_is_closed(
 ) -> std::io::Result<()> {
     let _alone = alone();
     let tool = env!("CARGO_BIN_EXE_top");
-    let usage = Command::new(tool).arg("-h").output()?.stdout;
+    let home = tempfile::tempdir()?;
+    let usage = Command::new(tool)
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .arg("-h")
+        .output()?
+        .stdout;
     let arguments = if batch {
         format!("-b -n 1 -p {}", std::process::id())
     } else {

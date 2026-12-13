@@ -289,6 +289,11 @@ impl Parser<'_, '_> {
                 flags.remove(WindowFlags::VIEW_CPUNOD);
                 flags.toggle(WindowFlags::VIEW_CPUSUM);
                 options.window.combine_cpus = 0;
+                if let Some(config) = &mut options.saved {
+                    let window = &mut config.windows[config.current];
+                    window.core_types = 0;
+                    window.cores_vs_cpus = false;
+                }
             }
             b'A' => return Some(self.defaults()),
             b'b' => options.mode = Mode::Batch,

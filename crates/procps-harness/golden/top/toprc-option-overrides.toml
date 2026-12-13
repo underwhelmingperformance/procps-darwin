@@ -1,0 +1,15 @@
+status = 0
+stdout = """
+
+  PID S COMMAND
+{two} S harness-alpha
+{one} S harness-beta
+{three} S harness-gamma
+
+"""
+stderr = ""
+
+[fixtures]
+one = "running"
+three = "running"
+two = "running"

@@ -21,6 +21,8 @@ use crate::{
     system::{Host, System},
     top::{
         batch::{self, Sleep},
+        config::Config,
+        config_file::ConfigFile,
         error::TopError,
         fields::Field,
         frame::Invocation,
@@ -196,6 +198,33 @@ fn run(
     Ok(())
 }
 
+fn command(
+    arguments: Vec<OsString>,
+    program: &OsStr,
+    system: &dyn System,
+) -> Result<Command, TopError> {
+    let context = Context {
+        system,
+        myself: Pid::current().as_raw(),
+        restrictions: parser::Restrictions::read(
+            rustix::process::getuid().as_raw(),
+            terminfo::read_prefix(OsStr::new("/etc/toprc"), parser::Restrictions::LIMIT).as_deref(),
+        ),
+    };
+    let mut file = ConfigFile::discover(program, system)?;
+    let initial = match file.bytes.take() {
+        Some(bytes) => {
+            let config = Config::decode(&bytes).map_err(|reason| TopError::Config {
+                path: file.source.clone(),
+                reason,
+            })?;
+            Options::from(config)
+        }
+        None => Options::default(),
+    };
+    parser::parse(arguments, &context, initial)
+}
+
 /// Runs `top` with the process's arguments, and returns its exit status.
 ///
 /// ```no_run
@@ -218,15 +247,7 @@ pub fn entry() -> ExitCode {
 
     // procps-ng ignores a failure to install its handlers, as `top` does.
     let host = Host::new();
-    let context = Context {
-        system: &host,
-        myself: Pid::current().as_raw(),
-        restrictions: parser::Restrictions::read(
-            rustix::process::getuid().as_raw(),
-            terminfo::read_prefix(OsStr::new("/etc/toprc"), parser::Restrictions::LIMIT).as_deref(),
-        ),
-    };
-    let command = parser::parse(arguments, &context, Options::default());
+    let command = command(arguments, &program, &host);
     if !matches!(&command, Ok(Command::Run(options)) if options.mode == Mode::Interactive)
         && let Err(error) = darwin_proc::catch_signals(responses(&program))
     {

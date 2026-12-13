@@ -18,7 +18,10 @@ use pretty_assertions::assert_eq;
 /// delay of half a second, and then reads the second frame.
 #[test]
 fn batch_mode_ignores_a_hang_up() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_top"))
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
         .args(["-b", "-n", "2", "-d", "0.5", "-p"])
         .arg(std::process::id().to_string())
         .env("PROCPS_DARWIN_SOURCE", "local")
