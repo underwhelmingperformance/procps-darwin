@@ -7,6 +7,7 @@ use std::{
     io,
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
+    path::PathBuf,
 };
 
 /// A user ID.
@@ -178,6 +179,39 @@ impl Uid {
                 |entry: &libc::passwd| copy_name(entry.pw_name),
             )
         }
+    }
+
+    /// The user's home directory from the user database, or `None` if there
+    /// is no such entry or it has no home directory. This ignores `HOME`.
+    ///
+    /// ```
+    /// use darwin_proc::Uid;
+    ///
+    /// assert_eq!(Uid::from(0).home()?, Some("/var/root".into()));
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from `getpwuid_r` if the lookup fails.
+    #[tracing::instrument(level = "debug", err(level = "debug"))]
+    pub fn home(self) -> io::Result<Option<PathBuf>> {
+        // SAFETY: `lookup` supplies writable storage for one `passwd`, its
+        // strings and the result pointer. On success with a non-null result,
+        // `getpwuid_r` has filled the entry and its strings are in the buffer.
+        // A non-null `pw_dir` points to a NUL-terminated string.
+        let home = unsafe {
+            lookup(
+                |entry, buffer, length, result| {
+                    libc::getpwuid_r(self.0, entry, buffer, length, result)
+                },
+                |entry: &libc::passwd| {
+                    (!entry.pw_dir.is_null()).then(|| PathBuf::from(copy_name(entry.pw_dir)))
+                },
+            )?
+        };
+
+        Ok(home.flatten())
     }
 
     /// The ID of the user with this name in the user database, or `None` if
