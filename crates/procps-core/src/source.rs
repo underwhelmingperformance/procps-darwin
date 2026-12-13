@@ -257,13 +257,12 @@ impl LocalSource {
             process.regions = RegionRead::from_walk(read, request);
         }
 
-        if request.wants(FieldGroup::FileDescriptorCount) {
+        if request.wants(FieldGroup::FileDescriptors) {
             let descriptors = Self::read_field(pid, spending, Pid::file_descriptors)?;
-            process = if request.wants(FieldGroup::FileDescriptors) {
-                process.with_file_descriptors(descriptors)
-            } else {
-                process.with_file_descriptor_count(descriptors.map(|list| list.len()))
-            };
+            process = process.with_file_descriptors(descriptors);
+        } else if request.wants(FieldGroup::FileDescriptorCount) {
+            let count = Self::read_field(pid, spending, Pid::file_descriptor_count)?;
+            process = process.with_file_descriptor_count(count);
         }
 
         if request.wants(FieldGroup::WorkingDirectory) {
@@ -680,8 +679,8 @@ mod tests {
             max_protection: Protection::default(),
             share_mode: ShareMode::Private,
             user_tag: 0,
-            resident: 0,
-            private_resident: 0,
+            resident: 4096,
+            private_resident: 4096,
             shared_resident: 0,
             shared_now_private: 0,
             swapped_out: 0,
@@ -717,13 +716,24 @@ mod tests {
         let request = SnapshotRequest::default().with(FieldGroup::Regions);
         record.regions = RegionRead::from_walk(regions, &request);
         spending.spend(record.estimated_size())?;
-        let summary =
-            LocalSource::collect_regions(pid, &spending, false, std::iter::once(Ok(region)))
-                .expect("an aggregate walk needs no additional list storage");
+        let summary = LocalSource::collect_regions(
+            pid,
+            &spending,
+            false,
+            [
+                Ok(region),
+                Ok(Region {
+                    address: 4096,
+                    ..region
+                }),
+            ]
+            .into_iter(),
+        )
+        .expect("an aggregate walk needs no additional list storage");
         let request = SnapshotRequest::default().with(FieldGroup::Unique);
         assert_eq!(
             RegionRead::from_walk(summary, &request).unique(),
-            Some(Field::Available(0))
+            Some(Field::Available(8192))
         );
         assert_matches!(
             LocalSource::collect_regions(pid, &spending, true, std::iter::once(Ok(region))),

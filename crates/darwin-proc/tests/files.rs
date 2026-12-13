@@ -61,9 +61,15 @@ fn a_child_reports_its_working_directory_and_descriptors() -> Result<(), Box<dyn
         (
             working_directory,
             descriptors.get(..3),
-            descriptors.contains(&7)
+            descriptors.contains(&7),
+            pid.file_descriptor_count()?,
         ),
-        (directory.path().canonicalize()?, Some(&[0, 1, 2][..]), true)
+        (
+            directory.path().canonicalize()?,
+            Some(&[0, 1, 2][..]),
+            true,
+            descriptors.len()
+        )
     );
 
     Ok(())
@@ -74,8 +80,16 @@ fn another_users_working_directory_and_descriptors_are_denied() {
     let launchd = Pid::from(1);
 
     assert_matches!(
-        (launchd.working_directory(), launchd.file_descriptors()),
-        (Err(Error::Denied { .. }), Err(Error::Denied { .. }))
+        (
+            launchd.working_directory(),
+            launchd.file_descriptors(),
+            launchd.file_descriptor_count()
+        ),
+        (
+            Err(Error::Denied { .. }),
+            Err(Error::Denied { .. }),
+            Err(Error::Denied { .. })
+        )
     );
 }
 
@@ -89,12 +103,17 @@ fn a_zombie_has_no_working_directory_or_descriptors() -> Result<(), Box<dyn std:
         std::thread::yield_now();
     }
 
-    let results = (pid.working_directory(), pid.file_descriptors());
+    let results = (
+        pid.working_directory(),
+        pid.file_descriptors(),
+        pid.file_descriptor_count(),
+    );
     child.wait()?;
 
     assert_matches!(
         results,
         (
+            Err(Error::Unsupported { .. }),
             Err(Error::Unsupported { .. }),
             Err(Error::Unsupported { .. })
         )
@@ -111,8 +130,16 @@ fn an_exited_process_has_no_working_directory_or_descriptors()
     child.wait()?;
 
     assert_matches!(
-        (pid.working_directory(), pid.file_descriptors()),
-        (Err(Error::Exited { .. }), Err(Error::Exited { .. }))
+        (
+            pid.working_directory(),
+            pid.file_descriptors(),
+            pid.file_descriptor_count()
+        ),
+        (
+            Err(Error::Exited { .. }),
+            Err(Error::Exited { .. }),
+            Err(Error::Exited { .. })
+        )
     );
 
     Ok(())
