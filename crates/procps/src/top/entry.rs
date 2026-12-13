@@ -221,7 +221,10 @@ pub fn entry() -> ExitCode {
     let context = Context {
         system: &host,
         myself: Pid::current().as_raw(),
-        secure: false,
+        restrictions: parser::Restrictions::read(
+            rustix::process::getuid().as_raw(),
+            terminfo::read_prefix(OsStr::new("/etc/toprc"), parser::Restrictions::LIMIT).as_deref(),
+        ),
     };
     let mut output = Output::with_duplicated_standard_error();
     let (stdout, stderr) = output.streams();

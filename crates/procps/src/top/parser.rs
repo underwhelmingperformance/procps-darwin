@@ -79,9 +79,51 @@ pub(crate) struct Context<'a> {
     pub(crate) system: &'a dyn System,
     /// The pid of `top` itself, which `-p 0` selects.
     pub(crate) myself: i32,
-    /// Whether secure mode is on before the command line, as `/etc/toprc`
-    /// turns it on for users other than root.
-    pub(crate) secure: bool,
+    pub(crate) restrictions: Restrictions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Restrictions {
+    #[default]
+    None,
+    Secure(Duration),
+}
+
+impl Restrictions {
+    // configs_reads uses two fgets calls with SMLBUFSIZ (128).
+    pub(crate) const LIMIT: u64 = 254;
+
+    pub(crate) fn read(uid: u32, file: Option<&[u8]>) -> Self {
+        let Some(bytes) = file.filter(|bytes| uid != 0 && !bytes.is_empty()) else {
+            return Self::None;
+        };
+        let first = bytes
+            .iter()
+            .take(127)
+            .position(|&b| b == b'\n')
+            .map_or(127, |n| n + 1);
+        let seconds = bytes.get(first..).and_then(|line| {
+            let end = line
+                .iter()
+                .take(127)
+                .position(|&b| b == b'\n')
+                .unwrap_or(line.len().min(127));
+            super::number::strtof(&line[..end])
+        });
+        let interval = seconds
+            .filter(|(s, _)| s.is_finite() && *s >= 0.0)
+            .map_or_else(|| Options::default().delay, |(s, _)| delay(s));
+        Self::Secure(interval)
+    }
+
+    fn options(self) -> Options {
+        let mut options = Options::default();
+        if let Self::Secure(interval) = self {
+            options.secure = true;
+            options.delay = interval;
+        }
+        options
+    }
 }
 
 /// The unit that the first character of `argument` selects from `units`, if
@@ -289,7 +331,7 @@ impl Parser<'_, '_> {
             mode: self.options.mode,
             tasks: self.options.tasks,
             secure: self.options.secure,
-            ..Options::default()
+            ..self.context.restrictions.options()
         })))
     }
 
@@ -389,7 +431,7 @@ impl Parser<'_, '_> {
 
 /// The wait between frames for `seconds`, as procps-ng converts its `float`
 /// into a `struct timespec`.
-fn delay(seconds: f32) -> Duration {
+pub(super) fn delay(seconds: f32) -> Duration {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -431,17 +473,13 @@ fn width(value: Option<&OsStr>) -> Result<Width, UsageError> {
 
 /// Reads `top`'s command line, `arguments`, which start with `argv[0]`, as
 /// procps-ng's `parse_args` reads it. procps-ng reads `toprc` first, and the
-/// command-line options then override the settings from the file. This
-/// project does not read `toprc` yet, so the options start from procps-ng's
-/// defaults.
+/// command-line options then override the defaults within the system
+/// restrictions.
 pub(crate) fn parse(arguments: Vec<OsString>, context: &Context<'_>) -> Result<Command, TopError> {
     let posixly_correct = context.system.variable("POSIXLY_CORRECT").is_some();
     let mut parser = Parser {
         getopt: Getopt::new(arguments, SHORT, LONG, posixly_correct),
-        options: Options {
-            secure: context.secure,
-            ..Options::default()
-        },
+        options: context.restrictions.options(),
         delay: None,
         context,
     };
@@ -510,6 +548,64 @@ mod tests {
         },
     };
 
+    #[rstest]
+    #[case::missing(None, 501, None)]
+    #[case::empty(Some(""), 501, None)]
+    #[case::first_line(Some("s"), 501, Some(1500))]
+    #[case::empty_line(Some("\n"), 501, Some(1500))]
+    #[case::system_delay(Some("s\n 0.75\n"), 501, Some(750))]
+    #[case::zero(Some("s\n0"), 501, Some(0))]
+    #[case::invalid(Some("s\ninvalid"), 501, Some(1500))]
+    #[case::root(Some("s\n5\n"), 0, None)]
+    fn restrictions_precede_the_command_line(
+        #[case] file: Option<&str>,
+        #[case] uid: u32,
+        #[case] expected: Option<u64>,
+    ) -> Result<(), TopError> {
+        let restrictions = super::Restrictions::read(uid, file.map(str::as_bytes));
+        let system = FakeSystem::default();
+        let context = Context {
+            system: &system,
+            myself: MYSELF,
+            restrictions,
+        };
+        let actual = parse(vec!["top".into()], &context)?;
+        assert_eq!(
+            actual,
+            run(|options| {
+                if let Some(ms) = expected {
+                    options.secure = true;
+                    options.delay = Duration::from_millis(ms);
+                }
+            })
+        );
+        let delay = parse(vec!["top".into(), "-d0".into()], &context);
+        if expected.is_some() {
+            assert_matches!(delay, Err(TopError::Usage(UsageError::SecureDelay)));
+        } else {
+            assert_eq!(delay?, run(|options| options.delay = Duration::ZERO));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_preserve_the_system_delay() -> Result<(), TopError> {
+        let system = FakeSystem::default();
+        let context = Context {
+            system: &system,
+            myself: MYSELF,
+            restrictions: super::Restrictions::Secure(Duration::from_secs(5)),
+        };
+        assert_eq!(
+            parse(vec!["top".into(), "-A".into()], &context)?,
+            run(|options| {
+                options.secure = true;
+                options.delay = Duration::from_secs(5);
+            })
+        );
+        Ok(())
+    }
+
     /// The pid of `top` in the tests.
     const MYSELF: i32 = 4321;
 
@@ -521,7 +617,7 @@ mod tests {
         let context = Context {
             system,
             myself: MYSELF,
-            secure: false,
+            restrictions: super::Restrictions::None,
         };
 
         parse(arguments, &context)
