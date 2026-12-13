@@ -85,6 +85,23 @@ fn monitor_cursor(screen: &vt100::Screen, task: u16) -> bool {
         })
 }
 
+/// A refresh may leave every cell unchanged. Replay it from home so the
+/// update itself must position the cursor, even for a cursor-only refresh.
+fn monitor_update_complete(screen: &vt100::Screen, bytes: &[u8]) -> bool {
+    let (rows, columns) = screen.size();
+    let mut parser = vt100::Parser::new(rows, columns, 0);
+    parser.process(bytes);
+    let cursor = screen.cursor_position();
+    if parser.screen().cursor_position() != cursor {
+        return false;
+    }
+    // vt100 does not expose its parser state. A space moves the cursor in
+    // text but is consumed inside an unfinished control sequence. Probe only
+    // the replay, leaving the real parser ready for the rest of the sequence.
+    parser.process(b" ");
+    parser.screen().cursor_position() != cursor
+}
+
 impl Checkpoint {
     fn reached(self, screen: &vt100::Screen, pid: &str) -> bool {
         let text = screen.contents();
@@ -331,19 +348,13 @@ impl Session<'_> {
         let settle = Timespec::try_from(Duration::from_millis(25)).map_err(io::Error::other)?;
         let mut polled = 2;
         let mut changed = false;
-        // A refresh may leave every cell unchanged. Parse its output from
-        // home too, so the update itself must position the cursor. A partial
-        // escape sequence would leave the previous frame's cursor in place.
-        let mut update = (next == Checkpoint::Monitor).then(|| {
-            let (rows, columns) = self.pty.parser.screen().size();
-            vt100::Parser::new(rows, columns, 0)
-        });
+        let mut update = (next == Checkpoint::Monitor).then(Vec::new);
         loop {
             let status = self.child.try_wait()?;
             changed |= drain(&mut self.pty.controller, &mut self.remaining, |bytes| {
                 self.pty.parser.process(bytes);
-                if let Some(parser) = &mut update {
-                    parser.process(bytes);
+                if let Some(update) = &mut update {
+                    update.extend_from_slice(bytes);
                 }
             })?;
             drain(&mut self.errors, &mut self.remaining, |bytes| {
@@ -371,13 +382,15 @@ impl Session<'_> {
             if fds[1].revents().contains(PollFlags::HUP) {
                 polled = 1;
             }
+            if ready != 0 || !changed {
+                continue;
+            }
+            changed = false;
             let screen = self.pty.parser.screen();
-            if ready == 0
-                && changed
-                && next.reached(screen, pid)
-                && update.as_ref().is_none_or(|parser| {
-                    parser.screen().cursor_position() == screen.cursor_position()
-                })
+            if next.reached(screen, pid)
+                && update
+                    .as_deref()
+                    .is_none_or(|bytes| monitor_update_complete(screen, bytes))
             {
                 return Ok(None);
             }
