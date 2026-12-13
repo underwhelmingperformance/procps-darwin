@@ -4,13 +4,14 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Translated from procps-ng v4.0.7 src/top/top.c (`tasks_refresh`,
-// `cpus_refresh` and `memory_refresh`), and from the parts of library/pids.c
-// and library/stat.c that keep the history for their deltas.
+// Translated from procps-ng v4.0.7 src/top/top.c (`tasks_refresh` and
+// `cpus_refresh`), and from the parts of library/pids.c and library/stat.c
+// that keep the history for their deltas. `memory_refresh` follows
+// procps-ng v4.0.8 src/top/top.c.
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use darwin_proc::{Pid, ProcessorTicks};
@@ -25,10 +26,6 @@ use crate::{
 
 /// Linux's clock ticks per second (`Hertz`), as a `float`.
 const HERTZ: f32 = 100.0;
-
-/// The seconds between two updates of the memory figures that the frames
-/// show. procps-ng reads `/proc/meminfo` only this often.
-const MEMORY_INTERVAL: i64 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct ThreadId(u64);
@@ -136,8 +133,7 @@ pub(crate) struct Sample<'a> {
     /// The processor time since the previous refresh, or `None` without the
     /// system statistics.
     pub(crate) processors: Option<Processors>,
-    /// The memory figures that the frame shows, which change only every
-    /// three seconds.
+    /// The memory and swap figures from this snapshot.
     pub(crate) memory: Option<(LinuxMemory, LinuxSwap)>,
 }
 
@@ -190,21 +186,14 @@ pub(crate) struct Sampler {
     uptime: Duration,
     /// Each processor's ticks at the previous refresh.
     processors: Option<Vec<ProcessorTicks>>,
-    /// The memory figures that the frames show.
-    memory: Option<(LinuxMemory, LinuxSwap)>,
-    /// When the memory figures were updated, in seconds since the Unix epoch
-    /// (`sav_secs`).
-    memory_read: i64,
 }
 
 impl Sampler {
     /// Reads the tasks and the processors of `snapshot`, so that the first
     /// sample has deltas, as procps-ng's first reads do before its first
-    /// frame. The figures that the frames show for the memory stay unset
-    /// until the first sample, as procps-ng's `memory_refresh` first fills
-    /// them for its first frame.
+    /// frame.
     pub(crate) fn prime(&mut self, snapshot: &Snapshot, selection: &Selection<'_>, mode: CpuMode) {
-        let _ = self.read(snapshot, selection, mode, false);
+        let _ = self.sample(snapshot, selection, mode);
     }
 
     /// Computes the deltas of the tasks in `snapshot` that `selection`
@@ -215,20 +204,6 @@ impl Sampler {
         snapshot: &'a Snapshot,
         selection: &Selection<'_>,
         mode: CpuMode,
-    ) -> Sample<'a> {
-        self.read(snapshot, selection, mode, true)
-    }
-
-    /// [`Sampler::sample`], which updates the memory figures only if
-    /// `memory` is set. Every snapshot with system statistics contains the
-    /// memory figures, and the sampler keeps those of the snapshot that
-    /// updates them.
-    fn read<'a>(
-        &mut self,
-        snapshot: &'a Snapshot,
-        selection: &Selection<'_>,
-        mode: CpuMode,
-        memory: bool,
     ) -> Sample<'a> {
         let mut elapsed = snapshot.uptime.saturating_sub(self.uptime).as_secs_f32();
 
@@ -290,30 +265,19 @@ impl Sampler {
             }
         });
 
-        let now = snapshot
-            .taken
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-            });
-
-        if let Some(system) = &snapshot.system
-            && memory
-            && now - self.memory_read >= MEMORY_INTERVAL
-        {
-            self.memory = Some((
+        let memory = snapshot.system.as_ref().map(|system| {
+            (
                 LinuxMemory::from(&system.memory),
                 LinuxSwap::from(&system.swap),
-            ));
-            self.memory_read = now;
-        }
+            )
+        });
 
         Sample {
             snapshot,
             tasks,
             scale,
             processors,
-            memory: self.memory,
+            memory,
         }
     }
 }
@@ -743,29 +707,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn memory_is_read_again_after_three_seconds() {
+    fn memory_and_swap_follow_each_snapshot() {
         let mut sampler = Sampler::default();
-        let mut later = system(&[ticks(0, 0, 0)]);
+        let first = snapshot(10.0, Vec::new(), system(&[]));
+        let mut later = system(&[]);
         later.memory.free = 4 << 30;
-        let free = |sampler: &mut Sampler, seconds, system| {
-            sampler
-                .sample(&snapshot(seconds, Vec::new(), system), &ALL, CpuMode::Irix)
-                .memory
-                .map(|(memory, _)| memory.free)
-        };
-
-        sampler.prime(
-            &snapshot(9.0, Vec::new(), later.clone()),
-            &ALL,
-            CpuMode::Irix,
-        );
-        let first = free(&mut sampler, 10.0, system(&[ticks(0, 0, 0)]));
-        let unchanged = free(&mut sampler, 12.0, later.clone());
-        let read_again = free(&mut sampler, 13.0, later);
+        later.swap.used = 3 << 30;
+        later.swap.available = 1 << 30;
+        let second = snapshot(10.2, Vec::new(), later);
+        let mut missing = snapshot(10.4, Vec::new(), system(&[]));
+        missing.system = None;
 
         assert_eq!(
-            (first, unchanged, read_again),
-            (Some(2 << 30), Some(2 << 30), Some(4 << 30))
+            [first, second, missing].map(|snapshot| {
+                sampler
+                    .sample(&snapshot, &ALL, CpuMode::Irix)
+                    .memory
+                    .map(|(memory, swap)| (memory.free, swap.used))
+            }),
+            [Some((2 << 30, 1 << 30)), Some((4 << 30, 3 << 30)), None]
         );
     }
 
