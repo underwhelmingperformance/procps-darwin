@@ -295,6 +295,23 @@ fn monitor_script(steps: &str) -> Result<Scenario, toml::de::Error> {
 }
 
 #[rstest]
+#[case::locate_query_without_prompt(r#"{ query = "D.D" }, { enter = { located = 1 } }"#)]
+#[case::locate_at_user_prompt(
+    r#"{ any-user = "user" }, { query = "D.D" }, { enter = { located = 1 } }"#
+)]
+#[case::locate_injection(
+    r#"{ locate = "locate" }, { query = "D.D\r=" }, { enter = { located = 1 } }"#
+)]
+#[case::locate_escape(
+    r#"{ locate = "locate" }, { query = "\u001bk" }, { enter = { located = 1 } }"#
+)]
+#[case::locate_other_command(
+    r#"{ locate = "locate" }, { query = "=" }, { enter = { located = 1 } }"#
+)]
+#[case::locate_too_narrow(r#"{ resize = [12, 18] }, { locate = "locate" }, { query = "D.D" }, { enter = { located = 1 } }"#)]
+#[case::locate_next_at_prompt(r#"{ locate = "locate" }, { locate-next = { located = 1 } }"#)]
+#[case::locate_count(r#"{ locate = "locate" }, { query = "D.D" }, { enter = { located = 2 } }"#)]
+#[case::locate_resume_without_message("{ resume = { located = 1 } }")]
 #[case::choose_without_prompt(r#"{ choose = { key = "1", wait = "monitor" } }"#)]
 #[case::reset_at_prompt(r#"{ group = "group" }, { choose = { key = "=", wait = "monitor" } }"#)]
 #[case::choose_changes_mode(
@@ -327,6 +344,16 @@ fn scripts_reject_unsafe_or_invalid_input(#[case] steps: &str) {
 #[case::idle(r#"{ idle = { filtered = 0 } }, { idle = "monitor" }"#)]
 #[case::other_filters(r#"{ filter = "filter" }, { criterion = "COMMAND=ALPHA" }, { enter = { filtered = 1 } }, { filter-case = "filter" }, { criterion = "!COMMAND=alpha" }, { enter = { filtered = 0 } }, { show-filters = "filters" }, { enter = { filtered = 0 } }"#)]
 fn filter_scripts_keep_the_original_pid_selection(
+    #[case] steps: &str,
+) -> Result<(), toml::de::Error> {
+    monitor_script(steps)?;
+    Ok(())
+}
+
+#[rstest]
+#[case::locate_and_repeat(r#"{ locate = "locate" }, { query = "D.D" }, { enter = { located = 1 } }, { locate-next = "message" }, { resume = { located = 1 } }"#)]
+#[case::missing_and_clear(r#"{ locate = "locate" }, { query = "D.D" }, { enter = "message" }, { resume = { located = 1 } }, { locate = "locate" }, { enter = { located = 1 } }, { locate-next = "message" }, { resume = { located = 1 } }"#)]
+fn locate_scripts_wait_for_the_prompt_and_message_expiry(
     #[case] steps: &str,
 ) -> Result<(), toml::de::Error> {
     monitor_script(steps)?;

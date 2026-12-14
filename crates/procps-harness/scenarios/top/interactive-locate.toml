@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "L skips the anchor and highlights literal matches, & advances without wrapping and an empty L clears the search"
+command = [
+  "top",
+  "-1",
+  "-c",
+  "-d",
+  "60",
+  "-o",
+  "PID",
+  "-p",
+  "{one},{two},{three},{four}",
+]
+
+[[fixture]]
+name = "one"
+comm = "D.D.D"
+
+[[fixture]]
+name = "two"
+comm = "pre-D.D-D.D-end"
+
+[[fixture]]
+name = "three"
+comm = "d.d-DXD"
+
+[[fixture]]
+name = "four"
+comm = "D.D-anchor"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { locate = "locate" },
+  { query = "D.D" },
+  { enter = { located = 2 } },
+  { locate-next = { located = 1 } },
+  { locate-next = "message" },
+  { resume = { located = 1 } },
+  { locate = "locate" },
+  { enter = { located = 1 } },
+  { locate-next = "message" },
+  { resume = { located = 1 } },
+  { quit = "exit" },
+]
