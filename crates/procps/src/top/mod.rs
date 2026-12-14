@@ -5,6 +5,7 @@
 //! `top`.
 
 mod batch;
+mod colour;
 mod config;
 mod config_file;
 mod entry;
@@ -25,6 +26,7 @@ mod screen;
 mod summary;
 mod terminfo;
 mod text;
+mod toggle;
 mod window;
 mod worker;
 

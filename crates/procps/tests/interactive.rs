@@ -310,6 +310,40 @@ fn malformed_personal_settings_precede_options(
     Ok(())
 }
 
+#[rstest]
+#[case::accept(b"\r", 2)]
+#[case::cancel(b"q", -1)]
+#[case::escape(b"\x1b", -1)]
+fn the_colour_editor_updates_the_saved_palette(
+    #[case] close: &[u8],
+    #[case] task: i16,
+) -> io::Result<()> {
+    let mut top = Top::start(&["-1", "-d", "60"], "local", false)?;
+    top.frame()?;
+    top.controller.write_all(b"Z")?;
+    top.wait_for_text("commit the colour settings")?;
+    top.controller.write_all(b"2")?;
+    top.wait_for_text("commit the colour settings")?;
+    top.controller.write_all(close)?;
+    top.wait_for_text("Tasks:")?;
+    top.controller.write_all(b"W")?;
+    top.wait_for_text("Wrote configuration")?;
+    top.controller.write_all(b"q")?;
+    top.exit(0)?;
+    let config = fs::read_to_string(top.home.path().join(".config/procps/toprc"))?;
+    let palette = config
+        .lines()
+        .find(|line| line.contains("summclr="))
+        .expect("first window palette");
+    assert_eq!(
+        palette,
+        format!(
+            "\tsummclr=1, msgsclr=1, headclr=3, taskclr={task}, task_xy=1, core_types=0, cores_vs_cpus=0, swap_off=0"
+        )
+    );
+    Ok(())
+}
+
 #[test]
 fn write_saves_live_settings_and_replaces_the_personal_file() -> io::Result<()> {
     let mut top = Top::start(&["-d", "60", "-o", "FOOT"], "local", false)?;

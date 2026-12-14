@@ -29,6 +29,7 @@ use crate::{
         sample::{Sample, Selection},
         summary::{Counts, Facts, Screen},
         text::TimeUnit,
+        toggle::CoreView,
         window::{Columns, Scroll, TaskArea},
     },
     values::Frame,
@@ -399,6 +400,7 @@ impl<'a> Frames<'a> {
             tasks: self.options.tasks,
             counts,
             processors: sample.processors.as_ref(),
+            core_view: CoreView::from_options(self.options),
             memory: sample.memory,
             scale: self.options.summary_scale,
         };

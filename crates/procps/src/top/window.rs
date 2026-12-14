@@ -287,6 +287,12 @@ impl Scroll {
         self.rescan();
     }
 
+    pub(super) fn reset_tasks(&mut self) {
+        self.first = -1;
+        self.scan = 1;
+        self.before_idle = (0, 0);
+    }
+
     pub(super) fn reset_fields(&mut self) {
         self.field = 0;
         self.offset = 0;
@@ -402,7 +408,7 @@ impl TaskArea<'_> {
         context: &mut Frame<'_>,
     ) -> Vec<u8> {
         let mut output = Vec::new();
-        self.show(rows, lines, scroll, context, |_, bytes| {
+        self.show(rows, lines, scroll, context, |_, bytes, _| {
             let end = bytes
                 .iter()
                 .rposition(|&byte| byte != b' ')
@@ -423,7 +429,16 @@ impl TaskArea<'_> {
         context: &mut Frame<'_>,
     ) -> Vec<Line> {
         let mut output = Vec::new();
-        self.show(rows, lines, scroll, context, |style, bytes| {
+        self.show(rows, lines, scroll, context, |style, bytes, highlight| {
+            if let Some(range) = highlight
+                && style == Style::Task
+            {
+                let mut line = Line::new(style, &bytes[..range.start]);
+                line.push(Style::Highlight, &bytes[range.clone()]);
+                line.push(style, &bytes[range.end..]);
+                output.push(line);
+                return;
+            }
             output.push(Line::new(style, bytes));
         });
         output
@@ -435,9 +450,9 @@ impl TaskArea<'_> {
         lines: i64,
         scroll: &mut Scroll,
         context: &mut Frame<'_>,
-        mut line: impl FnMut(Style, &[u8]),
+        mut line: impl FnMut(Style, &[u8], Option<std::ops::Range<usize>>),
     ) {
-        line(Style::Header, &self.columns.header);
+        line(Style::Header, &self.columns.header, None);
         scroll.tasks = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         if rows.is_empty() {
             return;
@@ -466,6 +481,7 @@ impl TaskArea<'_> {
 
         let offset = scroll.offset;
         let mut render = |row: &Row<'_>| {
+            let mut highlight = None;
             let mut cells = Vec::with_capacity(self.columns.header.len());
             for &(field, width) in &self.columns.fields {
                 let value = cell(
@@ -480,9 +496,12 @@ impl TaskArea<'_> {
                 if !self.window.filters.matches(field, &value) {
                     return None;
                 }
+                if field == self.window.sort && flags.contains(WindowFlags::SHOW_HICOLS) {
+                    highlight = Some(cells.len()..cells.len() + value.len());
+                }
                 cells.extend(value);
             }
-            Some(cells)
+            Some((cells, highlight))
         };
         scroll.locate(&rows, |row| {
             selected_user(self.user, row)
@@ -508,7 +527,7 @@ impl TaskArea<'_> {
                 continue;
             }
 
-            let Some(cells) = render(row) else {
+            let Some((cells, column)) = render(row) else {
                 continue;
             };
 
@@ -521,6 +540,7 @@ impl TaskArea<'_> {
                     Style::Task
                 },
                 &cells,
+                column,
             );
             shown += 1;
         }

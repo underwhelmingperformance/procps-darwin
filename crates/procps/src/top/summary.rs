@@ -15,9 +15,10 @@
 // src/top/top.c and src/top/top_nls.c.
 // The styles follow `wins_stage_1` and `show_special` in the same release.
 
-use darwin_proc::{CalendarTime, LoadAverage};
+use darwin_proc::{CalendarTime, Host, LoadAverage};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, TaskState};
 
+use super::toggle::CoreView;
 use crate::top::{
     options::{Graph, Mode, Scale, Tasks, Window, WindowFlags},
     sample::Processors,
@@ -118,6 +119,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) counts: Counts,
     /// The processor time since the previous frame.
     pub(crate) processors: Option<&'a Processors>,
+    pub(super) core_view: CoreView,
     /// The memory figures.
     pub(crate) memory: Option<(LinuxMemory, LinuxSwap)>,
     /// The unit of the memory figures.
@@ -289,8 +291,8 @@ fn percent_left(value: f32) -> String {
 }
 
 /// The prefix of the line of one processor (`WORD_eachcpu_fmt`).
-fn processor_prefix(number: usize) -> Vec<u8> {
-    format!("%Cpu{number:<3}:").into_bytes()
+fn processor_prefix(number: usize, kind: char) -> Vec<u8> {
+    format!("%Cp{kind}{number:<3}:").into_bytes()
 }
 
 /// The prefix of the line of every processor together (`WORD_allcpus_txt`).
@@ -401,7 +403,7 @@ impl Summary {
             self.rows += 1;
 
             if let Some(processors) = facts.processors {
-                self.processors(processors);
+                self.processors(processors, facts.core_view);
             }
         }
 
@@ -531,16 +533,24 @@ impl Summary {
     }
 
     /// The processor lines (`do_cpus`).
-    fn processors(&mut self, processors: &Processors) {
+    fn processors(&mut self, processors: &Processors, view: CoreView) {
         if self.window.flags.contains(WindowFlags::VIEW_CPUSUM) {
             self.rows += self.ticks(&processors.summary, ALL_PROCESSORS, true);
         } else if self.window.combine_cpus > 0 {
             self.combined(processors);
         } else {
             let count = processors.each.len();
+            let types = if view == CoreView::All {
+                &[][..]
+            } else {
+                Host::processor_types()
+            };
 
             for (number, cpu) in processors.each.iter().enumerate() {
-                self.rows += self.ticks(cpu, &processor_prefix(number), number + 1 >= count);
+                let Some(kind) = view.label(types.get(number).copied().flatten()) else {
+                    continue;
+                };
+                self.rows += self.ticks(cpu, &processor_prefix(number, kind), number + 1 >= count);
 
                 if self.no_room() {
                     break;
@@ -943,6 +953,7 @@ mod tests {
                 sleeping: 2,
                 ..Counts::default()
             },
+            core_view: super::CoreView::All,
             processors: Some(processors),
             memory: Some(memory()),
             scale,
@@ -1071,6 +1082,7 @@ mod tests {
             },
             tasks: Tasks::Processes,
             counts: Counts::default(),
+            core_view: super::CoreView::All,
             processors: Some(&processors),
             memory: None,
             scale: Scale::Gibibytes,
@@ -1170,6 +1182,7 @@ mod tests {
             },
             tasks: Tasks::Processes,
             counts: Counts::default(),
+            core_view: super::CoreView::All,
             processors: Some(&processors()),
             memory: None,
             scale: Scale::Gibibytes,
@@ -1232,6 +1245,7 @@ mod tests {
             },
             tasks: Tasks::Threads,
             counts: Counts::default(),
+            core_view: super::CoreView::All,
             processors: Some(&processors),
             memory: Some(memory()),
             scale: Scale::Gibibytes,
