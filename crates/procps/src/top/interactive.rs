@@ -271,6 +271,20 @@ impl<'a> Monitor<'a> {
             .render(stdout, self.screen, &self.display.lines, cursor)
     }
 
+    fn feed(&mut self, bytes: &[u8], now: Instant) -> Action {
+        let expired = self.input.expire(now);
+        if let Action::Palette(editor, done) = expired {
+            self.palette(editor, done);
+        }
+        match self
+            .input
+            .feed(bytes, now, self.display.has_tasks, self.screen.columns)
+        {
+            Action::None if expired == Action::Refresh => Action::Refresh,
+            action => action,
+        }
+    }
+
     fn replan(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.due = Some(Instant::now());
@@ -642,12 +656,7 @@ impl<'a> Monitor<'a> {
                     Err(Errno::INTR | Errno::AGAIN) => continue,
                     Err(error) => return Err(io::Error::from(error).into()),
                 };
-                self.input.feed(
-                    &bytes[..count],
-                    now,
-                    self.display.has_tasks,
-                    self.screen.columns,
-                )
+                self.feed(&bytes[..count], now)
             } else {
                 self.input.expire(now)
             };
@@ -986,6 +995,31 @@ mod tests {
         monitor.resize(&mut output, false)?;
         assert_eq!(monitor.options.filter, Filter::All);
         Ok(())
+    }
+
+    #[test]
+    fn a_key_after_escape_uses_the_restored_palette() {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut monitor = Monitor::new(
+            Options::default(),
+            &invocation,
+            &caps,
+            super::ConfigFile::default(),
+        );
+        monitor.display.has_tasks = true;
+        let now = Instant::now();
+        let mut editor =
+            super::ColourEditor::new(monitor.options.window.flags, [1, 1, 3, -1, 1], 8)
+                .expect("colour terminal");
+        editor.apply(crate::top::colour::ColourKey::Character('2'));
+        monitor.input.open_colours(editor);
+        monitor.palette(editor, false);
+        assert_eq!(monitor.feed(b"\x1b", now), super::Action::None);
+        let expiry = monitor.input.deadline().expect("pending Escape");
+        assert_eq!(monitor.feed(b"W", expiry), super::Action::Save);
+        let config = super::Config::for_save(&monitor.options, monitor.input.delay());
+        assert_eq!(config, super::Config::default());
     }
 
     #[test]

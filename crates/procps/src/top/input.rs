@@ -438,7 +438,7 @@ impl Input {
         if bytes.is_empty() {
             return Action::Quit;
         }
-        let mut action = self.expire(now);
+        let mut action = Action::None;
         if matches!(self.page, Page::Message { .. }) {
             self.page = Page::Monitor;
             action = Action::Redraw;
