@@ -37,6 +37,10 @@ arrow keys to scroll, `R` to reverse the sort order and `q` to quit. Process
 actions are a [later milestone][interactive]. The first release still targets
 batch mode.
 
+Use `H` to switch between processes and threads, `V` for a tree and `c` to
+toggle command lines. Press `1` for the combined or per-CPU view, `5` for core
+types, `t` for task and processor statistics and `m` for memory layouts.
+
 Press `o` and enter `COMMAND=top` to show rows whose visible command contains
 `top`. Press Ctrl-O to list filters or `=` to clear them. Resetting also clears
 any PID or user selection.
