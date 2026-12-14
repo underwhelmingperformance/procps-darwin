@@ -359,6 +359,13 @@ impl Input {
         self.clear_key();
         match self.page {
             Page::Help | Page::Fields(_) | Page::Message { .. } => Action::Redraw,
+            Page::Editing {
+                filter: Some(prompt @ FilterPrompt::User(_)),
+                ..
+            } => {
+                self.page = Page::Monitor;
+                Action::ApplyFilter(prompt, String::new())
+            }
             Page::Monitor | Page::Editing { .. } => {
                 self.page = Page::Monitor;
                 Action::Refresh
