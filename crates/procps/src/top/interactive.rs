@@ -908,6 +908,27 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::effective(b"u")]
+    #[case::any(b"U")]
+    fn resizing_during_user_input_clears_pid_selection(#[case] key: &[u8]) -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options {
+            filter: Filter::Pids(vec![darwin_proc::Pid::from(123)]),
+            ..Options::default()
+        };
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        let mut output = Vec::new();
+        for input in [key, b"123"] {
+            let action = monitor.input.feed(input, Instant::now(), true, 80);
+            assert!(!monitor.action(action, &mut output)?);
+        }
+        monitor.resize(&mut output, false)?;
+        assert_eq!(monitor.options.filter, Filter::All);
+        Ok(())
+    }
+
     #[test]
     fn reset_clears_the_selection_even_without_tasks() -> std::io::Result<()> {
         let mut system = system();

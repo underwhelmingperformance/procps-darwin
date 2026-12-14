@@ -242,7 +242,7 @@ pub(crate) struct Scroll {
     first: i64,
     /// The scan to make for a visible first task, or 0 (`begnext`).
     scan: i64,
-    before_idle: i64,
+    before_idle: (i64, i64),
     tasks: i64,
     lines: i64,
     /// Index among all enabled fields, including those off screen (`begpflg`).
@@ -262,7 +262,7 @@ impl Default for Scroll {
         Self {
             first: -1,
             scan: 1,
-            before_idle: 0,
+            before_idle: (0, 0),
             tasks: 0,
             lines: 0,
             field: 0,
@@ -277,13 +277,13 @@ impl Default for Scroll {
 impl Scroll {
     pub(super) fn toggle_idle(&mut self, flags: &mut WindowFlags) {
         if flags.contains(WindowFlags::SHOW_IDLEPS) {
-            self.before_idle = self.first;
+            self.before_idle = (self.first, self.scan);
             self.first = 0;
+            self.scan = 0;
         } else {
-            self.first = std::mem::take(&mut self.before_idle);
+            (self.first, self.scan) = std::mem::take(&mut self.before_idle);
         }
         flags.toggle(WindowFlags::SHOW_IDLEPS);
-        self.scan = 0;
         self.rescan();
     }
 
@@ -353,19 +353,23 @@ impl Scroll {
     /// `window_hlp` scans in the direction of the move and reverses at the
     /// edge if necessary. Ordinary refreshes, including batch frames after
     /// the first, leave the index alone even if the task there changes.
-    fn locate(&mut self, rows: &[Row<'_>], user: Option<&UserFilter>) {
+    fn locate(&mut self, rows: &[Row<'_>], mut visible: impl FnMut(&Row<'_>) -> bool) {
         if self.scan == 0 {
             return;
         }
         let target = self.first.saturating_add(self.scan);
         let start = usize::try_from(target).unwrap_or(0).min(rows.len() - 1);
-        let visible = |row: &Row<'_>| selected_user(user, row);
-        let forward = || rows[start..].iter().position(visible).map(|i| start + i);
-        let backward = || rows[..=start].iter().rposition(visible);
         let found = if self.scan > 0 || target <= 0 {
-            forward().or_else(backward)
+            rows[start..]
+                .iter()
+                .position(&mut visible)
+                .map(|i| start + i)
+                .or_else(|| rows[..=start].iter().rposition(visible))
         } else {
-            backward().or_else(forward)
+            rows[..=start]
+                .iter()
+                .rposition(&mut visible)
+                .or_else(|| rows[start..].iter().position(visible).map(|i| start + i))
         };
         self.first = found.and_then(|i| i64::try_from(i).ok()).unwrap_or(0);
         self.scan = 0;
@@ -460,7 +464,30 @@ impl TaskArea<'_> {
             );
         }
 
-        scroll.locate(&rows, self.user);
+        let offset = scroll.offset;
+        let mut render = |row: &Row<'_>| {
+            let mut cells = Vec::with_capacity(self.columns.header.len());
+            for &(field, width) in &self.columns.fields {
+                let value = cell(
+                    field,
+                    row,
+                    width,
+                    context,
+                    self.settings,
+                    &mut commands,
+                    offset,
+                );
+                if !self.window.filters.matches(field, &value) {
+                    return None;
+                }
+                cells.extend(value);
+            }
+            Some(cells)
+        };
+        scroll.locate(&rows, |row| {
+            selected_user(self.user, row)
+                && (self.window.filters.entries().len() == 0 || render(row).is_some())
+        });
         scroll.lines = if self.window.max_tasks > 0 {
             i64::try_from(self.window.max_tasks).unwrap_or(i64::MAX)
         } else {
@@ -470,7 +497,7 @@ impl TaskArea<'_> {
         let idle = flags.contains(WindowFlags::SHOW_IDLEPS);
         let mut shown = 1;
 
-        'tasks: for row in rows.iter().skip(usize::try_from(scroll.first).unwrap_or(0)) {
+        for row in rows.iter().skip(usize::try_from(scroll.first).unwrap_or(0)) {
             if shown >= most {
                 break;
             }
@@ -481,22 +508,9 @@ impl TaskArea<'_> {
                 continue;
             }
 
-            let mut cells = Vec::with_capacity(self.columns.header.len());
-            for &(field, width) in &self.columns.fields {
-                let value = cell(
-                    field,
-                    row,
-                    width,
-                    context,
-                    self.settings,
-                    &mut commands,
-                    scroll.offset,
-                );
-                if !self.window.filters.matches(field, &value) {
-                    continue 'tasks;
-                }
-                cells.extend(value);
-            }
+            let Some(cells) = render(row) else {
+                continue;
+            };
 
             let highlight = flags.contains(WindowFlags::SHOW_HIROWS)
                 && row.task.state() == Some(TaskState::Running);
@@ -650,6 +664,59 @@ mod tests {
             .collect();
 
         String::from_utf8_lossy(&area.write(rows, lines, scroll, &mut context)).into_owned()
+    }
+
+    #[rstest]
+    #[case::resting(0)]
+    #[case::moving_up(-1)]
+    #[case::moving_down(1)]
+    fn idle_toggles_preserve_the_pending_scroll(#[case] scan: i64) {
+        let mut scroll = Scroll {
+            first: 1,
+            scan,
+            tasks: 3,
+            ..Scroll::default()
+        };
+        let mut expected = scroll;
+        expected.rescan();
+        let mut flags = WindowFlags::DEFAULT;
+        for _ in 0..4 {
+            scroll.toggle_idle(&mut flags);
+        }
+        assert_eq!((scroll, flags), (expected, WindowFlags::DEFAULT));
+    }
+
+    #[test]
+    fn column_filters_skip_hidden_rows_in_both_directions() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "keep", 1, 501),
+                process(20, 1, "drop", 2, 501),
+                process(30, 1, "keep", 3, 501),
+            ],
+            host(&[]),
+        );
+        let mut window =
+            narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST - WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        window
+            .filters
+            .add(false, b"COMMAND=keep")
+            .expect("valid filter");
+        let mut scroll = Scroll::default();
+        let render = |scroll: &mut Scroll| written(&snapshot, &window, &[0; 3], None, 2, scroll);
+        let first = "\n  PID COMMAND\n   10 keep";
+        let last = "\n  PID COMMAND\n   30 keep";
+        assert_eq!(render(&mut scroll), first);
+        for (movement, expected) in [
+            (Movement::Down, last),
+            (Movement::Down, last),
+            (Movement::Up, first),
+        ] {
+            scroll.apply(movement, window.flags);
+            assert_eq!(render(&mut scroll), expected);
+        }
     }
 
     #[test]
