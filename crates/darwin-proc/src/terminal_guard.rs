@@ -465,6 +465,8 @@ impl TerminalGuard {
             .remove(OutputModes::from_bits_retain(libc::TAB3));
         mode.special_codes[SpecialCodeIndex::VMIN] = 1;
         mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+        // Darwin consumes Ctrl-O as VDISCARD even outside canonical mode.
+        mode.special_codes[SpecialCodeIndex::VDISCARD] = libc::_POSIX_VDISABLE;
         // Discard input separately: TCSAFLUSH could leave a worker's fatal
         // signal waiting indefinitely for output to drain. Between begin
         // and finish use only operations safe if a worker was interrupted.
