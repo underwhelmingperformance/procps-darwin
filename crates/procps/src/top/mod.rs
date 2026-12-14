@@ -20,6 +20,7 @@ mod interactive;
 mod number;
 mod options;
 mod parser;
+mod process_action;
 mod row;
 mod sample;
 mod screen;

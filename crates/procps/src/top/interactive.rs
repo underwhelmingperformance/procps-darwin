@@ -26,8 +26,9 @@ use super::{
     filters::Filters,
     frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
     input::{Action, FilterPrompt, Groups, Input, Sort, View},
-    options::{Filter, Options, Window, WindowFlags},
+    options::{Filter, Options, Tasks, Window, WindowFlags},
     parser::user_filter,
+    process_action::{Operation, ProcessPrompt, Target},
     sample::Sampler,
     screen::{Cursor, Line, Renderer, Style},
     summary::Screen,
@@ -77,6 +78,7 @@ struct Display {
     lines: Vec<Line>,
     message: usize,
     has_tasks: bool,
+    targets: Vec<Target>,
     columns: Vec<Field>,
     scroll: [Scroll; 4],
 }
@@ -166,6 +168,15 @@ impl Display {
     ) {
         let sample = sampler.sample(&reading.snapshot, &selection(options), options.cpu_mode);
         self.has_tasks = !sample.tasks.is_empty();
+        self.targets.clear();
+        if options.tasks == Tasks::Processes && !options.secure {
+            self.targets.extend(
+                sample
+                    .tasks
+                    .iter()
+                    .filter_map(|(task, _)| Target::new(&task.process().info)),
+            );
+        }
         (self.lines, self.message) = frames.styled(&sample, reading.peers.as_ref());
         self.columns.clear();
         self.columns.extend(frames.columns());
@@ -274,7 +285,7 @@ impl<'a> Monitor<'a> {
     }
 
     fn replan(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_request();
         self.due = Some(Instant::now());
     }
 
@@ -358,6 +369,21 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    fn open_colours(&mut self) {
+        let saved = self.options.saved.get_or_insert_with(Default::default);
+        let colours = saved.windows[saved.current].colours;
+        if let Some(editor) =
+            ColourEditor::new(self.options.window.flags, colours, self.caps.colours())
+        {
+            self.input.open_colours(editor);
+            self.palette(editor, false);
+        } else {
+            self.input.defer_message("No colors to map!".to_owned());
+            self.redraw = true;
+            self.due = None;
+        }
+    }
+
     fn palette(&mut self, editor: ColourEditor, done: bool) {
         let saved = self.options.saved.get_or_insert_with(Default::default);
         saved.windows[saved.current].colours = editor.colours;
@@ -367,6 +393,40 @@ impl<'a> Monitor<'a> {
         self.due = None;
         if done {
             self.replan();
+        }
+    }
+
+    fn invalidate_request(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.display.targets.clear();
+    }
+
+    fn start_process(&self, operation: Operation) -> Result<Option<ProcessPrompt>, String> {
+        if self.options.secure {
+            return Err("Unavailable in secure mode".to_owned());
+        }
+        if self.options.tasks == Tasks::Threads {
+            return Err("Switch to process mode first".to_owned());
+        }
+        let pid = self.display.scroll[self.options.current()]
+            .first_pid
+            .filter(|pid| {
+                self.display
+                    .targets
+                    .iter()
+                    .any(|target| target.pid() == *pid)
+            })
+            .ok_or_else(|| "No process selected".to_owned())?;
+        Ok(Some(ProcessPrompt::Choose(operation, pid)))
+    }
+
+    fn process_prompt(&mut self, result: Result<Option<ProcessPrompt>, String>) {
+        self.due = None;
+        self.redraw = true;
+        match result {
+            Ok(Some(prompt)) => self.input.open_process(prompt),
+            Ok(None) => self.replan(),
+            Err(message) => self.input.defer_message(message),
         }
     }
 
@@ -428,7 +488,7 @@ impl<'a> Monitor<'a> {
         self.display.lines.push(Line::default());
         self.display.message = 0;
         self.display.repaint_on_refresh = false;
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_request();
         self.input.change_group(&self.options)
     }
 
@@ -459,20 +519,7 @@ impl<'a> Monitor<'a> {
             Action::None => (),
             Action::Reset => self.reset(),
             Action::Toggle(command) => self.toggle(command),
-            Action::Colours => {
-                let saved = self.options.saved.get_or_insert_with(Default::default);
-                let colours = saved.windows[saved.current].colours;
-                if let Some(editor) =
-                    ColourEditor::new(self.options.window.flags, colours, self.caps.colours())
-                {
-                    self.input.open_colours(editor);
-                    self.palette(editor, false);
-                } else {
-                    self.input.defer_message("No colors to map!".to_owned());
-                    self.redraw = true;
-                    self.due = None;
-                }
-            }
+            Action::Colours => self.open_colours(),
             Action::Palette(editor, done) => self.palette(editor, done),
             Action::Idle => {
                 self.display.scroll[self.options.current()]
@@ -507,9 +554,19 @@ impl<'a> Monitor<'a> {
             Action::Edit(key) => {
                 if self.input.edit_field(key, &mut self.options.window) {
                     self.display.invalidate_fields(self.options.current());
-                    self.generation = self.generation.wrapping_add(1);
+                    self.invalidate_request();
                 }
                 self.redraw = true;
+            }
+            Action::Process(operation) => {
+                self.process_prompt(self.start_process(operation));
+            }
+            Action::SubmitProcess(prompt, text) => {
+                self.process_prompt(prompt.submit(
+                    &self.display.targets,
+                    &text,
+                    self.options.secure,
+                ));
             }
             Action::Save => self.save(),
             Action::Redraw => {
@@ -530,7 +587,7 @@ impl<'a> Monitor<'a> {
     }
 
     fn resize(&mut self, stdout: &mut impl Write, busy: bool) -> io::Result<()> {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_request();
         self.screen = self.caps.screen(self.options.width, self.invocation.system);
         self.renderer.invalidate();
         let action = self.input.resize();
@@ -1048,6 +1105,50 @@ mod tests {
         }
         monitor.resize(&mut output, false)?;
         assert_eq!(monitor.options.filter, Filter::All);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::signal(b"k", "Send pid 42 signal [15/sigterm] ")]
+    #[case::nice(b"r", "Renice PID 42 to value ")]
+    fn process_prompts_use_the_sampled_identity_and_cancel_on_resize(
+        #[case] key: &[u8],
+        #[case] expected: &str,
+    ) -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut monitor = Monitor::new(
+            Options::default(),
+            &invocation,
+            &caps,
+            super::ConfigFile::default(),
+        );
+        let mut info = procps_core::testing::process(42, "sample").info;
+        info.start_time += Duration::from_secs(1);
+        monitor.count = 1;
+        monitor.display.has_tasks = true;
+        monitor
+            .display
+            .targets
+            .push(super::Target::new(&info).expect("positive PID"));
+        monitor.display.scroll[0].first_pid = Some(info.pid);
+        let mut output = Vec::new();
+        for input in [key, b"\r"] {
+            let action = monitor.feed(input, Instant::now());
+            assert!(!monitor.action(action, &mut output)?);
+        }
+        let super::View::Prompt { label, .. } = monitor.input.view(80) else {
+            panic!("expected the second prompt");
+        };
+        assert_eq!(label, expected);
+        monitor.resize(&mut output, false)?;
+        assert_eq!(monitor.input.view(80), super::View::Monitor);
+        assert_matches!(monitor.start_process(super::Operation::Signal), Err(_));
+        monitor.options.tasks = super::Tasks::Threads;
+        assert_eq!(
+            monitor.start_process(super::Operation::Renice),
+            Err("Switch to process mode first".to_owned())
+        );
         Ok(())
     }
 

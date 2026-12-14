@@ -19,6 +19,7 @@ use crate::{
         number::make_float,
         options::{Options, UserMatch, Window, WindowFlags},
         parser::delay,
+        process_action::{Operation, ProcessPrompt},
         screen::{Line, Style},
         terminfo::{Capabilities, Key as TerminalKey},
         text::delta,
@@ -53,6 +54,8 @@ pub(super) enum Action {
     Coordinates,
     Groups(Groups),
     WindowHelp,
+    Process(Operation),
+    SubmitProcess(ProcessPrompt, String),
     OpenFilter(FilterPrompt),
     ApplyFilter(FilterPrompt, String),
     Idle,
@@ -167,6 +170,13 @@ pub(super) enum View {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Purpose {
+    Delay,
+    Filter(FilterPrompt),
+    Process(ProcessPrompt),
+}
+
 #[derive(Debug)]
 enum Page {
     Monitor,
@@ -177,7 +187,7 @@ enum Page {
     Colours(ColourEditor),
     Editing {
         editor: Editor,
-        filter: Option<FilterPrompt>,
+        purpose: Purpose,
         label: String,
     },
     Message {
@@ -256,10 +266,18 @@ impl Input {
         self.delay
     }
 
+    pub(super) fn open_process(&mut self, prompt: ProcessPrompt) {
+        self.page = Page::Editing {
+            editor: Editor::default(),
+            purpose: Purpose::Process(prompt),
+            label: prompt.label(),
+        };
+    }
+
     pub(super) fn open_filter(&mut self, prompt: FilterPrompt, window: &Window) {
         self.page = Page::Editing {
             editor: Editor::default(),
-            filter: Some(prompt),
+            purpose: Purpose::Filter(prompt),
             label: prompt.label(window),
         };
     }
@@ -338,9 +356,14 @@ impl Input {
             }
             Page::Editing {
                 editor,
-                filter,
+                purpose,
                 label,
-            } => editor.view(label, filter.is_none(), columns, self.overwrite),
+            } => editor.view(
+                label,
+                matches!(purpose, Purpose::Delay),
+                columns,
+                self.overwrite,
+            ),
         }
     }
 
@@ -374,6 +397,10 @@ impl Input {
         ];
         if !self.secure {
             lines.push(Line::new(Style::Normal, "  d,s          Set delay"));
+            lines.push(Line::new(
+                Style::Normal,
+                "  k,r          Signal a process or change its nice value",
+            ));
         }
         lines.extend([
             Line::new(
@@ -512,7 +539,7 @@ impl Input {
             | Page::Colours(_)
             | Page::Message { .. } => Action::Redraw,
             Page::Editing {
-                filter: Some(prompt @ FilterPrompt::User(_)),
+                purpose: Purpose::Filter(prompt @ FilterPrompt::User(_)),
                 ..
             } => {
                 self.page = Page::Monitor;
@@ -589,12 +616,12 @@ impl Input {
                 Page::Fields(_) => return key.edit().map_or(Action::Redraw, Action::Edit),
                 Page::Editing {
                     editor,
-                    filter,
+                    purpose,
                     label,
                 } => {
                     if key == Key::Enter {
                         let line = std::mem::take(&mut editor.text);
-                        let target = *filter;
+                        let target = *purpose;
                         return self.submit(target, line, now);
                     }
                     let available = room.get_or_insert_with(|| {
@@ -638,12 +665,14 @@ impl Input {
             Key::Character('+') => return Action::Groups(Groups::ResetAll),
             Key::Character('Z') => return Action::Colours,
             Key::Character('C') => return Action::Coordinates,
-            Key::Character('d' | 's') if self.secure => {
+            Key::Character('d' | 's' | 'k' | 'r') if self.secure => {
                 return self.message("Unavailable in secure mode", now);
             }
+            Key::Character('k') => return Action::Process(Operation::Signal),
+            Key::Character('r') => return Action::Process(Operation::Renice),
             Key::Character('d' | 's') => Page::Editing {
                 editor: Editor::default(),
-                filter: None,
+                purpose: Purpose::Delay,
                 label: format!("Change delay from {:.1} to", self.delay.as_secs_f32()),
             },
             _ => {
@@ -678,7 +707,7 @@ impl Input {
         }
     }
 
-    fn submit(&mut self, filter: Option<FilterPrompt>, line: String, now: Instant) -> Action {
+    fn submit(&mut self, purpose: Purpose, line: String, now: Instant) -> Action {
         self.page = Page::Monitor;
         if !line.is_empty() {
             // `ioline` recalls even invalid lines, newest first without
@@ -687,11 +716,12 @@ impl Input {
             self.history.insert(0, line.clone());
             self.history.truncate(50);
         }
-        match filter {
-            Some(FilterPrompt::Summary) => return Action::Refresh,
-            Some(prompt) => return Action::ApplyFilter(prompt, line),
-            None if line.is_empty() => return Action::Refresh,
-            None => (),
+        match purpose {
+            Purpose::Process(prompt) => return Action::SubmitProcess(prompt, line),
+            Purpose::Filter(FilterPrompt::Summary) => return Action::Refresh,
+            Purpose::Filter(prompt) => return Action::ApplyFilter(prompt, line),
+            Purpose::Delay if line.is_empty() => return Action::Refresh,
+            Purpose::Delay => (),
         }
         let seconds = make_float(line.as_bytes(), false);
         if let Some(interval) = seconds.and_then(delay) {
@@ -1015,6 +1045,7 @@ mod tests {
             "  h,?          Show this help".into(),
             "  Enter,Space  Refresh the display".into(),
             "  d,s          Set delay".into(),
+            "  k,r          Signal a process or change its nice value".into(),
             "  <,>,R        Previous or next sort column; reverse sort order".into(),
             "  M,N,P,T      Sort by memory, PID, CPU or time".into(),
             "  f            Manage fields and select the sort field".into(),
@@ -1044,7 +1075,9 @@ mod tests {
     #[rstest]
     #[case::delay(b"d")]
     #[case::seconds(b"s")]
-    fn secure_mode_omits_delay_and_refuses_both_keys(#[case] key: &[u8]) {
+    #[case::signal(b"k")]
+    #[case::renice(b"r")]
+    fn secure_mode_omits_and_refuses_restricted_keys(#[case] key: &[u8]) {
         let now = Instant::now();
         let mut input = Input::new(&Options {
             secure: true,
@@ -1056,7 +1089,11 @@ mod tests {
             lines[1],
             "Window 1:Def: Cumulative mode Off.  System: Delay 1.5 secs; Secure mode On."
         );
-        assert!(!lines.iter().any(|line| line.contains("d,s")));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("d,s") || line.contains("k,r"))
+        );
         input.feed(b"q", now, true, 80);
         assert_eq!(input.feed(key, now, true, 80), Action::Redraw);
         assert_eq!(
