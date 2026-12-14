@@ -385,6 +385,9 @@ impl<'a> Frames<'a> {
         sample: &Sample<'_>,
         peers: Option<&Snapshot>,
     ) -> (Vec<Line>, usize) {
+        for scroll in &mut self.scroll {
+            scroll.first_pid = None;
+        }
         let (mut lines, used) = self.summary(sample, Summary::styled);
         let message = lines.len();
         lines.push(Line::default());

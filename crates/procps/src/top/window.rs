@@ -248,6 +248,7 @@ pub(super) enum Movement {
 /// frame's dimensions but scans the next frame's sorted, unfiltered tasks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Scroll {
+    pub(super) first_pid: Option<darwin_proc::Pid>,
     /// The index of the first task that the window shows (`begtask`).
     first: i64,
     /// The scan to make for a visible first task, or 0 (`begnext`).
@@ -273,6 +274,7 @@ impl Default for Scroll {
     /// The state that procps-ng's `wins_stage_2` leaves (`mkVIZrow1`).
     fn default() -> Self {
         Self {
+            first_pid: None,
             first: -1,
             scan: 1,
             before_idle: (0, 0),
@@ -553,6 +555,9 @@ impl TaskArea<'_> {
                 continue;
             };
 
+            if shown == 1 {
+                scroll.first_pid = Some(row.task.process().info.pid);
+            }
             let highlight = flags.contains(WindowFlags::SHOW_HIROWS)
                 && row.task.state() == Some(TaskState::Running);
             line(
