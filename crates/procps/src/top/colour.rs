@@ -286,7 +286,7 @@ fn instructions(group: &[u8], columns: usize) -> [Line; 6] {
         abort,
         Line::clipped(
             Normal,
-            b"   Press <Enter> to commit the colour settings and return ",
+            b"   'a' or 'w' to commit & change another, <Enter> to commit and end ",
             columns.saturating_sub(1),
         ),
     ]
@@ -404,14 +404,14 @@ mod tests {
                 "",
                 "3) Then use these keys when finished:",
                 "   'q' or <Esc> to abort changes to window '1:Def'",
-                "   Press <Enter> to commit the colour settings and return ",
+                "   'a' or 'w' to commit & change another, <Enter> to commit and end ",
             ]
         );
         assert_eq!(
             cursor,
             Cursor::Visible {
                 row: 23,
-                column: 58
+                column: 68
             }
         );
         let mut task = Line::new(Style::Task, "   17284 ");
@@ -469,7 +469,7 @@ mod tests {
                 abort,
                 Line::new(
                     Style::Normal,
-                    "   Press <Enter> to commit the colour settings "
+                    "   'a' or 'w' to commit & change another, <Ente"
                 )
             ]
         );

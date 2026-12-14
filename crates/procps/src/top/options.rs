@@ -258,6 +258,7 @@ pub(crate) struct Options {
     pub(crate) width: Width,
     /// `-p`, `-u` or `-U`.
     pub(crate) filter: Filter,
+    pub(super) inactive_users: [Option<UserFilter>; 4],
     /// The window.
     pub(crate) window: Window,
     /// `-E`: the unit of the summary's memory sizes (`summ_mscale`).
@@ -270,6 +271,62 @@ pub(crate) struct Options {
     pub(crate) zero_suppress: bool,
     pub(crate) tics_scaled: u8,
     pub(super) saved: Option<Box<Config>>,
+}
+
+impl Options {
+    pub(super) fn current(&self) -> usize {
+        self.saved.as_ref().map_or(0, |config| config.current)
+    }
+
+    pub(super) fn alternate(&self) -> bool {
+        self.saved.as_ref().is_some_and(|config| config.alternate)
+    }
+
+    pub(super) fn visible(&self) -> bool {
+        !self.alternate() || self.window.flags.contains(WindowFlags::SHOW_TASKON)
+    }
+
+    pub(super) fn window_group(&self, index: usize) -> &Window {
+        if let Some(config) = &self.saved
+            && config.current != index
+        {
+            return &config.windows[index].window;
+        }
+        &self.window
+    }
+
+    pub(super) fn group_user(&self, index: usize) -> Option<&UserFilter> {
+        if self.current() == index {
+            return self.filter.user();
+        }
+        self.inactive_users[index].as_ref()
+    }
+
+    pub(super) fn group_label(&self) -> Vec<u8> {
+        let Some(config) = &self.saved else {
+            return b"1:Def".to_vec();
+        };
+        let mut label = format!("{}:", config.current + 1).into_bytes();
+        label.extend(&config.windows[config.current].name);
+        label
+    }
+
+    pub(super) fn select_group(&mut self, index: usize) {
+        let config = self.saved.get_or_insert_with(Default::default);
+        let previous = config.current;
+        if previous == index {
+            return;
+        }
+        config.windows[previous].window.clone_from(&self.window);
+        config.current = index;
+        self.window.clone_from(&config.windows[index].window);
+        if !matches!(self.filter, Filter::Pids(_)) {
+            self.inactive_users[previous] = self.filter.user().copied();
+            self.filter = self.inactive_users[index]
+                .take()
+                .map_or(Filter::All, Filter::User);
+        }
+    }
 }
 
 impl From<Config> for Options {
@@ -301,6 +358,7 @@ impl Default for Options {
             tasks: Tasks::Processes,
             width: Width::Terminal,
             filter: Filter::All,
+            inactive_users: [None; 4],
             window: Window::default(),
             summary_scale: Scale::Gibibytes,
             task_scale: Scale::Mebibytes,

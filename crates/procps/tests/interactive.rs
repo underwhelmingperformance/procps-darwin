@@ -321,9 +321,9 @@ fn the_colour_editor_updates_the_saved_palette(
     let mut top = Top::start(&["-1", "-d", "60"], "local", false)?;
     top.frame()?;
     top.controller.write_all(b"Z")?;
-    top.wait_for_text("commit the colour settings")?;
+    top.wait_for_text("to commit and end")?;
     top.controller.write_all(b"2")?;
-    top.wait_for_text("commit the colour settings")?;
+    top.wait_for_text("to commit and end")?;
     top.controller.write_all(close)?;
     top.wait_for_text("Tasks:")?;
     top.controller.write_all(b"W")?;

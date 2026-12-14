@@ -124,27 +124,6 @@ fn running(fixtures: &[&str], stdout: &str) -> Outcome {
     }
 }
 
-fn interactive_colour(golden: &Path) -> Result<Difference, ReferenceError> {
-    let linux = Outcome::read(&golden.join("top/interactive-colour.toml"))?;
-    let mut darwin = linux.clone();
-    let cursor = "colours 80x24 cursor 23,68 visible";
-    let footer = format!(
-        "|{:<80}|",
-        "   'a' or 'w' to commit & change another, <Enter> to commit and end "
-    );
-    let local = format!(
-        "|{:<80}|",
-        "   Press <Enter> to commit the colour settings and return "
-    );
-    assert_eq!(linux.stdout.matches(cursor).count(), 12);
-    assert_eq!(linux.stdout.matches(&footer).count(), 12);
-    darwin.stdout = linux
-        .stdout
-        .replace(cursor, "colours 80x24 cursor 23,58 visible")
-        .replace(&footer, &local);
-    Ok(Difference { linux, darwin })
-}
-
 fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
     let linux = Outcome::read(&golden.join("top/interactive-help.toml"))?;
     let mut darwin = linux.clone();
@@ -175,14 +154,16 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  c,H,V        Toggle command lines, threads and forest view",
         "  x,y,z,Z      Highlight sort column or running tasks; toggle or edit colours",
         "  1,5,t,m      CPUs, core types, task states and memory",
+        "  A,g,a,w      Toggle windows, select a group or cycle groups",
+        "  -,_          Toggle one window or invert all; H for window help",
         "  W            Write configuration",
         "  q            Quit",
     ]
     .map(|line| format!("|{line:80}|\n"))
     .concat();
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 20,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(5)
+        "{before}help 80x26 cursor 22,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(3)
     );
     Ok(Difference { linux, darwin })
 }
@@ -203,7 +184,6 @@ fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, Refe
     };
 
     Ok(BTreeMap::from([
-        ("top/interactive-colour", interactive_colour(golden)?),
         ("top/interactive-help", interactive_help(golden)?),
         (
             "ps/threads-quick-pid-repeated",

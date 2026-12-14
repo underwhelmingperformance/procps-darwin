@@ -13,7 +13,8 @@
 // src/top/top_nls.c, and from library/uptime.c. The signed counts in
 // `sum_tics` and the numeric memory lines follow procps-ng v4.0.8
 // src/top/top.c and src/top/top_nls.c.
-// The styles follow `wins_stage_1` and `show_special` in the same release.
+// The styles and alternate load line follow `wins_stage_1`, `show_special`
+// and `summary_show` in the same release.
 
 use darwin_proc::{CalendarTime, Host, LoadAverage};
 use procps_core::{LinuxCpu, LinuxMemory, LinuxSwap, TaskState};
@@ -105,6 +106,9 @@ impl Counts {
 pub(crate) struct Facts<'a> {
     /// The name that `top` was run as, without its directory (`Myname`).
     pub(crate) program: &'a [u8],
+    /// In alternate mode, the current group's label and whether its tasks are
+    /// visible.
+    pub(super) group: Option<(&'a [u8], bool)>,
     /// The local time of the frame.
     pub(crate) time: Option<&'a CalendarTime>,
     /// The seconds since boot.
@@ -358,27 +362,42 @@ impl Summary {
         self.window.flags.contains(flag) && self.rows + lines < self.screen.rows - 1
     }
 
+    /// `LOADAV_line` and `LOADAV_line_alt`. Only the invocation name in
+    /// batch mode goes through `show_special`; group names are literal bytes.
+    fn load(&mut self, facts: &Facts<'_>, mode: Mode) {
+        let (name, visible) = facts.group.unwrap_or((facts.program, false));
+        let uptime = uptime_line(facts.time, facts.uptime, facts.users, facts.load);
+        let mut text = [name, b" -", &uptime].concat();
+        let columns = self.screen.columns;
+        match mode {
+            Mode::Batch if facts.group.is_none() => {
+                text.push(b'\n');
+                self.special(&text);
+            }
+            Mode::Batch => {
+                text.truncate(embody(
+                    &text,
+                    isize::try_from(columns).unwrap_or(isize::MAX),
+                ));
+                self.output.push(Line::new(Style::Normal, text));
+            }
+            Mode::Interactive if visible => {
+                let mut line = Line::clipped(Style::Header, name, columns);
+                let room = columns.saturating_sub(name.len() - delta(name));
+                let rest = &text[name.len()..];
+                line.push(Style::Normal, &rest[..room.min(rest.len())]);
+                self.output.push(line);
+            }
+            Mode::Interactive => self
+                .output
+                .push(Line::clipped(Style::Normal, &text, columns)),
+        }
+    }
+
     /// `summary_show`.
     fn show(&mut self, facts: &Facts<'_>, mode: Mode) {
         if self.has_room(WindowFlags::VIEW_LOADAV, 1) {
-            let line = [
-                facts.program,
-                b" -",
-                &uptime_line(facts.time, facts.uptime, facts.users, facts.load),
-                b"\n",
-            ]
-            .concat();
-
-            // Batch historically passes even the invocation name through
-            // `show_special`. On a terminal it is text, never a template.
-            match mode {
-                Mode::Batch => self.special(&line),
-                Mode::Interactive => self.output.push(Line::clipped(
-                    Style::Normal,
-                    &line[..line.len() - 1],
-                    self.screen.columns,
-                )),
-            }
+            self.load(facts, mode);
             self.rows += 1;
         }
 
@@ -938,6 +957,7 @@ mod tests {
         let time = CalendarTime::utc(3 * 3_600 + 28 * 60 + 49);
         let facts = Facts {
             program: b"top",
+            group: None,
             time: time.as_ref(),
             uptime: 3.0 * 86_400.0 + 7.0 * 3_600.0 + 27.0 * 60.0,
             users: 0,
@@ -1072,6 +1092,7 @@ mod tests {
         window.flags.remove(WindowFlags::VIEW_MEMORY);
         let facts = Facts {
             program: b"top",
+            group: None,
             time: None,
             uptime: 60.0,
             users: 1,
@@ -1168,10 +1189,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_summary_templates_supply_styles() {
-        let facts = Facts {
+    fn load_facts() -> Facts<'static> {
+        Facts {
             program: b"top~6",
+            group: None,
             time: None,
             uptime: 60.0,
             users: 0,
@@ -1183,9 +1204,89 @@ mod tests {
             tasks: Tasks::Processes,
             counts: Counts::default(),
             core_view: super::CoreView::All,
-            processors: Some(&processors()),
+            processors: None,
             memory: None,
             scale: Scale::Gibibytes,
+        }
+    }
+
+    #[rstest]
+    #[case::visible(true)]
+    #[case::hidden(false)]
+    fn the_alternate_load_line_uses_a_literal_group_label(#[case] visible: bool) {
+        let facts = Facts {
+            group: Some((b"3:~6x", visible)),
+            ..load_facts()
+        };
+        let screen = Screen {
+            columns: 16,
+            rows: 3,
+        };
+        let window = Window::default();
+        let expected = if visible {
+            let mut line = Line::new(Style::Header, "3:~6x");
+            line.push(Style::Normal, " - 00:00:00");
+            line
+        } else {
+            Line::new(Style::Normal, "3:~6x - 00:00:00")
+        };
+        assert_eq!(
+            Summary::styled(&facts, screen, &window),
+            (vec![expected], 1)
+        );
+        assert_eq!(
+            Summary::write(&facts, screen, &window),
+            (b"3:~6x - 00:00:00\n".to_vec(), 1)
+        );
+    }
+
+    #[test]
+    fn batch_keeps_group_bytes_but_parses_the_single_window_program_name() {
+        let screen = Screen {
+            columns: 7,
+            rows: 3,
+        };
+        let window = Window::default();
+        assert_eq!(
+            Summary::write(&load_facts(), screen, &window),
+            (b"top - 0\n".to_vec(), 1)
+        );
+        let facts = Facts {
+            group: Some((b"2:\xff~6", true)),
+            ..load_facts()
+        };
+        assert_eq!(
+            Summary::write(&facts, screen, &window),
+            (b"2:\xff~6 -\n".to_vec(), 1)
+        );
+    }
+
+    #[test]
+    fn a_narrow_load_line_does_not_split_a_wide_group_name() {
+        let facts = Facts {
+            group: Some(("1:日".as_bytes(), true)),
+            ..load_facts()
+        };
+        let screen = Screen {
+            columns: 3,
+            rows: 3,
+        };
+        let window = Window::default();
+        assert_eq!(
+            Summary::styled(&facts, screen, &window),
+            (vec![Line::new(Style::Header, "1:")], 1)
+        );
+        assert_eq!(
+            Summary::write(&facts, screen, &window),
+            (b"1:\n".to_vec(), 1)
+        );
+    }
+
+    #[test]
+    fn only_summary_templates_supply_styles() {
+        let facts = Facts {
+            processors: Some(&processors()),
+            ..load_facts()
         };
         let screen = Screen {
             columns: 30,
@@ -1235,6 +1336,7 @@ mod tests {
         let processors = processors();
         let facts = Facts {
             program: b"top",
+            group: None,
             time: None,
             uptime: 60.0,
             users: 1,
