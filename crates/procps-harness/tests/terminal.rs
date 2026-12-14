@@ -215,6 +215,16 @@ fn scripts_are_bounded_and_confined_to_top_and_its_fixture(#[case] from: &str, #
     assert!(SESSION.replace(from, to).parse::<Scenario>().is_err());
 }
 
+#[rstest]
+#[case::too_long(60, false)]
+#[case::fits(80, true)]
+fn criterion_length_depends_on_the_resized_width(#[case] columns: u16, #[case] fits: bool) {
+    let steps = format!(
+        r#"{{ resize = [12, {columns}] }}, {{ filter = "filter" }}, {{ criterion = "COMMAND=aaaaaaaaaaaaaaaaaaaaaaaa" }}, {{ enter = {{ filtered = 1 }} }}"#
+    );
+    assert_eq!(filter_script(&steps).is_ok(), fits);
+}
+
 fn filter_script(steps: &str) -> Result<Scenario, toml::de::Error> {
     SESSION
         .replace("{ resize = [3, 11] }", steps)
