@@ -41,6 +41,9 @@ Use `H` to switch between processes and threads, `V` for a tree and `c` to
 toggle command lines. Press `1` for the combined or per-CPU view, `5` for core
 types, `t` for task and processor statistics and `m` for memory layouts.
 
+Press `L` to locate text in the current window and `&` to find the next
+occurrence. An empty search clears the highlights.
+
 Press `o` and enter `COMMAND=top` to show rows whose visible command contains
 `top`. Press Ctrl-O to list filters or `=` to clear them. Resetting also clears
 any PID or user selection.

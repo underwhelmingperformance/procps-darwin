@@ -175,6 +175,11 @@ Show or hide idle tasks.
 .It Cm =
 Clear the PID selection, user and column filters and task limit.
 Show idle tasks and return to the first row and column.
+.It Cm L , &
+Locate text in the current window or repeat the last search.
+The search matches case, starts after the current row and does not wrap.
+An empty line clears the search.
+Escape cancels without changing the search.
 .It Cm k
 Select a PID and send a signal.
 Press Enter to accept the first displayed PID or the default signal
