@@ -69,7 +69,7 @@ fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
 #[derive(Default)]
 struct Display {
     terminal_log_writes: u64,
-    overlay_visible: bool,
+    repaint_on_refresh: bool,
     lines: Vec<Line>,
     message: usize,
     has_tasks: bool,
@@ -229,7 +229,10 @@ impl<'a> Monitor<'a> {
             self.display.terminal_log_writes = writes;
         }
         let view = self.input.view(self.screen.columns);
-        self.display.overlay_visible = !matches!(view, View::Monitor);
+        self.display.repaint_on_refresh = matches!(
+            view,
+            View::Help { .. } | View::Message { .. } | View::Prompt { .. }
+        );
         if let View::Help { lines } = view {
             let row = lines.len().saturating_sub(1);
             let column = lines.last().map_or(0, |line| line.as_bytes().len());
@@ -311,7 +314,8 @@ impl<'a> Monitor<'a> {
                 self.paint(stdout)?;
             }
             Action::Refresh => {
-                if self.display.overlay_visible {
+                self.redraw = false;
+                if self.display.repaint_on_refresh {
                     self.paint(stdout)?;
                 }
                 if self.processors.is_some() && self.count != 0 {
@@ -405,7 +409,7 @@ impl<'a> Monitor<'a> {
         }
         self.paint(stdout)?;
         self.count += 1;
-        if !self.display.overlay_visible && self.due.is_none() {
+        if !self.display.repaint_on_refresh && self.due.is_none() {
             self.due = Instant::now().checked_add(self.input.delay());
         }
         Ok(self
@@ -750,6 +754,49 @@ mod tests {
             (&expected, 1)
         );
         assert!(monitor.due.is_some_and(|due| due <= Instant::now()));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::quit(b"q")]
+    #[case::escape(b"\x1b")]
+    fn leaving_the_field_editor_waits_for_the_new_columns(
+        #[case] leave: &[u8],
+    ) -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut monitor = Monitor::new(
+            Options::default(),
+            &invocation,
+            &caps,
+            super::ConfigFile::default(),
+        );
+        monitor.count = 1;
+        monitor.processors = Some(1);
+        monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
+        let mut output = Vec::new();
+        let now = Instant::now();
+        for key in [b"f".as_slice(), b"\x1b[H", b"d", b"\x1b[6~", b"s"] {
+            let action = monitor.input.feed(key, now, true, 100);
+            assert!(!monitor.action(action, &mut output)?);
+            monitor.paint(&mut output)?;
+        }
+        let mut expected = Window::default();
+        expected.fields[0].1 = false;
+        expected.sort = Field::MaxFootprint;
+        expected.flags.remove(WindowFlags::SHOW_FOREST);
+        let saved = super::Config::for_save(&monitor.options, monitor.input.delay());
+        assert_eq!(&saved.windows[0].window, &expected);
+        output.clear();
+        let mut action = monitor.input.feed(leave, now, true, 100);
+        if let Some(deadline) = monitor.input.deadline() {
+            action = monitor.input.expire(deadline);
+        }
+        assert!(!monitor.action(action, &mut output)?);
+        assert_eq!(
+            (output, monitor.count, monitor.due.is_some()),
+            (Vec::<u8>::new(), 1, true)
+        );
         Ok(())
     }
 
