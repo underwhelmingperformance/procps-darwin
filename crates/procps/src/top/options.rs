@@ -12,6 +12,7 @@ use darwin_proc::Pid;
 use crate::top::{
     config::Config,
     fields::{Field, default_fields},
+    filters::Filters,
 };
 
 bitflags::bitflags! {
@@ -148,6 +149,7 @@ pub(crate) struct Window {
     /// The fields in their order, and for each field whether the window shows
     /// it (`fieldscur`).
     pub(crate) fields: Vec<(Field, bool)>,
+    pub(super) filters: Filters,
     /// The mode flags (`winflags`).
     pub(crate) flags: WindowFlags,
     /// The field to sort by (`sortindx`).
@@ -171,6 +173,7 @@ impl Default for Window {
     fn default() -> Self {
         Self {
             fields: default_fields(),
+            filters: Filters::default(),
             flags: WindowFlags::DEFAULT,
             sort: Field::Cpu,
             max_tasks: 0,

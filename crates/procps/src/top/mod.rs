@@ -11,6 +11,7 @@ mod entry;
 mod error;
 mod field_editor;
 mod fields;
+mod filters;
 mod frame;
 mod getopt;
 mod input;

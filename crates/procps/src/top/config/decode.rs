@@ -7,11 +7,14 @@
 
 use std::time::Duration;
 
-use super::{Config, DARWIN, Invalid, LINUX_FIELDS, OFFSET, SavedWindow};
+use super::{
+    Config, DARWIN, FILTERS_BEGIN, FILTERS_END, Invalid, LINUX_FIELDS, OFFSET, SavedWindow,
+};
 use crate::{
     c_number::{Base, strtol},
     top::{
         fields::Field,
+        filters::Filters,
         options::{CpuMode, Graph, Scale, WindowFlags},
         parser,
     },
@@ -32,7 +35,11 @@ pub(super) fn config(bytes: &[u8]) -> Result<Config, Invalid> {
     if id == b'D' {
         globals.ok_or(Invalid::File)?;
     }
-    config.trailing = input.trailing().to_vec();
+    let trailing = input.trailing();
+    config.trailing = Input(trailing)
+        .other_filters(&mut config.windows)
+        .unwrap_or(trailing)
+        .to_vec();
     Ok(config)
 }
 
@@ -217,6 +224,56 @@ impl<'a> Input<'a> {
         config.zero_suppress = self.item(b"Zero_suppress=")? == 1;
         config.tics_scaled = bounded(self.item(b"Tics_scaled=")?, 6).unwrap_or(0);
         Some(())
+    }
+
+    /// Like `config_osel`, look only before the inspection entries. Commit
+    /// the block as a whole so a malformed or newer record survives a save
+    /// without also saving a second copy of the filters before it.
+    fn other_filters(mut self, windows: &mut [SavedWindow; 4]) -> Option<&'a [u8]> {
+        self.0 = self.0.trim_ascii_start().strip_prefix(FILTERS_BEGIN)?;
+        let mut filters = <[Filters; 4]>::default();
+        loop {
+            while let Some(rest) = self.0.strip_prefix(b"\n") {
+                self.0 = rest;
+            }
+            if let Some(rest) = self.0.strip_prefix(FILTERS_END) {
+                for (saved, entries) in windows.iter_mut().zip(filters) {
+                    saved.window.filters = entries;
+                }
+                return Some(rest);
+            }
+            let mut header = self.line()?;
+            header.label(b"window #")?;
+            let window_filters = filters.get_mut(usize::try_from(header.number()?).ok()?)?;
+            let count = usize::try_from(header.item(b"osel_tot=")?).ok()?;
+            if !header.0.trim_ascii().is_empty() {
+                return None;
+            }
+            for _ in 0..count {
+                self.line()?.filter(window_filters)?;
+            }
+        }
+    }
+
+    fn filter(mut self, filters: &mut Filters) -> Option<()> {
+        self.label(b"type=")?;
+        let case_sensitive = match u8::try_from(self.number()?).ok()? {
+            b'o' => false,
+            b'O' => true,
+            _ => return None,
+        };
+        self.0 = self.0.strip_prefix(b",")?;
+        self.label(b"filter=")?;
+        filters.append(case_sensitive, self.0).ok()?;
+        // Preserve the block verbatim if osel_add skipped or truncated a value.
+        (filters.entries().last()?.1 == self.0).then_some(())
+    }
+
+    fn line(&mut self) -> Option<Self> {
+        let newline = self.0.iter().position(|&b| b == b'\n')?;
+        let line = &self.0[..newline];
+        self.0 = &self.0[newline + 1..];
+        Some(Self(line))
     }
 
     /// Consume only the record's line ending, not any blank lines that

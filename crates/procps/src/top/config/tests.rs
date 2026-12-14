@@ -10,6 +10,7 @@ use rstest::rstest;
 use super::{Config, Invalid};
 use crate::top::{
     fields::Field,
+    filters::Filters,
     options::{CpuMode, Graph, Options, Scale, Window, WindowFlags},
     parser,
 };
@@ -120,6 +121,119 @@ fn linux(id: u8) -> Vec<u8> {
         file.push(b'\n');
     }
     file
+}
+
+const INSPECTIONS: &[u8] = b"\npipe\tTrace\tcommand %d\nfile\tA\t/path\xff\0";
+
+#[test]
+fn config_osel_imports_all_windows_and_write_rcfile_saves_in_list_order() -> Result<(), Invalid> {
+    let mut file = linux(b'o');
+    file.extend_from_slice(
+        b"Fixed_widest=0, Summ_mscale=2, Task_mscale=1, Zero_suppress=0, Tics_scaled=0\n",
+    );
+    let section = b"\nbegin: saved other filter data -------------------\n\
+        window #0, osel_tot=1\n\ttype=111,\tfilter=PID>1\n\
+        window #1, osel_tot=1\n\ttype=79,\tfilter=USER=Alice\n\
+        window #2, osel_tot=2\n\ttype=111,\tfilter=!COMMAND=a b=\xff \n\ttype=79,\tfilter=S=S\n\
+        window #3, osel_tot=1\n\ttype=79,\tfilter=PID>1\n\
+        end  : saved other filter data -------------------\n";
+    file.extend_from_slice(section);
+    file.extend_from_slice(INSPECTIONS);
+    let config = Config::decode(&file)?;
+    assert_eq!(config.trailing, INSPECTIONS);
+    assert_eq!(
+        config
+            .windows
+            .each_ref()
+            .map(|saved| saved.window.filters.entries().collect::<Vec<_>>()),
+        [
+            vec![(false, b"PID>1".as_slice())],
+            vec![(true, b"USER=Alice".as_slice())],
+            vec![
+                (false, b"!COMMAND=a b=\xff ".as_slice()),
+                (true, b"S=S".as_slice())
+            ],
+            vec![(true, b"PID>1".as_slice())],
+        ]
+    );
+    let bytes = config.encode();
+    assert_eq!(
+        &bytes[bytes.len() - section.len() - INSPECTIONS.len()..],
+        [section.as_slice(), INSPECTIONS].concat()
+    );
+    assert_eq!(Config::decode(&bytes)?, config);
+
+    let mut options = Options::from(config.clone());
+    options
+        .window
+        .filters
+        .add(true, b"ARCH=arm64")
+        .expect("Darwin filter");
+    let saved = Config::for_save(&options, options.delay).encode();
+    let mut expected = config;
+    expected.windows[2].window.clone_from(&options.window);
+    assert_eq!(Config::decode(&saved)?, expected);
+    Ok(())
+}
+
+#[test]
+fn write_rcfile_removes_the_last_filter_block_but_keeps_inspections() -> Result<(), Invalid> {
+    let mut file = linux(b'o');
+    file.extend_from_slice(
+        b"\nbegin: saved other filter data -------------------\n\
+        window #2, osel_tot=1\n\ttype=111,\tfilter=COMMAND=x\n\
+        end  : saved other filter data -------------------\n",
+    );
+    file.extend_from_slice(INSPECTIONS);
+    let mut options = Options::from(Config::decode(&file)?);
+    assert_eq!(options.window.filters.entries().len(), 1);
+    options.window.filters = Filters::default();
+    let mut expected = Config::decode(&linux(b'o'))?;
+    expected.trailing = INSPECTIONS.to_vec();
+    assert_eq!(
+        Config::for_save(&options, options.delay).encode(),
+        expected.encode()
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case(b"window #4, osel_tot=0\n")]
+#[case(b"window #1, osel_tot=-1\n")]
+#[case(b"window #2, osel_tot=2\n\ttype=79,\tfilter=S=S\n")]
+#[case(b"window #2, osel_tot=1\n\ttype=79,\tfilter=UNKNOWN=x\n")]
+#[case(b"window #2, osel_tot=1\n\ttype=999,\tfilter=PID=2\n")]
+#[case(b"window #0, osel_tot=1\n\ttype=79,\tfilter=PID=1\n")]
+#[case(b"window #2, osel_tot=1\n\ttype=111,\tfilter=COMMAND=x\0y\n")]
+#[case(b"window #2, osel_tot=1\n\ttype=111,\tfilter=\n")]
+#[case(b"future record\xff\n")]
+fn config_osel_preserves_an_unrecognised_block_as_opaque_bytes(
+    #[case] record: &[u8],
+) -> Result<(), Invalid> {
+    let mut file = linux(b'o');
+    let mut expected = Config::decode(&file)?;
+    expected.trailing.extend_from_slice(
+        b"\nbegin: saved other filter data -------------------\n\
+        window #0, osel_tot=1\n\ttype=111,\tfilter=PID=1\n",
+    );
+    expected.trailing.extend_from_slice(record);
+    expected
+        .trailing
+        .extend_from_slice(b"end  : saved other filter data -------------------\n");
+    expected.trailing.extend_from_slice(INSPECTIONS);
+    file.extend_from_slice(&expected.trailing);
+    let mut imported = Config::decode(&file)?;
+    assert_eq!(imported, expected);
+    assert_eq!(Config::decode(&imported.encode())?, expected);
+    imported.windows[2]
+        .window
+        .filters
+        .add(false, b"COMMAND=job")
+        .expect("new filter");
+    let saved = imported.encode();
+    assert!(saved.ends_with(&expected.trailing));
+    assert_eq!(Config::decode(&saved)?, imported);
+    Ok(())
 }
 
 #[rstest]

@@ -194,7 +194,7 @@ fn add_pids(pids: &mut Vec<Pid>, argument: &[u8], myself: i32) -> Result<(), Usa
 /// The user that `argument` selects, as procps-ng's `user_certify` reads
 /// it: a user ID in C's notation for `strtoul` with base 0, or a user name,
 /// after an optional `!` that excludes the user.
-fn user_filter(
+pub(super) fn user_filter(
     argument: &[u8],
     matching: UserMatch,
     system: &dyn System,

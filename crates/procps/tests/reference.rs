@@ -150,14 +150,19 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  Arrows       Scroll rows and columns",
         "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
         "  C            Toggle scroll coordinates",
+        "  o,O          Filter by column, ignoring or matching case",
+        "  Ctrl-O       List column filters",
+        "  u,U          Filter by effective user or any user",
+        "  i            Toggle idle tasks",
+        "  =            Reset task selection and filters",
         "  W            Write configuration",
         "  q            Quit",
     ]
     .map(|line| format!("|{line:80}|\n"))
     .concat();
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 16,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(9)
+        "{before}help 80x26 cursor 21,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(4)
     );
     Ok(Difference { linux, darwin })
 }

@@ -13,12 +13,15 @@ use std::{io::Write, time::Duration};
 
 use crate::top::{
     fields::Field,
+    filters::Filters,
     options::{CpuMode, Graph, Options, Scale, Window, WindowFlags},
 };
 
 const DARWIN: &[u8] = b"top's Config File (Darwin v1)";
 const LINUX_FIELDS: usize = Field::Architecture as usize;
 const OFFSET: u8 = b'%';
+const FILTERS_BEGIN: &[u8] = b"begin: saved other filter data -------------------\n";
+const FILTERS_END: &[u8] = b"end  : saved other filter data -------------------\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(super) enum Invalid {
@@ -42,7 +45,7 @@ pub(super) struct Config {
     pub(super) fixed_widest: i32,
     pub(super) zero_suppress: bool,
     pub(super) tics_scaled: u8,
-    /// Other filters and inspection entries, including their separators.
+    /// Inspection entries and unrecognised records, including their separators.
     pub(super) trailing: Vec<u8>,
 }
 
@@ -78,6 +81,7 @@ fn alternate(sort: Field, first: &[(Field, bool)]) -> Window {
         .map(|field| (field, false));
     Window {
         fields: first.iter().copied().chain(rest).collect(),
+        filters: Filters::default(),
         flags: WindowFlags::DEFAULT - WindowFlags::SHOW_FOREST,
         sort,
         max_tasks: 0,
@@ -242,7 +246,33 @@ impl Config {
             self.tics_scaled
         )
         .expect("write to Vec");
+        self.write_filters(&mut bytes);
         bytes.extend_from_slice(&self.trailing);
         bytes
+    }
+
+    fn write_filters(&self, bytes: &mut Vec<u8>) {
+        let mut begun = false;
+        for (index, saved) in self.windows.iter().enumerate() {
+            let entries = saved.window.filters.entries();
+            if entries.len() == 0 {
+                continue;
+            }
+            if !begun {
+                bytes.push(b'\n');
+                bytes.extend_from_slice(FILTERS_BEGIN);
+                begun = true;
+            }
+            writeln!(bytes, "window #{index}, osel_tot={}", entries.len()).expect("write to Vec");
+            for (case_sensitive, raw) in entries {
+                let key = if case_sensitive { b'O' } else { b'o' };
+                write!(bytes, "\ttype={key},\tfilter=").expect("write to Vec");
+                bytes.extend_from_slice(raw);
+                bytes.push(b'\n');
+            }
+        }
+        if begun {
+            bytes.extend_from_slice(FILTERS_END);
+        }
     }
 }
