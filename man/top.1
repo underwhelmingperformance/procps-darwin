@@ -63,6 +63,26 @@ or Escape to return.
 .It Cm d , s
 Edit the delay in seconds, unless secure mode is active.
 Press Enter to accept the value or Escape to cancel.
+.It Cm A
+Switch between one window and alternate display mode.
+The current group controls the summary even if its task area is hidden.
+.It Cm g
+Choose a group by pressing a number from 1 to 4.
+.It Cm a , w
+Cycle forward or backward through the four groups in alternate mode.
+These keys also switch groups in the field and colour editors and in
+window help.
+Press
+.Cm h
+then
+.Cm H
+for window help.
+.It Cm \- , _
+In alternate mode, toggle the current task area or invert the visibility
+of all four task areas.
+.It Cm +
+In alternate mode, reset all groups and show all task areas.
+This also clears PID selection.
 .It Cm f
 Manage fields.
 Use Up and Down to move between fields.
@@ -406,8 +426,8 @@ through
 .Sq o ,
 as well as Darwin v1.
 The limit is 1 MiB.
-Only the selected window is displayed.
-The other windows, filters and inspection entries are preserved.
+Both modes honour the saved window layout, sort keys and column filters.
+Inspection entries are preserved.
 .Sh EXIT STATUS
 Exit 0 after successful reporting or an information request.
 Errors give status 1.

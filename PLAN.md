@@ -1827,9 +1827,12 @@ Submitting a user or resetting the window with `=` clears PID selection.
 (`5`), as task 6.2 describes. Match the five-way `m` cycle, including the choice
 to hide the swap line but keep the memory line.
 
-#### 8.6 Alternate windows
+#### 8.6 Alternate windows (done)
 
-`A`, `g`, `a` and `w`.
+Switch display mode with `A`, select a group with `g` or cycle with `a` and `w`.
+Toggle visibility with `-` and `_`. Use `=` and `+` to reset one group or all
+four. The field and colour editors and window help also switch groups. Both
+modes share one snapshot across the visible task areas.
 
 #### 8.7 Signals and renicing
 

@@ -7,8 +7,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 # Compatibility with procps-ng 4.0.8
 
 The first release targets `ps`, `pgrep`, `pkill` and batch `top` (`-b`) on arm64
-macOS 27. The development build also supports one interactive window. The first
-release remains independently testable without interactive mode. See the
+macOS 27. The development build also supports four interactive windows. The
+first release remains independently testable without interactive mode. See the
 [roadmap](../PLAN.md) for outstanding work, [mappings](mappings.md) for Darwin
 values and [the helper](helper.md) for access to other users' data.
 
@@ -219,9 +219,8 @@ missing intervals. See the [Darwin sampling rules](mappings.md#fields-of-top).
 Compare the visible cells, styles, colours and cursor state. Terminal control
 sequences can differ. Help lists only working commands, so it is shorter than
 the Linux page. The comparison keeps the title, settings and return prompt, and
-checks the shorter list and cursor position separately. The colour editor omits
-the window-switching instructions until alternate windows are available. Only
-the footer and its cursor column differ from the Linux preview.
+checks the shorter list and cursor position separately. The complete colour
+editor preview now matches Linux, including the window-switching instructions.
 
 ### `top` configuration
 
@@ -234,13 +233,12 @@ neither file opens, try `/etc/topdefaultrc`. The first file that opens must
 parse, even with `-A` or `-V`. The separate secure-mode policy in `/etc/toprc`
 takes precedence over a personal delay.
 
-Import Linux versions `a` and `f` through `o`. The monitor displays the selected
-window and preserves the other three. Both modes apply saved column filters to
-visible cells. A hidden field or a column outside the current view does not
-restrict the rows. Malformed filter blocks and inspection records are preserved
-without applying filters from those blocks or running commands. The monitor
-preserves the alternate-screen setting for a later milestone. Automatic widening
-(`Fixed_widest=-1`) uses the initial widths.
+Import Linux versions `a` and `f` through `o`. Both modes honour the saved
+display mode, current group and visibility of each task window. Both apply saved
+column filters to visible cells. A hidden field or a column outside the current
+view does not restrict the rows. Malformed filter blocks and inspection records
+are preserved without applying filters from those blocks or running commands.
+Automatic widening (`Fixed_widest=-1`) uses the initial widths.
 
 `W` replaces the personal file with a private file in the same directory. It
 does not prompt or create a backup. Files are limited to 1 MiB. A failed save
@@ -252,10 +250,10 @@ systems.
 
 ## Keeping the reference independent
 
-Eight scenarios need paired outcomes: the five `ps` cases above for repeated
-thread groups, sorting and signal names, `top/interactive-help`,
-`top/interactive-colour` and `pkill/signal-option-before-signal-value`. Compare
-`pkill/echo-without-pattern` directly with its Linux golden.
+Seven scenarios need paired outcomes: the five `ps` cases above for repeated
+thread groups, sorting and signal names, `top/interactive-help` and
+`pkill/signal-option-before-signal-value`. Compare `pkill/echo-without-pattern`
+directly with its Linux golden.
 
 Keep the complete Linux outcome. For each approved scenario difference check
 both the upstream and local standard output, standard error, status and fixture

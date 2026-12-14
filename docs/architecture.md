@@ -87,6 +87,12 @@ notifications and one for the snapshot worker. Signal handlers record pending
 events. The main thread restores stdin before stopping the process and reapplies
 the display settings on continuation.
 
+Each frame requests the union of the visible windows' columns and sort keys. The
+sampler advances once, before any window filters or sorts rows. The current
+group controls the summary. Each visible group has its own palette and scroll
+position. The next group can use any rows left over when a filter or task limit
+reduces the height of the previous group.
+
 When stdout is a full pipe, the loop polls for space and defers worker replies
 until the pending update drains. It still handles keys and signals. Each write
 takes at most `PIPE_BUF` bytes after a readiness check. A second writer may take
