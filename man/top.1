@@ -175,6 +175,14 @@ Show or hide idle tasks.
 .It Cm =
 Clear the PID selection, user and column filters and task limit.
 Show idle tasks and return to the first row and column.
+.It Cm k
+Select a PID and send a signal.
+Press Enter to accept the first displayed PID or the default signal
+.Pq Dv SIGTERM .
+Signal zero cancels.
+.It Cm r
+Select a PID and set its nice value.
+An empty nice value cancels.
 .It Cm W
 Save the current settings and column filters in Darwin format.
 Replace the personal configuration file atomically without prompting or
@@ -188,7 +196,14 @@ The monitor adapts to changes in terminal size.
 Help and redraws do not count towards
 .Fl n .
 Choosing a sort field or reversing the order leaves forest view.
-Process actions are not yet available.
+The
+.Cm k
+and
+.Cm r
+commands require process mode and a positive PID from the current sample.
+Escape or a terminal resize cancels the prompt.
+The monitor checks the start time again before acting as the invoking user.
+The helper never sends signals or changes priorities.
 .Sh OPTIONS
 .Ss Sampling
 .Bl -tag -width Ds
@@ -202,9 +217,11 @@ Wait between frames, by default 1.5 seconds.
 Zero and fractional seconds are allowed.
 Collecting and printing the next frame takes additional time.
 .It Fl s , Fl Fl secure-mode
-Disallow delay changes, including
-.Fl d
-and the interactive delay commands, even for root.
+Disallow delay changes and the interactive commands
+.Cm k
+and
+.Cm r ,
+even for root.
 This does not change access to process data.
 .It Fl A , Fl Fl apply-defaults
 Request built-in settings.

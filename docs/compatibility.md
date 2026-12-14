@@ -222,6 +222,20 @@ the Linux page. The comparison keeps the title, settings and return prompt, and
 checks the shorter list and cursor position separately. The complete colour
 editor preview now matches Linux, including the window-switching instructions.
 
+### `top` process actions
+
+`k` sends a signal and `r` changes a process's nice value. The first displayed
+process supplies the default PID. Accept only positive decimal PIDs from the
+current sample with a known start time. Darwin thread IDs do not identify
+processes, so switch to process mode with `H` before using either command.
+Secure mode disables both commands, even for root.
+
+Signal numbers follow Darwin. The default signal is TERM. Signal zero, a blank
+nice value, Escape or a resize cancels the action. The monitor compares the
+sampled PID and full start time with a fresh local read just before acting.
+Darwin cannot combine the check and the action atomically. The process can still
+exit and its PID can be reused between the two calls.
+
 ### `top` configuration
 
 Both batch and interactive mode read the settings for the invocation basename.

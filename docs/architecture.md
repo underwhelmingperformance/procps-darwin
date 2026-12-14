@@ -115,8 +115,9 @@ creates the Unix stream socket that the plist's `Sockets` entry specifies, at
 the daemon exits a set time after it starts or after its last connection closes,
 whichever is later, but not while a snapshot is running.
 
-- The daemon only reads. It never sends signals: `pkill` calls `kill(2)` as the
-  invoking user, so the kernel's permission checks still apply.
+- The daemon only reads. `pkill` and `top` send signals as the invoking user.
+  `top` also calls `setpriority(2)` locally. The kernel checks the caller's
+  permissions for both operations.
 - It identifies each client with `getpeereid` on the connection.
 - Before it connects, the client checks that the socket's path is a socket that
   root owns and that has no other links. After it connects, it also checks that
