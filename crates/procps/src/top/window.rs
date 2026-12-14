@@ -244,7 +244,7 @@ pub(crate) struct Scroll {
     scan: i64,
     tasks: i64,
     lines: i64,
-    /// Index among enabled fields, not just those that fit (`begpflg`).
+    /// Index among all enabled fields, including those off screen (`begpflg`).
     field: usize,
     fields: usize,
     /// Leftmost field of the suffix that fits (`endpflg`).

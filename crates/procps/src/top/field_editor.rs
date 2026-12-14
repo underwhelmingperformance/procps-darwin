@@ -49,7 +49,7 @@ impl FieldEditor {
         }
     }
 
-    /// Whether `fields_utility` changed the window, not just the focus.
+    /// Returns true if the key changed a window setting.
     pub(super) fn apply(&mut self, key: EditKey, window: &mut Window) -> bool {
         let previous = self.focus;
         match key {
