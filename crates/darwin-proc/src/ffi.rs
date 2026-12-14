@@ -230,6 +230,54 @@ pub struct MachTimebaseInfo {
 /// declare for Darwin.
 pub const LC_GLOBAL_LOCALE: libc::locale_t = std::ptr::without_provenance_mut(usize::MAX);
 
+// <IOKit/IOKitLib.h>. Registry entries and iterators are both io_object_t,
+// a mach_port_t in user space.
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    pub fn IORegistryEntryFromPath(
+        port: libc::mach_port_t,
+        path: *const c_char,
+    ) -> libc::mach_port_t;
+    pub fn IORegistryEntryGetChildIterator(
+        entry: libc::mach_port_t,
+        plane: *const c_char,
+        iterator: *mut libc::mach_port_t,
+    ) -> libc::kern_return_t;
+    pub fn IOIteratorNext(iterator: libc::mach_port_t) -> libc::mach_port_t;
+    pub fn IOIteratorIsValid(iterator: libc::mach_port_t) -> libc::boolean_t;
+    pub fn IOObjectRelease(object: libc::mach_port_t) -> libc::kern_return_t;
+    pub fn IORegistryEntryCreateCFProperty(
+        entry: libc::mach_port_t,
+        key: *const libc::c_void,
+        allocator: *const libc::c_void,
+        options: u32,
+    ) -> *const libc::c_void;
+}
+
+// <CoreFoundation/CFString.h> and <CoreFoundation/CFNumber.h>.
+pub const K_CF_STRING_ENCODING_ASCII: u32 = 0x0600;
+pub const K_CF_NUMBER_SINT64_TYPE: libc::c_long = 4;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    pub fn CFStringCreateWithCString(
+        allocator: *const libc::c_void,
+        string: *const c_char,
+        encoding: u32,
+    ) -> *const libc::c_void;
+    pub fn CFRelease(object: *const libc::c_void);
+    pub fn CFGetTypeID(object: *const libc::c_void) -> libc::c_ulong;
+    pub fn CFNumberGetTypeID() -> libc::c_ulong;
+    pub fn CFNumberGetValue(
+        number: *const libc::c_void,
+        kind: libc::c_long,
+        value: *mut libc::c_void,
+    ) -> u8;
+    pub fn CFDataGetTypeID() -> libc::c_ulong;
+    pub fn CFDataGetLength(data: *const libc::c_void) -> libc::c_long;
+    pub fn CFDataGetBytePtr(data: *const libc::c_void) -> *const u8;
+}
+
 // The functions of `<iconv.h>`, in `libiconv`. The `libc` crate declares these
 // functions too, but deprecates those declarations.
 #[link(name = "iconv")]
