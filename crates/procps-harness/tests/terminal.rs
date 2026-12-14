@@ -215,6 +215,43 @@ fn scripts_are_bounded_and_confined_to_top_and_its_fixture(#[case] from: &str, #
     assert!(SESSION.replace(from, to).parse::<Scenario>().is_err());
 }
 
+fn filter_script(steps: &str) -> Result<Scenario, toml::de::Error> {
+    SESSION
+        .replace("{ resize = [3, 11] }", steps)
+        .replace("columns = 12", "columns = 80")
+        .replace("enter = \"exit\"", "quit = \"exit\"")
+        .parse()
+}
+
+#[rstest]
+#[case::reset_clears_pid_selection(r#"{ reset = "monitor" }"#)]
+#[case::user_submission_clears_pid_selection(
+    r#"{ effective-user = "user" }, { enter = "monitor" }"#
+)]
+#[case::no_criterion_at_user_prompt(
+    r#"{ any-user = "user" }, { criterion = "root" }, { enter = { filtered = 0 } }"#
+)]
+#[case::no_injected_keys(
+    r#"{ filter = "filter" }, { criterion = "COMMAND=a\r=" }, { enter = { filtered = 0 } }"#
+)]
+#[case::impossible_task_count(
+    r#"{ filter = "filter" }, { criterion = "COMMAND=a" }, { enter = { filtered = 2 } }"#
+)]
+fn filter_scripts_reject_unsafe_or_invalid_input(#[case] steps: &str) {
+    assert!(filter_script(steps).is_err());
+}
+
+#[rstest]
+#[case::user_prompts(r#"{ effective-user = "user" }, { escape = "monitor" }, { any-user = "user" }, { escape = "monitor" }"#)]
+#[case::idle(r#"{ idle = { filtered = 0 } }, { idle = "monitor" }"#)]
+#[case::other_filters(r#"{ filter = "filter" }, { criterion = "COMMAND=ALPHA" }, { enter = { filtered = 1 } }, { filter-case = "filter" }, { criterion = "!COMMAND=alpha" }, { enter = { filtered = 0 } }, { show-filters = "filters" }, { enter = { filtered = 0 } }"#)]
+fn filter_scripts_keep_the_original_pid_selection(
+    #[case] steps: &str,
+) -> Result<(), toml::de::Error> {
+    filter_script(steps)?;
+    Ok(())
+}
+
 #[test]
 fn a_resize_can_change_one_dimension_or_restore_the_initial_size() -> Result<(), toml::de::Error> {
     SESSION

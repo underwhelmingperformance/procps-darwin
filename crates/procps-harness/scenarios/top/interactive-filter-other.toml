@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "o ignores case, O excludes a case-sensitive match and Ctrl-O lists both filters"
+command = ["top", "-1", "-c", "-d", "60", "-o", "PID", "-p", "{one},{two},{three}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-beta"
+
+[[fixture]]
+name = "two"
+comm = "harness-ALPHA2"
+
+[[fixture]]
+name = "three"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { filter = "filter" },
+  { criterion = "COMMAND=Alpha" },
+  { enter = { filtered = 2 } },
+  { filter-case = "filter" },
+  { criterion = "!COMMAND=ALPHA" },
+  { enter = { filtered = 1 } },
+  { show-filters = "filters" },
+  { enter = { filtered = 1 } },
+  { quit = "exit" },
+]
