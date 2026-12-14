@@ -3,16 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Safe access to the process, thread, memory and system statistics that
-//! Darwin exposes through `libproc`, `sysctl` and the Mach host interfaces.
+//! Darwin exposes through `libproc`, `sysctl`, `IOKit` and the Mach host
+//! interfaces.
 
 #![expect(
     unsafe_code,
-    reason = "this crate wraps the libproc, sysctl and Mach calls that the tools need"
+    reason = "this crate wraps the libproc, sysctl, IOKit and Mach calls that the tools need"
 )]
 
 mod arguments;
 mod calendar;
 mod catch;
+mod cluster;
 mod current_thread;
 mod error;
 mod ffi;
@@ -42,6 +44,7 @@ mod user;
 pub use arguments::{Arguments, MalformedArguments};
 pub use calendar::CalendarTime;
 pub use catch::{SignalResponse, catch_signals, ignore_signal, unblock_signal};
+pub use cluster::ClusterType;
 pub use current_thread::current_thread_id;
 pub use error::{Call, Error};
 pub use info::{AccountingFlags, Credentials, ProcessFlags, ProcessInfo, Status, Terminal};
