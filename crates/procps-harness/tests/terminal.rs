@@ -229,6 +229,53 @@ fn scripts_are_bounded_and_confined_to_top_and_its_fixture(#[case] from: &str, #
     assert!(SESSION.replace(from, to).parse::<Scenario>().is_err());
 }
 
+const SECURE: &str = r#"
+description = "secure mode refusal"
+command = ["top", "-1", "-c", "-s", "-n", "2", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[terminal]
+rows = 12
+columns = 80
+steps = [{ secure-refusal = "k" }]
+"#;
+
+#[rstest]
+#[case("k")]
+#[case("r")]
+#[case("d")]
+#[case("s")]
+fn a_secure_refusal_is_the_only_input(#[case] key: &str) -> Result<(), toml::de::Error> {
+    let script = SECURE.replace(r#""k""#, &format!(r#""{key}""#));
+    script.parse::<Scenario>()?;
+    assert!(script.replace(r#""-s", "#, "").parse::<Scenario>().is_err());
+    assert!(monitor_script(&format!(r#"{{ secure-refusal = "{key}" }}"#)).is_err());
+    Ok(())
+}
+
+#[rstest]
+#[case::missing_selection(r#", "-p", "{one}""#, "")]
+#[case::session_leader("{one}", "{session}")]
+#[case::literal_pid("{one}", "12345")]
+#[case::mixed_selection("{one}", "{one},0")]
+#[case::extra_selection(r#""-s""#, r#""-s", "-p", "12345""#)]
+#[case::option_value(r#""-s""#, r#""-o", "-s""#)]
+#[case::end_of_options(r#""-s""#, r#""--", "-s""#)]
+#[case::no_iteration_limit(r#""-n", "2", "#, "")]
+#[case::other_key(r#""k""#, r#""=""#)]
+#[case::control_key(r#""k""#, r#""\r""#)]
+#[case::enter(r#""k""#, r#""k" }, { enter = "exit""#)]
+#[case::number(r#""k""#, r#""r" }, { seconds = 1 }, { enter = "exit""#)]
+#[case::preceding_input("{ secure-refusal", r#"{ space = "monitor" }, { secure-refusal"#)]
+fn secure_refusals_reject_unconfined_scripts(#[case] from: &str, #[case] to: &str) {
+    let script = SECURE.replace(from, to);
+    assert_ne!(script, SECURE);
+    assert!(script.parse::<Scenario>().is_err());
+}
+
 #[rstest]
 #[case::too_long(60, false)]
 #[case::fits(80, true)]
