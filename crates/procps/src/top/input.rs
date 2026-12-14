@@ -358,12 +358,7 @@ impl Input {
                 editor,
                 purpose,
                 label,
-            } => editor.view(
-                label,
-                matches!(purpose, Purpose::Delay),
-                columns,
-                self.overwrite,
-            ),
+            } => editor.view(label, *purpose, columns, self.overwrite),
         }
     }
 
@@ -620,11 +615,19 @@ impl Input {
                     label,
                 } => {
                     if key == Key::Enter {
+                        if matches!(purpose, Purpose::Process(_)) && editor.truncated {
+                            return self.message("Process input too long", now);
+                        }
                         let line = std::mem::take(&mut editor.text);
                         let target = *purpose;
                         return self.submit(target, line, now);
                     }
                     let available = room.get_or_insert_with(|| {
+                        // A truncated PID can select another process. Scroll
+                        // the input independently of the width of the prompt.
+                        if matches!(purpose, Purpose::Process(_)) {
+                            return usize::MAX;
+                        }
                         columns.saturating_sub(cells(&prompt(label, columns)))
                     });
                     editor.edit(key, &self.history, &mut self.overwrite, *available);
@@ -877,18 +880,24 @@ struct Editor {
     text: String,
     position: usize,
     recalled: usize,
+    truncated: bool,
 }
 
 impl Editor {
-    fn view(&self, title: &str, delay: bool, columns: usize, overwrite: bool) -> View {
+    fn view(&self, title: &str, purpose: Purpose, columns: usize, overwrite: bool) -> View {
         // A line recalled from a wider window may need the label's space.
         const SHORT_LABEL: &str = "Delay: ";
-        let mut label = prompt(title, columns);
+        let mut label = match purpose {
+            Purpose::Process(target) if title.len() + 12 > columns => {
+                prompt(&target.short_label(), columns)
+            }
+            _ => prompt(title, columns),
+        };
         let mut text = self.text.as_str();
         let length = cells(text);
         if cells(&label) + length >= columns {
             label.clear();
-            if delay && SHORT_LABEL.len() + length < columns {
+            if matches!(purpose, Purpose::Delay) && SHORT_LABEL.len() + length < columns {
                 label.push_str(SHORT_LABEL);
             }
         }
@@ -955,6 +964,7 @@ impl Editor {
                 self.text.insert(self.position, c);
                 self.position += c.len_utf8();
             }
+            Key::Character(_) => self.truncated = true,
             _ => {}
         }
     }
@@ -968,7 +978,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
-    use super::{Action, Input, Key, View};
+    use super::{Action, Input, Key, Operation, ProcessPrompt, View};
     use crate::{
         program::PROCPS_NG_VERSION,
         top::options::{Options, WindowFlags},
@@ -994,6 +1004,59 @@ mod tests {
         let mut input = Input::new(&Options::default());
         assert_eq!(input.feed(keys, Instant::now(), true, 80), action);
         assert_eq!(input.view(80), View::Monitor);
+    }
+
+    #[rstest]
+    #[case::signal_pid(Operation::Signal, false, "43")]
+    #[case::renice_pid(Operation::Renice, false, "12346")]
+    #[case::signal_name(Operation::Signal, true, "KILL")]
+    #[case::renice_value(Operation::Renice, true, "-10")]
+    fn narrow_process_prompts_submit_the_whole_input(
+        #[case] operation: Operation,
+        #[case] value: bool,
+        #[case] text: &str,
+    ) {
+        let mut input = Input::new(&Options::default());
+        let mut info = procps_core::testing::process(12345, "sample").info;
+        info.start_time += Duration::from_secs(1);
+        let prompt = if value {
+            let target = crate::top::process_action::Target::new(&info).expect("sampled PID");
+            ProcessPrompt::Value(operation, target)
+        } else {
+            ProcessPrompt::Choose(operation, info.pid)
+        };
+        input.open_process(prompt);
+        let now = Instant::now();
+        assert_eq!(input.feed(text.as_bytes(), now, true, 40), Action::Redraw);
+        let View::Prompt {
+            text: displayed,
+            cursor,
+            ..
+        } = input.view(40)
+        else {
+            panic!("expected a process prompt");
+        };
+        assert_eq!(displayed, text);
+        assert!(cursor < 40);
+        assert_eq!(
+            input.feed(b"\r", now, true, 40),
+            Action::SubmitProcess(prompt, text.to_owned())
+        );
+    }
+
+    #[test]
+    fn overlong_process_input_never_submits_a_valid_prefix() {
+        let mut input = Input::new(&Options::default());
+        input.open_process(ProcessPrompt::Choose(
+            Operation::Signal,
+            darwin_proc::Pid::from(42),
+        ));
+        let bytes = format!("{}43\r", "0".repeat(250));
+        assert_eq!(
+            input.feed(bytes.as_bytes(), Instant::now(), true, 40),
+            Action::Redraw
+        );
+        assert_matches!(input.view(40), View::Message { .. });
     }
 
     #[test]
