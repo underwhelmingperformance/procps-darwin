@@ -33,9 +33,9 @@ To try the interactive monitor, run `nix run .#top -- -1` in a terminal. Press
 Enter or Space to refresh, `d` or `s` to edit the delay, and `h` or `?` for
 help. Press `f` to edit fields. Use Up and Down to choose a field, Space to show
 or hide it and `s` to sort by it. Press `q` to return to the monitor. Use the
-arrow keys to scroll, `R` to reverse the sort order and `q` to quit. Process
-actions are a [later milestone][interactive]. The first release still targets
-batch mode.
+arrow keys to scroll, `R` to reverse the sort order and `q` to quit. Outside
+secure mode, `k` and `r` [signal or renice a process][actions]. The first
+release still targets batch mode.
 
 Use `H` to switch between processes and threads, `V` for a tree and `c` to
 toggle command lines. Press `1` for the combined or per-CPU view, `5` for core
@@ -54,7 +54,7 @@ a Darwin file** without prompting or keeping a backup. Linux `top` cannot read
 that file. See [configuration paths and formats][settings].
 
 [settings]: docs/compatibility.md#top-configuration
-[interactive]: PLAN.md#phase-8-interactive-top
+[actions]: docs/compatibility.md#top-process-actions
 
 ![ps-ng listing three controlled processes in descending thread-count order][recording]
 

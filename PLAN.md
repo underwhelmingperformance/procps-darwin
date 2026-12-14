@@ -1834,9 +1834,11 @@ Toggle visibility with `-` and `_`. Use `=` and `+` to reset one group or all
 four. The field and colour editors and window help also switch groups. Both
 modes share one snapshot across the visible task areas.
 
-#### 8.7 Signals and renicing
+#### 8.7 Signals and renicing (done)
 
-`k` and `r`.
+`k` and `r` act locally on positive process IDs from the current sample. Recheck
+the full start time just before acting. Neither command is available in secure
+mode or thread mode.
 
 #### 8.8 Locate and inspect
 
