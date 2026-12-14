@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "f selects PID for sorting and adds PPID beside it"
+command = ["top", "-1", "-c", "-d", "60", "-o", "COMMAND", "-p", "{one},{two},{three}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-beta"
+
+[[fixture]]
+name = "two"
+comm = "harness-gamma"
+
+[[fixture]]
+name = "three"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 20
+columns = 96
+steps = [
+  { fields = "fields" },
+  { home = "fields" },
+  { sort = "fields" },
+  { down = "fields" },
+  { space = "fields" },
+  { quit = "monitor" },
+  { quit = "exit" },
+]

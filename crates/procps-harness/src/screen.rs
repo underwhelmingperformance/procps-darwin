@@ -93,6 +93,7 @@ pub(crate) fn record(screen: &Screen, label: &str, mask: &Mask, output: &mut Str
     )
     .expect("writing a string");
     let mut ranges = Vec::new();
+    let mut scrolled_task = None;
     for row in 0..rows.get() {
         let mut text = String::new();
         let mut styles = Vec::new();
@@ -105,7 +106,18 @@ pub(crate) fn record(screen: &Screen, label: &str, mask: &Mask, output: &mut Str
             }
             styles.push(style(cell));
         }
-        if text.trim_start().starts_with("PID ") {
+        if label == "columns"
+            && text.starts_with("USER ")
+            && text.trim_end().ends_with(" S COMMAND")
+        {
+            // Right scrolls PID off the single sleeping fixture. Only its
+            // row uses this header; leave any stale rows untouched.
+            scrolled_task = Some(mask.column_ranges(&text));
+        } else if let Some(columns) = scrolled_task.take()
+            && text.contains(" S ")
+        {
+            text = masked_row(&text, &columns);
+        } else if text.trim_start().starts_with("PID ") {
             ranges = mask.column_ranges(&text);
         } else if !ranges.is_empty() && text.trim_start().starts_with(|c: char| c.is_ascii_digit())
         {
@@ -167,6 +179,30 @@ mod tests {
         assert_eq!(
             (text, styles),
             (line.to_owned(), vec![String::from(",inverse"); line.len()])
+        );
+    }
+
+    #[test]
+    fn scrolling_past_pid_keeps_the_same_column_masks() {
+        let mut parser = vt100::Parser::new(
+            3.try_into().expect("nonzero"),
+            20.try_into().expect("nonzero"),
+            0,
+        );
+        parser.process(b"USER S COMMAND\r\njane S alpha\r\nleftover");
+        let mut output = String::new();
+        record(
+            parser.screen(),
+            "columns",
+            &Mask {
+                top_summary: TopSummary::Labels,
+                top_columns: vec!["USER".to_owned()],
+            },
+            &mut output,
+        );
+        assert_eq!(
+            output,
+            "columns 20x3 cursor 2,8 visible\n|USER S COMMAND      |\n|**** S alpha        |\n|leftover            |\n"
         );
     }
 

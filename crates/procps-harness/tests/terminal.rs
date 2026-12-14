@@ -190,6 +190,18 @@ read -r line
 #[case("top", "pkill")]
 #[case("{one}", "{session}")]
 #[case("{one}", "0")]
+#[case("{one}", "{one},{session}")]
+#[case("{one}", "{one},0")]
+#[case("{one}", "{one},{one}")]
+#[case("{one}", "{one},")]
+#[case("-1", r#"-1", "-o", "-b"#)]
+#[case("{ resize = [3, 11] }", r#"{ sort = "fields" }"#)]
+#[case(
+    "{ resize = [3, 11] }",
+    r#"{ fields = "fields" }, { reverse = "reordered" }"#
+)]
+#[case("{ resize = [3, 11] }", r#"{ down = "rows" }"#)]
+#[case("{ resize = [3, 11] }", r#"{ reverse = "reordered" }"#)]
 #[case("-p", "-b")]
 #[case::missing_summary_toggle("-1", "-c")]
 #[case::repeated_summary_toggle("-1", r#"-1", "-1"#)]
