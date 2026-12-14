@@ -242,6 +242,7 @@ pub(crate) struct Scroll {
     first: i64,
     /// The scan to make for a visible first task, or 0 (`begnext`).
     scan: i64,
+    before_idle: i64,
     tasks: i64,
     lines: i64,
     /// Index among all enabled fields, including those off screen (`begpflg`).
@@ -261,6 +262,7 @@ impl Default for Scroll {
         Self {
             first: -1,
             scan: 1,
+            before_idle: 0,
             tasks: 0,
             lines: 0,
             field: 0,
@@ -273,6 +275,18 @@ impl Default for Scroll {
 }
 
 impl Scroll {
+    pub(super) fn toggle_idle(&mut self, flags: &mut WindowFlags) {
+        if flags.contains(WindowFlags::SHOW_IDLEPS) {
+            self.before_idle = self.first;
+            self.first = 0;
+        } else {
+            self.first = std::mem::take(&mut self.before_idle);
+        }
+        flags.toggle(WindowFlags::SHOW_IDLEPS);
+        self.scan = 0;
+        self.rescan();
+    }
+
     pub(super) fn reset_fields(&mut self) {
         self.field = 0;
         self.offset = 0;
@@ -456,7 +470,7 @@ impl TaskArea<'_> {
         let idle = flags.contains(WindowFlags::SHOW_IDLEPS);
         let mut shown = 1;
 
-        for row in rows.iter().skip(usize::try_from(scroll.first).unwrap_or(0)) {
+        'tasks: for row in rows.iter().skip(usize::try_from(scroll.first).unwrap_or(0)) {
             if shown >= most {
                 break;
             }
@@ -467,22 +481,22 @@ impl TaskArea<'_> {
                 continue;
             }
 
-            let cells: Vec<u8> = self
-                .columns
-                .fields
-                .iter()
-                .flat_map(|&(field, width)| {
-                    cell(
-                        field,
-                        row,
-                        width,
-                        context,
-                        self.settings,
-                        &mut commands,
-                        scroll.offset,
-                    )
-                })
-                .collect();
+            let mut cells = Vec::with_capacity(self.columns.header.len());
+            for &(field, width) in &self.columns.fields {
+                let value = cell(
+                    field,
+                    row,
+                    width,
+                    context,
+                    self.settings,
+                    &mut commands,
+                    scroll.offset,
+                );
+                if !self.window.filters.matches(field, &value) {
+                    continue 'tasks;
+                }
+                cells.extend(value);
+            }
 
             let highlight = flags.contains(WindowFlags::SHOW_HIROWS)
                 && row.task.state() == Some(TaskState::Running);
@@ -636,6 +650,27 @@ mod tests {
             .collect();
 
         String::from_utf8_lossy(&area.write(rows, lines, scroll, &mut context)).into_owned()
+    }
+
+    #[test]
+    fn only_visible_columns_filter_rows_and_rejected_rows_do_not_use_space() {
+        let snapshot = snapshot(
+            1.0,
+            vec![
+                process(10, 1, "ten", 1, 501),
+                process(20, 1, "twenty", 2, 501),
+            ],
+            host(&[]),
+        );
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.sort = Field::Pid;
+        for raw in [b"COMMAND=TEN".as_slice(), b"PPID=999"] {
+            window.filters.add(false, raw).expect("valid column filter");
+        }
+        assert_eq!(
+            written(&snapshot, &window, &[0, 0], None, 2, &mut Scroll::default()),
+            "\n  PID COMMAND\n   10 ten"
+        );
     }
 
     #[test]

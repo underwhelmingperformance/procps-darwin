@@ -22,9 +22,11 @@ use super::{
     config_file::ConfigFile,
     error::TopError,
     fields::Field,
+    filters::Filters,
     frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
-    input::{Action, Input, Sort, View},
-    options::{Options, Window, WindowFlags},
+    input::{Action, FilterPrompt, Input, Sort, View},
+    options::{Filter, Options, Window, WindowFlags},
+    parser::user_filter,
     sample::Sampler,
     screen::{Cursor, Line, Renderer, Style},
     summary::{Screen, Summary},
@@ -266,10 +268,78 @@ impl<'a> Monitor<'a> {
         self.due = Some(Instant::now());
     }
 
+    fn reset(&mut self) {
+        let window = &mut self.options.window;
+        window
+            .flags
+            .insert(WindowFlags::SHOW_IDLEPS | WindowFlags::SHOW_TASKON);
+        window.filters = Filters::default();
+        window.max_tasks = 0;
+        window.combine_cpus = 0;
+        window.swap_off = 0;
+        if let Some(saved) = &mut self.options.saved {
+            let current = &mut saved.windows[saved.current];
+            current.core_types = 0;
+            current.cores_vs_cpus = false;
+        }
+        self.options.tics_scaled = 0;
+        self.options.filter = Filter::All;
+        self.display.invalidate_fields();
+        self.display.scroll = Scroll::default();
+        self.replan();
+    }
+
+    fn apply_filter(&mut self, prompt: FilterPrompt, line: &str) {
+        let error = match prompt {
+            FilterPrompt::User(matching) => {
+                self.options.filter = Filter::All;
+                if line.is_empty() {
+                    None
+                } else {
+                    match user_filter(line.as_bytes(), matching, self.invocation.system) {
+                        Ok(user) => {
+                            self.options.filter = Filter::User(user);
+                            None
+                        }
+                        Err(error) => Some(error.to_string()),
+                    }
+                }
+            }
+            FilterPrompt::Column { case_sensitive } => self
+                .options
+                .window
+                .filters
+                .add(case_sensitive, line.as_bytes())
+                .err()
+                .map(|error| error.to_string()),
+            FilterPrompt::Summary => None,
+        };
+        self.display.scroll.rescan();
+        self.replan();
+        if let Some(message) = error {
+            self.input.defer_message(message);
+            self.due = None;
+            self.redraw = true;
+        }
+    }
+
     fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
         match action {
             Action::Quit => return Ok(true),
             Action::None => (),
+            Action::Reset => self.reset(),
+            Action::Idle => {
+                self.display
+                    .scroll
+                    .toggle_idle(&mut self.options.window.flags);
+                self.replan();
+            }
+            Action::OpenFilter(prompt) => {
+                self.input.open_filter(prompt, &self.options.window);
+                self.due = None;
+                self.redraw = true;
+            }
+            Action::ApplyFilter(prompt, line) => self.apply_filter(prompt, &line),
             Action::Sort(sort) => {
                 sort.apply(&mut self.options.window, &self.display.columns);
                 self.display.scroll.rescan();
@@ -596,7 +666,7 @@ mod tests {
             fields::Field,
             frame::{Invocation, Plan},
             input::Sort,
-            options::{Options, Window, WindowFlags},
+            options::{Filter, Options, UserFilter, UserMatch, Window, WindowFlags},
             terminfo,
         },
     };
@@ -810,6 +880,56 @@ mod tests {
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("Failed"));
         assert!(!text.contains("PID"), "{text}");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::effective(b"u", b"16\r", Filter::User(UserFilter { uid: 16, matching: UserMatch::Effective, include: true }))]
+    #[case::exclude(b"U", b"!0\r", Filter::User(UserFilter { uid: 0, matching: UserMatch::Any, include: false }))]
+    #[case::empty(b"U", b"\r", Filter::All)]
+    #[case::invalid(b"u", b"nosuchuser\r", Filter::All)]
+    fn submitting_a_user_replaces_the_pid_selection(
+        #[case] key: &[u8],
+        #[case] line: &[u8],
+        #[case] expected: Filter,
+    ) -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options {
+            filter: Filter::Pids(vec![darwin_proc::Pid::from(123)]),
+            ..Options::default()
+        };
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        for input in [key, line] {
+            let action = monitor.input.feed(input, Instant::now(), true, 80);
+            assert!(!monitor.action(action, &mut Vec::new())?);
+        }
+        assert_eq!((monitor.options.filter, monitor.generation), (expected, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clears_the_selection_even_without_tasks() -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut options = Options {
+            filter: Filter::Pids(vec![darwin_proc::Pid::from(123)]),
+            tics_scaled: 2,
+            ..Options::default()
+        };
+        options.window.max_tasks = 3;
+        options.window.swap_off = 1;
+        options.window.combine_cpus = 2;
+        options.window.flags.remove(WindowFlags::SHOW_IDLEPS);
+        options
+            .window
+            .filters
+            .add(false, b"PID=123")
+            .expect("valid filter");
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        let action = monitor.input.feed(b"=", Instant::now(), false, 80);
+        assert!(!monitor.action(action, &mut Vec::new())?);
+        assert_eq!(monitor.options, Options::default());
         Ok(())
     }
 

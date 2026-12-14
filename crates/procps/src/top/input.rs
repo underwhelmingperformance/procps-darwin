@@ -16,7 +16,7 @@ use crate::{
         field_editor::{EditKey, FieldEditor},
         fields::Field,
         number::make_float,
-        options::{Options, Window, WindowFlags},
+        options::{Options, UserMatch, Window, WindowFlags},
         parser::delay,
         screen::{Line, Style},
         terminfo::{Capabilities, Key as TerminalKey},
@@ -33,7 +33,7 @@ const MESSAGE_TIME: Duration = Duration::from_millis(1250);
 const KEY_TIME: Duration = Duration::from_millis(50);
 
 /// What the terminal loop should do after handling an input event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Action {
     None,
     /// Repaint the cached frame or help page without sampling.
@@ -46,7 +46,36 @@ pub(super) enum Action {
     Edit(EditKey),
     Scroll(Movement),
     Coordinates,
+    OpenFilter(FilterPrompt),
+    ApplyFilter(FilterPrompt, String),
+    Idle,
+    Reset,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FilterPrompt {
+    User(UserMatch),
+    Column { case_sensitive: bool },
+    Summary,
+}
+
+impl FilterPrompt {
+    fn label(self, window: &Window) -> String {
+        match self {
+            Self::User(_) => "Which user (blank for all)".to_owned(),
+            Self::Column { case_sensitive } => {
+                let number = window.filters.entries().len() + 1;
+                let case = if case_sensitive {
+                    "case sensitive"
+                } else {
+                    "ignoring case"
+                };
+                format!("add filter #{number} ({case}) as: [!]FLD?VAL")
+            }
+            Self::Summary => String::from_utf8_lossy(&window.filters.summary()).into_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +129,11 @@ enum Page {
     Monitor,
     Help,
     Fields(FieldEditor),
-    Delay(Editor),
+    Editing {
+        editor: Editor,
+        filter: Option<FilterPrompt>,
+        label: String,
+    },
     Message {
         text: String,
         until: Option<Instant>,
@@ -166,7 +199,7 @@ impl Input {
                 // `IOKEY_NEXT` returns printable input before it checks the
                 // key table, even when that byte is the erase character.
                 if *key == Key::Backspace
-                    && matches!(self.page, Page::Delay(_))
+                    && matches!(self.page, Page::Editing { .. })
                     && !bytes[0].is_ascii_control()
                 {
                     break;
@@ -182,6 +215,14 @@ impl Input {
 
     pub(super) const fn delay(&self) -> Duration {
         self.delay
+    }
+
+    pub(super) fn open_filter(&mut self, prompt: FilterPrompt, window: &Window) {
+        self.page = Page::Editing {
+            editor: Editor::default(),
+            filter: Some(prompt),
+            label: prompt.label(window),
+        };
     }
 
     pub(super) fn open_fields(&mut self, window: &Window) {
@@ -209,7 +250,11 @@ impl Input {
                     text: format!(" {} ", &text[..end]),
                 }
             }
-            Page::Delay(editor) => editor.view(self.delay, columns, self.overwrite),
+            Page::Editing {
+                editor,
+                filter,
+                label,
+            } => editor.view(label, filter.is_none(), columns, self.overwrite),
         }
     }
 
@@ -264,6 +309,20 @@ impl Input {
                 "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
             ),
             Line::new(Style::Normal, "  C            Toggle scroll coordinates"),
+            Line::new(
+                Style::Normal,
+                "  o,O          Filter by column, ignoring or matching case",
+            ),
+            Line::new(Style::Normal, "  Ctrl-O       List column filters"),
+            Line::new(
+                Style::Normal,
+                "  u,U          Filter by effective user or any user",
+            ),
+            Line::new(Style::Normal, "  i            Toggle idle tasks"),
+            Line::new(
+                Style::Normal,
+                "  =            Reset task selection and filters",
+            ),
             Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
             Line::default(),
@@ -300,7 +359,7 @@ impl Input {
         self.clear_key();
         match self.page {
             Page::Help | Page::Fields(_) | Page::Message { .. } => Action::Redraw,
-            Page::Monitor | Page::Delay(_) => {
+            Page::Monitor | Page::Editing { .. } => {
                 self.page = Page::Monitor;
                 Action::Refresh
             }
@@ -346,13 +405,18 @@ impl Input {
                 }
                 Page::Help => return Action::Redraw,
                 Page::Fields(_) => return key.edit().map_or(Action::Redraw, Action::Edit),
-                Page::Delay(editor) => {
+                Page::Editing {
+                    editor,
+                    filter,
+                    label,
+                } => {
                     if key == Key::Enter {
                         let line = std::mem::take(&mut editor.text);
-                        return self.submit(line, now);
+                        let target = *filter;
+                        return self.submit(target, line, now);
                     }
                     let available = room.get_or_insert_with(|| {
-                        columns.saturating_sub(prompt(self.delay, columns).len())
+                        columns.saturating_sub(cells(&prompt(label, columns)))
                     });
                     editor.edit(key, &self.history, &mut self.overwrite, *available);
                     action = Action::Redraw;
@@ -367,7 +431,19 @@ impl Input {
         self.page = match key {
             Key::Character('q') => return Action::Quit,
             Key::Character('W') => return Action::Save,
+            Key::Character('=') => return Action::Reset,
             _ if !has_tasks => return Action::Refresh,
+            Key::Character('i') => return Action::Idle,
+            Key::Character(ch @ ('o' | 'O')) => {
+                return Action::OpenFilter(FilterPrompt::Column {
+                    case_sensitive: ch == 'O',
+                });
+            }
+            Key::Character('u') => {
+                return Action::OpenFilter(FilterPrompt::User(UserMatch::Effective));
+            }
+            Key::Character('U') => return Action::OpenFilter(FilterPrompt::User(UserMatch::Any)),
+            Key::ControlO => return Action::OpenFilter(FilterPrompt::Summary),
             Key::Character(' ') | Key::Enter => return Action::Refresh,
             Key::Character('h' | '?') => Page::Help,
             Key::Character('f') => return Action::Fields,
@@ -375,7 +451,11 @@ impl Input {
             Key::Character('d' | 's') if self.secure => {
                 return self.message("Unavailable in secure mode", now);
             }
-            Key::Character('d' | 's') => Page::Delay(Editor::default()),
+            Key::Character('d' | 's') => Page::Editing {
+                editor: Editor::default(),
+                filter: None,
+                label: format!("Change delay from {:.1} to", self.delay.as_secs_f32()),
+            },
             _ => {
                 if let Some(movement) = key.movement() {
                     return Action::Scroll(movement);
@@ -405,16 +485,22 @@ impl Input {
         }
     }
 
-    fn submit(&mut self, line: String, now: Instant) -> Action {
+    fn submit(&mut self, filter: Option<FilterPrompt>, line: String, now: Instant) -> Action {
         self.page = Page::Monitor;
-        if line.is_empty() {
-            return Action::Refresh;
+        if !line.is_empty() {
+            // `ioline` recalls even invalid lines, newest first without
+            // duplicates.
+            self.history.retain(|saved| *saved != line);
+            self.history.insert(0, line.clone());
+            self.history.truncate(50);
         }
-        // `ioline` recalls even invalid lines, newest first without duplicates.
+        match filter {
+            Some(FilterPrompt::Summary) => return Action::Refresh,
+            Some(prompt) => return Action::ApplyFilter(prompt, line),
+            None if line.is_empty() => return Action::Refresh,
+            None => (),
+        }
         let seconds = make_float(line.as_bytes(), false);
-        self.history.retain(|saved| *saved != line);
-        self.history.insert(0, line);
-        self.history.truncate(50);
         if let Some(interval) = seconds.and_then(delay) {
             self.delay = interval;
             Action::Refresh
@@ -424,9 +510,8 @@ impl Input {
     }
 }
 
-fn prompt(delay: Duration, columns: usize) -> String {
-    let mut label = format!("Change delay from {:.1} to", delay.as_secs_f32());
-    label.truncate(columns.saturating_sub(2));
+fn prompt(text: &str, columns: usize) -> String {
+    let mut label = text[..text.floor_char_boundary(columns.saturating_sub(2))].to_owned();
     label.push(' ');
     label
 }
@@ -434,6 +519,7 @@ fn prompt(delay: Duration, columns: usize) -> String {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Key {
     Character(char),
+    ControlO,
     Enter,
     Backspace,
     Delete,
@@ -503,6 +589,7 @@ impl From<TerminalKey> for Key {
 fn decode(bytes: &[u8]) -> Option<Key> {
     Some(match bytes {
         b"\n" | b"\r" => Key::Enter,
+        b"\x0f" => Key::ControlO,
         b"\x08" | b"\x7f" => Key::Backspace,
         b"\x1b[2~" => Key::Insert,
         b"\x1b[3~" => Key::Delete,
@@ -546,21 +633,21 @@ struct Editor {
 }
 
 impl Editor {
-    fn view(&self, delay: Duration, columns: usize, overwrite: bool) -> View {
+    fn view(&self, title: &str, delay: bool, columns: usize, overwrite: bool) -> View {
         // A line recalled from a wider window may need the label's space.
         const SHORT_LABEL: &str = "Delay: ";
-        let mut label = prompt(delay, columns);
+        let mut label = prompt(title, columns);
         let mut text = self.text.as_str();
         let length = cells(text);
-        if label.len() + length >= columns {
+        if cells(&label) + length >= columns {
             label.clear();
-            if SHORT_LABEL.len() + length < columns {
+            if delay && SHORT_LABEL.len() + length < columns {
                 label.push_str(SHORT_LABEL);
             }
         }
 
         let (before, after) = text.split_at(self.position);
-        let mut cursor = label.len() + cells(before);
+        let mut cursor = cells(&label) + cells(before);
         let cursor_width = after.chars().next().and_then(width).unwrap_or(1).max(1);
         for ch in before.chars() {
             if cursor + cursor_width <= columns {
@@ -663,10 +750,10 @@ mod tests {
     }
 
     #[test]
-    fn without_tasks_only_quit_takes_effect() {
+    fn commands_that_need_tasks_do_not_open_a_page_without_them() {
         let now = Instant::now();
         let mut input = Input::new(&Options::default());
-        for key in b"h?ds~ <>RMNPTfC" {
+        for key in b"h?ds~ <>RMNPTfCoOuUi\x0f" {
             assert_eq!(input.feed(&[*key], now, false, 80), Action::Refresh);
             assert_eq!(input.view(80), View::Monitor);
         }
@@ -718,6 +805,11 @@ mod tests {
             "  Arrows       Scroll rows and columns".into(),
             "  PgUp/PgDn    Scroll a page; Home/End go to the start or end".into(),
             "  C            Toggle scroll coordinates".into(),
+            "  o,O          Filter by column, ignoring or matching case".into(),
+            "  Ctrl-O       List column filters".into(),
+            "  u,U          Filter by effective user or any user".into(),
+            "  i            Toggle idle tasks".into(),
+            "  =            Reset task selection and filters".into(),
             "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),
