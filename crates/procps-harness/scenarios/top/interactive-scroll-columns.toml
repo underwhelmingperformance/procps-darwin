@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Right scrolls PID off the left edge and Left restores it"
+command = ["top", "-1", "-c", "-d", "60", "-o", "PID", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { right = "columns" },
+  { left = "monitor" },
+  { quit = "exit" },
+]

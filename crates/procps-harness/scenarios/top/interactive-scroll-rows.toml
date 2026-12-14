@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Down scrolls past the first task and Up restores the original rows"
+command = ["top", "-1", "-c", "-d", "60", "-o", "PID", "-p", "{one},{two},{three}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-beta"
+
+[[fixture]]
+name = "two"
+comm = "harness-gamma"
+
+[[fixture]]
+name = "three"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { down = "rows" },
+  { up = "monitor" },
+  { quit = "exit" },
+]
