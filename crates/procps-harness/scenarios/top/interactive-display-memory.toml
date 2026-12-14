@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "m hides swap before memory and restores both after cycling through memory alone"
+command = ["top", "-1", "-c", "-d", "60", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 10
+columns = 80
+steps = [
+  { memory = "monitor" },
+  { memory = "monitor" },
+  # At six rows the CPU summary fits but the live memory numbers and bars do not.
+  { resize = [6, 64] },
+  { memory = "monitor" },
+  { memory = "monitor" },
+  { memory = "monitor" },
+  { resize = [10, 80] },
+  { memory = "monitor" },
+  { resize = [6, 64] },
+  { memory = "monitor" },
+  { memory = "monitor" },
+  { memory = "monitor" },
+  { resize = [10, 80] },
+  { quit = "exit" },
+]

@@ -50,6 +50,15 @@ enum Step {
     Help(Checkpoint),
     Delay(Checkpoint),
     Idle(Checkpoint),
+    TaskStates(Checkpoint),
+    Memory(Checkpoint),
+    Processors(Checkpoint),
+    CommandLine(Checkpoint),
+    Threads(Checkpoint),
+    Forest(Checkpoint),
+    HighlightColumn(Checkpoint),
+    HighlightRows(Checkpoint),
+    Colour(Checkpoint),
     EffectiveUser(Checkpoint),
     AnyUser(Checkpoint),
     Escape(Checkpoint),
@@ -285,6 +294,16 @@ fn selection_size(command: &[String], fixtures: &[FixtureSpec]) -> Result<usize,
 }
 
 impl Terminal {
+    fn checked_size(
+        rows: NonZeroU16,
+        columns: NonZeroU16,
+    ) -> Result<(NonZeroU16, NonZeroU16), &'static str> {
+        if rows.get() > 100 || columns.get() > 256 {
+            return Err("terminal exceeds 100 rows or 256 columns");
+        }
+        Ok((rows, columns))
+    }
+
     pub(crate) fn validate(
         &self,
         command: &[String],
@@ -298,14 +317,11 @@ impl Terminal {
         if !(1..=16).contains(&self.steps.len()) {
             return Err("expected 1 to 16 steps");
         }
-        let check_size = |rows: NonZeroU16, columns: NonZeroU16| {
-            if rows.get() > 100 || columns.get() > 256 {
-                return Err("terminal exceeds 100 rows or 256 columns");
-            }
-            Ok(())
-        };
-        check_size(self.rows, self.columns)?;
-        let mut size = (self.rows, self.columns);
+        self.validate_steps(count)
+    }
+
+    fn validate_steps(&self, count: usize) -> Result<(), &'static str> {
+        let mut size = Self::checked_size(self.rows, self.columns)?;
         let mut current = Checkpoint::Monitor;
         let mut criterion_room = 0;
         for step in &self.steps {
@@ -315,8 +331,7 @@ impl Terminal {
             };
             current = match (current, step) {
                 (Monitor, Step::Resize([rows, columns])) => {
-                    let (rows, columns) = (*rows, *columns);
-                    check_size(rows, columns)?;
+                    let (rows, columns) = Self::checked_size(*rows, *columns)?;
                     // Linux sends no SIGWINCH if the size stays the same.
                     if size == (rows, columns) {
                         return Err("a resize must change the number of rows or columns");
@@ -328,7 +343,11 @@ impl Terminal {
                 | (Monitor | Prompt | Seconds(_), Step::Enter(next @ (Monitor | Exit))) => *next,
                 (Monitor, Step::Delay(Prompt)) => Prompt,
                 (Prompt, Step::Seconds(value)) => Seconds(*value),
-                (Monitor, Step::Idle(Filtered(0))) => Filtered(0),
+                // Thread IDs differ between systems. Compare the thread counts
+                // with all sleeping rows filtered out, not a masked PID column.
+                (Monitor, Step::Idle(Filtered(0))) | (Filtered(0), Step::Threads(Filtered(0))) => {
+                    Filtered(0)
+                }
                 // procps-ng 4.0.8 clears -p on every user submission, even
                 // empty or invalid input. Only Escape preserves the selection.
                 (Monitor, Step::EffectiveUser(User) | Step::AnyUser(User)) => User,
@@ -372,7 +391,18 @@ impl Terminal {
                     | Step::Space(Fields)
                     | Step::Sort(Fields),
                 ) => Fields,
-                (Filtered(0), Step::Idle(Monitor))
+                (
+                    Monitor,
+                    Step::TaskStates(Monitor)
+                    | Step::Memory(Monitor)
+                    | Step::Processors(Monitor)
+                    | Step::CommandLine(Monitor)
+                    | Step::Forest(Monitor)
+                    | Step::HighlightColumn(Monitor)
+                    | Step::HighlightRows(Monitor)
+                    | Step::Colour(Monitor),
+                )
+                | (Filtered(0), Step::Idle(Monitor))
                 | (User, Step::Escape(Monitor))
                 | (Rows, Step::Up(Monitor))
                 | (Columns, Step::Left(Monitor))
@@ -450,6 +480,15 @@ impl Pty {
             Step::Help(next) => (b"h", next),
             Step::Delay(next) => (b"d", next),
             Step::Idle(next) => (b"i", next),
+            Step::TaskStates(next) => (b"t", next),
+            Step::Memory(next) => (b"m", next),
+            Step::Processors(next) => (b"1", next),
+            Step::CommandLine(next) => (b"c", next),
+            Step::Threads(next) => (b"H", next),
+            Step::Forest(next) => (b"V", next),
+            Step::HighlightColumn(next) => (b"x", next),
+            Step::HighlightRows(next) => (b"y", next),
+            Step::Colour(next) => (b"z", next),
             Step::EffectiveUser(next) => (b"u", next),
             Step::AnyUser(next) => (b"U", next),
             Step::Escape(next) => (b"\x1b", next),
