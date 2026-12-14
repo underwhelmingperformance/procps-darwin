@@ -143,14 +143,17 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  h,?          Show this help",
         "  Enter,Space  Refresh the display",
         "  d,s          Set delay",
+        "  <,>          Sort by the previous or next column",
+        "  M,N,P,T      Sort by memory, PID, CPU or time",
+        "  R            Reverse sort order",
         "  W            Write configuration",
         "  q            Quit",
     ]
     .map(|line| format!("|{line:80}|\n"))
     .concat();
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 9,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(16)
+        "{before}help 80x26 cursor 12,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(13)
     );
     Ok(Difference { linux, darwin })
 }

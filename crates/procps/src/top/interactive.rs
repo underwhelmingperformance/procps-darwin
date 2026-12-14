@@ -21,9 +21,10 @@ use super::{
     config::Config,
     config_file::ConfigFile,
     error::TopError,
+    fields::Field,
     frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
-    input::{Action, Input, View},
-    options::Options,
+    input::{Action, Input, Sort, View},
+    options::{Options, Window, WindowFlags},
     sample::Sampler,
     screen::{Cursor, Line, Renderer, Style},
     summary::{Screen, Summary},
@@ -71,6 +72,30 @@ struct Display {
     lines: Vec<Line>,
     message: usize,
     has_tasks: bool,
+    columns: Vec<Field>,
+}
+
+impl Sort {
+    fn apply(self, window: &mut Window, columns: &[Field]) {
+        match self {
+            Self::Reverse => window.flags.toggle(WindowFlags::QSRT_NORMAL),
+            Self::By(field) => window.sort = field,
+            Self::Previous | Self::Next => {
+                let Some(index) = columns.iter().rposition(|field| *field == window.sort) else {
+                    return;
+                };
+                let offset = if self == Self::Previous { -1 } else { 1 };
+                let Some(&field) = index
+                    .checked_add_signed(offset)
+                    .and_then(|i| columns.get(i))
+                else {
+                    return;
+                };
+                window.sort = field;
+            }
+        }
+        window.flags.remove(WindowFlags::SHOW_FOREST);
+    }
 }
 
 impl Display {
@@ -123,6 +148,9 @@ impl Display {
             reading.peers.as_ref(),
             |facts, area, rows, scroll, context| {
                 let (mut lines, used) = Summary::styled(facts, screen, area.window);
+                self.columns.clear();
+                self.columns
+                    .extend(area.columns.fields.iter().map(|&(field, _)| field));
                 self.message = lines.len();
                 lines.push(Line::default());
                 lines.extend(area.styled(rows, screen.rows - used - 1, scroll, context));
@@ -133,7 +161,7 @@ impl Display {
 }
 
 struct Monitor<'a> {
-    options: &'a Options,
+    options: Options,
     invocation: &'a Invocation<'a>,
     caps: &'a Capabilities,
     renderer: Renderer<'a>,
@@ -152,19 +180,19 @@ struct Monitor<'a> {
 
 impl<'a> Monitor<'a> {
     fn new(
-        options: &'a Options,
+        options: Options,
         invocation: &'a Invocation<'a>,
         caps: &'a Capabilities,
         file: ConfigFile,
     ) -> Self {
         Self {
-            options,
             invocation,
             caps,
-            renderer: Renderer::new(caps, options),
+            renderer: Renderer::new(caps, &options),
             screen: caps.screen(options.width, invocation.system),
             display: Display::default(),
-            input: Input::with_terminal(options, caps),
+            input: Input::with_terminal(&options, caps),
+            options,
             file,
             startup_message: None,
             redraw: false,
@@ -211,8 +239,13 @@ impl<'a> Monitor<'a> {
         match action {
             Action::Quit => return Ok(true),
             Action::None => (),
+            Action::Sort(sort) => {
+                sort.apply(&mut self.options.window, &self.display.columns);
+                self.generation = self.generation.wrapping_add(1);
+                self.due = Some(Instant::now());
+            }
             Action::Save => {
-                let settings = Config::for_save(self.options, self.input.delay());
+                let settings = Config::for_save(&self.options, self.input.delay());
                 let path = self.file.destination.display();
                 let message = match self.file.save(&settings.encode()) {
                     Ok(()) => format!("Wrote configuration to '{path}'"),
@@ -262,8 +295,10 @@ impl<'a> Monitor<'a> {
             return Ok(());
         }
         let plan = self.processors.map_or_else(
-            || Plan::prime(self.options),
-            |processors| Frames::new(self.options, self.invocation, self.screen, processors).plan(),
+            || Plan::prime(&self.options),
+            |processors| {
+                Frames::new(&self.options, self.invocation, self.screen, processors).plan()
+            },
         );
         self.due = None;
         worker.request(plan, self.generation)
@@ -295,7 +330,7 @@ impl<'a> Monitor<'a> {
             );
             self.sampler.prime(
                 &reading.snapshot,
-                &selection(self.options),
+                &selection(&self.options),
                 self.options.cpu_mode,
             );
             self.due = Some(Instant::now() + PRIMING);
@@ -304,9 +339,9 @@ impl<'a> Monitor<'a> {
         if !monitoring {
             return Ok(false);
         }
-        let mut frames = Frames::new(self.options, self.invocation, self.screen, processors);
+        let mut frames = Frames::new(&self.options, self.invocation, self.screen, processors);
         self.display
-            .update(&mut frames, &mut self.sampler, self.options, &reading);
+            .update(&mut frames, &mut self.sampler, &self.options, &reading);
         if let Some(message) = self.startup_message.take() {
             self.input.defer_message(message);
             self.due = None;
@@ -443,7 +478,7 @@ fn emit(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn run(
-    options: &Options,
+    options: Options,
     invocation: &Invocation<'_>,
     caps: &Capabilities,
     responses: Vec<(i32, SignalResponse)>,
@@ -491,8 +526,10 @@ mod tests {
     use crate::{
         system::testing::{FakeSystem, system},
         top::{
+            fields::Field,
             frame::{Invocation, Plan},
-            options::Options,
+            input::Sort,
+            options::{Options, Window, WindowFlags},
             terminfo,
         },
     };
@@ -525,7 +562,7 @@ mod tests {
             system: &system,
         };
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
         monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
         let mut output = Vec::new();
         monitor.paint(&mut output)?;
@@ -550,7 +587,7 @@ mod tests {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
         let timeout = Duration::from_secs(3);
@@ -605,6 +642,60 @@ mod tests {
         (invocation, caps)
     }
 
+    #[rstest::rstest]
+    #[case::first(Sort::Previous, Field::Pid)]
+    #[case::last(Sort::Next, Field::Cpu)]
+    #[case::hidden(Sort::Next, Field::Ppid)]
+    #[case::offscreen(Sort::Previous, Field::Memory)]
+    fn sorting_stops_at_the_edges_of_the_display(#[case] action: Sort, #[case] sort: Field) {
+        let mut window = Window {
+            sort,
+            ..Window::default()
+        };
+        let expected = window.clone();
+        action.apply(&mut window, &[Field::Pid, Field::Cpu]);
+        assert_eq!(window, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::previous(b'<', Field::Resident)]
+    #[case::next(b'>', Field::Memory)]
+    #[case::memory(b'M', Field::Memory)]
+    #[case::numeric(b'N', Field::Pid)]
+    #[case::processor(b'P', Field::Cpu)]
+    #[case::time(b'T', Field::TimeHundredths)]
+    #[case::reverse(b'R', Field::Cpu)]
+    fn sorting_replaces_the_forest_and_invalidates_pending_reads(
+        #[case] key: u8,
+        #[case] sort: Field,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let options = Options::default();
+        let mut expected = options.window.clone();
+        expected.sort = sort;
+        expected.flags.remove(WindowFlags::SHOW_FOREST);
+        expected.flags.set(WindowFlags::QSRT_NORMAL, key != b'R');
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        monitor.screen.columns = 100;
+        monitor.processors = Some(1);
+        let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
+        let mut output = Vec::new();
+        monitor.request(&mut worker)?;
+        waiting.recv_timeout(Duration::from_secs(3))?;
+        resume.send(Ok(()))?;
+        wait_for_reply(&worker)?;
+        assert!(!monitor.complete(&mut worker, &mut output)?);
+        let action = monitor.input.feed(&[key], Instant::now(), true, 100);
+        assert!(!monitor.action(action, &mut output)?);
+        assert_eq!(
+            (&monitor.options.window, monitor.generation),
+            (&expected, 1)
+        );
+        assert!(monitor.due.is_some_and(|due| due <= Instant::now()));
+        Ok(())
+    }
+
     #[test]
     fn a_write_before_the_first_frame_does_not_cancel_priming()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -617,7 +708,7 @@ mod tests {
             ..super::ConfigFile::default()
         };
         let path = file.destination.clone();
-        let mut monitor = Monitor::new(&options, &invocation, &caps, file);
+        let mut monitor = Monitor::new(options, &invocation, &caps, file);
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
         let due = monitor.due;
@@ -647,7 +738,7 @@ mod tests {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
         monitor.count = 1;
         monitor.display.lines = vec![Line::default()];
         let mut output = Vec::new();
@@ -684,7 +775,7 @@ mod tests {
         let mut system = system();
         let (invocation, caps) = dumb_terminal(&mut system);
         let options = Options::default();
-        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
         monitor.processors = processors;
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
@@ -720,7 +811,7 @@ mod tests {
             delay: Duration::MAX,
             ..Options::default()
         };
-        let mut monitor = Monitor::new(&options, &invocation, &caps, super::ConfigFile::default());
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
         let (mut worker, waiting, resume) = crate::top::worker::tests::delayed()?;
         let mut output = Vec::new();
         let timeout = Duration::from_secs(3);
@@ -735,7 +826,7 @@ mod tests {
             Ok(())
         };
 
-        worker.request(Plan::prime(&options), 0)?;
+        worker.request(Plan::prime(&monitor.options), 0)?;
         waiting.recv_timeout(timeout)?;
         finish(&mut monitor, &mut worker, &mut output, Ok(()))?;
         assert_eq!(output, Vec::<u8>::new());

@@ -13,6 +13,7 @@ use crate::{
     ctype::width,
     program::PROCPS_NG_VERSION,
     top::{
+        fields::Field,
         number::make_float,
         options::{Options, WindowFlags},
         parser::delay,
@@ -38,7 +39,31 @@ pub(super) enum Action {
     /// Return to monitoring and request a fresh data frame.
     Refresh,
     Save,
+    Sort(Sort),
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Sort {
+    Previous,
+    Next,
+    Reverse,
+    By(Field),
+}
+
+impl Sort {
+    fn from_key(key: Key) -> Option<Self> {
+        Some(match key {
+            Key::Character('<') => Self::Previous,
+            Key::Character('>') => Self::Next,
+            Key::Character('R') => Self::Reverse,
+            Key::Character('M') => Self::By(Field::Memory),
+            Key::Character('N') => Self::By(Field::Pid),
+            Key::Character('P') => Self::By(Field::Cpu),
+            Key::Character('T') => Self::By(Field::TimeHundredths),
+            _ => return None,
+        })
+    }
 }
 
 /// The help cursor follows the final line. The prompt cursor is an absolute
@@ -194,6 +219,15 @@ impl Input {
             lines.push(Line::new(Style::Normal, "  d,s          Set delay"));
         }
         lines.extend([
+            Line::new(
+                Style::Normal,
+                "  <,>          Sort by the previous or next column",
+            ),
+            Line::new(
+                Style::Normal,
+                "  M,N,P,T      Sort by memory, PID, CPU or time",
+            ),
+            Line::new(Style::Normal, "  R            Reverse sort order"),
             Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
             Line::default(),
@@ -305,7 +339,12 @@ impl Input {
                 return self.message("Unavailable in secure mode", now);
             }
             Key::Character('d' | 's') => Page::Delay(Editor::default()),
-            _ => return self.message("Unknown command - try 'h' for help", now),
+            _ => {
+                if let Some(sort) = Sort::from_key(key) {
+                    return Action::Sort(sort);
+                }
+                return self.message("Unknown command - try 'h' for help", now);
+            }
         };
         Action::Redraw
     }
@@ -551,7 +590,7 @@ mod tests {
     fn without_tasks_only_quit_takes_effect() {
         let now = Instant::now();
         let mut input = Input::new(&Options::default());
-        for key in b"h?ds~ " {
+        for key in b"h?ds~ <>RMNPT" {
             assert_eq!(input.feed(&[*key], now, false, 80), Action::Refresh);
             assert_eq!(input.view(80), View::Monitor);
         }
@@ -596,6 +635,9 @@ mod tests {
             "  h,?          Show this help".into(),
             "  Enter,Space  Refresh the display".into(),
             "  d,s          Set delay".into(),
+            "  <,>          Sort by the previous or next column".into(),
+            "  M,N,P,T      Sort by memory, PID, CPU or time".into(),
+            "  R            Reverse sort order".into(),
             "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),

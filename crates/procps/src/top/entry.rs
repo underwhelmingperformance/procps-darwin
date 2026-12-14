@@ -153,7 +153,7 @@ fn interactive(
 
 /// Shows tasks with `options`, and returns the exit status.
 fn run(
-    options: &Options,
+    options: Options,
     program: &OsStr,
     system: &dyn System,
     file: ConfigFile,
@@ -190,7 +190,7 @@ fn run(
     let source = SourceChoice::current().choose()?;
 
     batch::run(
-        options,
+        &options,
         &invocation,
         &source,
         &mut Sleep,
@@ -273,7 +273,7 @@ pub fn entry() -> ExitCode {
             let _ = stdout.write_all(&field_names());
             Ok(())
         }
-        Ok((Command::Run(options), file)) => run(&options, &program, &host, file, &mut output),
+        Ok((Command::Run(options), file)) => run(options, &program, &host, file, &mut output),
         Err(error) => Err(error),
     };
     let status = match result {
