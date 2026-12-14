@@ -5,7 +5,8 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`main`, `frame_make`,
 // `build_headers`, `adj_geometry` and `zap_fieldstab`). Scroll coordinates
-// follow procps-ng v4.0.8 src/top/top.c (`wins_stage_2`).
+// and alternate windows follow procps-ng v4.0.8 src/top/top.c (`wins_stage_2`,
+// `calibrate_fields`, `build_headers`, `frame_make` and `frame_hlp`).
 
 use std::{
     ffi::OsStr,
@@ -27,7 +28,8 @@ use crate::{
         options::{CpuMode, Mode, Options, Tasks, Window, WindowFlags},
         row::{Row, Settings},
         sample::{Sample, Selection},
-        summary::{Counts, Facts, Screen},
+        screen::Line,
+        summary::{Counts, Facts, Screen, Summary},
         text::TimeUnit,
         toggle::CoreView,
         window::{Columns, Scroll, TaskArea},
@@ -151,28 +153,6 @@ fn groups(field: Field, flags: WindowFlags) -> &'static [FieldGroup] {
     }
 }
 
-/// The field groups that the frames need, as procps-ng's `build_headers`
-/// chooses its items: the shown fields, the sort field, and the state, which
-/// the task counts need.
-pub(super) fn request(options: &Options, columns: &Columns) -> SnapshotRequest {
-    let flags = options.window.flags;
-    let fields = columns
-        .fields
-        .iter()
-        .map(|&(field, _)| field)
-        .chain([options.window.sort, Field::State]);
-    let request = fields
-        .flat_map(|field| groups(field, flags))
-        .copied()
-        .fold(SnapshotRequest::default(), SnapshotRequest::with)
-        .with_system();
-
-    match options.filter.pids() {
-        Some(pids) => request.for_processes(pids.iter().copied()),
-        None => request,
-    }
-}
-
 /// The request of the first read, which gives the next read its deltas:
 /// the tasks' times and faults, and the system statistics. With `-H`, a
 /// thread's time needs the threads.
@@ -239,15 +219,15 @@ pub(super) struct Frames<'a> {
     options: &'a Options,
     invocation: &'a Invocation<'a>,
     /// The screen that the frames fill.
-    pub(super) screen: Screen,
-    /// The window, as procps-ng finishes it after start-up.
-    pub(super) window: Window,
-    /// The columns of the window.
-    pub(super) columns: Columns,
+    screen: Screen,
+    /// The current window controls the summary even when hidden.
+    window: Window,
+    /// Visible groups in screen order, with their fitted columns.
+    layouts: Vec<(usize, Columns)>,
     /// The highest `%CPU`.
     cpu_maximum: f32,
     /// Copy this back after rendering, once the first task is known.
-    pub(super) scroll: Scroll,
+    pub(super) scroll: [Scroll; 4],
 }
 
 pub(super) struct Plan {
@@ -305,7 +285,13 @@ impl<'a> Frames<'a> {
         screen: Screen,
         processors: usize,
     ) -> Self {
-        Self::with_scroll(options, invocation, screen, processors, Scroll::default())
+        Self::with_scroll(
+            options,
+            invocation,
+            screen,
+            processors,
+            [Scroll::default(); 4],
+        )
     }
 
     /// Planning and drawing need the same horizontal position because
@@ -315,63 +301,117 @@ impl<'a> Frames<'a> {
         invocation: &'a Invocation<'a>,
         screen: Screen,
         processors: usize,
-        mut scroll: Scroll,
+        mut scroll: [Scroll; 4],
     ) -> Self {
         let mut window = finished(&options.window, processors);
         if options.mode == Mode::Interactive {
             window.flags |= options.window.flags & WindowFlags::VIEW_SCROLL;
         }
-        let columns = Columns::with_fixed_widest(
-            &window,
-            screen.columns,
-            processors,
-            options.fixed_widest,
-            &mut scroll,
-        );
+        let alternate = options.alternate();
+        let mut layouts = Vec::new();
+        for (index, position) in scroll.iter_mut().enumerate() {
+            if !alternate && index != options.current() {
+                continue;
+            }
+            let group = options.window_group(index);
+            if alternate && !group.flags.contains(WindowFlags::SHOW_TASKON) {
+                continue;
+            }
+            let columns = Columns::with_fixed_widest(
+                group,
+                screen.columns,
+                processors,
+                options.fixed_widest,
+                alternate.then_some(index),
+                position,
+            );
+            layouts.push((index, columns));
+        }
         Self {
             options,
             invocation,
             screen,
             window,
-            columns,
+            layouts,
             cpu_maximum: cpu_maximum(options, processors),
             scroll,
         }
     }
 
+    /// Adjacent sort keys operate on the current window's fitted fields.
+    pub(super) fn columns(&self) -> impl Iterator<Item = Field> {
+        self.layouts
+            .iter()
+            .filter(|(index, _)| *index == self.options.current())
+            .flat_map(|(_, columns)| columns.fields.iter().map(|&(field, _)| field))
+    }
+
+    /// `build_headers` collects shown and sort fields for every visible
+    /// window. The task counts need state even when all windows are hidden.
     pub(super) fn plan(&self) -> Plan {
-        let needs_peers = self.options.filter.pids().is_some()
-            && (self.window.sort == Field::Sid
-                || self
-                    .columns
-                    .fields
-                    .iter()
-                    .any(|&(field, _)| field == Field::Sid));
+        let mut request = FieldGroup::STATE
+            .iter()
+            .copied()
+            .fold(SnapshotRequest::default(), SnapshotRequest::with)
+            .with_system();
+        let mut sid = false;
+        for (index, columns) in &self.layouts {
+            let window = self.options.window_group(*index);
+            let fields = columns
+                .fields
+                .iter()
+                .map(|&(field, _)| field)
+                .chain([window.sort]);
+            for field in fields {
+                sid |= field == Field::Sid;
+                for &group in groups(field, window.flags) {
+                    request = request.with(group);
+                }
+            }
+        }
+        let pids = self.options.filter.pids();
+        if let Some(pids) = pids {
+            request = request.for_processes(pids.iter().copied());
+        }
         Plan {
-            request: request(self.options, &self.columns),
-            needs_peers,
+            request,
+            needs_peers: sid && pids.is_some(),
         }
     }
 
-    pub(super) fn render<T>(
+    /// The monitor's lines, including a blank message row, and its index.
+    pub(super) fn styled(
         &mut self,
-        sample: Sample<'_>,
+        sample: &Sample<'_>,
         peers: Option<&Snapshot>,
-        draw: impl FnOnce(&Facts<'_>, &TaskArea<'_>, Vec<Row<'_>>, &mut Scroll, &mut Frame<'_>) -> T,
+    ) -> (Vec<Line>, usize) {
+        let (mut lines, used) = self.summary(sample, Summary::styled);
+        let message = lines.len();
+        lines.push(Line::default());
+        self.tasks(sample, peers, used, |area, rows, scroll, context| {
+            area.styled(rows, scroll, context, &mut lines)
+        });
+        (lines, message)
+    }
+
+    pub(super) fn write(&mut self, sample: &Sample<'_>, peers: Option<&Snapshot>) -> Vec<u8> {
+        let (mut bytes, used) = self.summary(sample, Summary::write);
+        self.tasks(sample, peers, used, |area, rows, scroll, context| {
+            area.write(rows, scroll, context, &mut bytes)
+        });
+        bytes.extend_from_slice(b"\n\n");
+        bytes
+    }
+
+    fn summary<T>(
+        &self,
+        sample: &Sample<'_>,
+        draw: impl FnOnce(&Facts<'_>, Screen, &Window) -> T,
     ) -> T {
         let invocation = self.invocation;
-        let mut context = Frame {
-            identities: sample.snapshot,
-            peers,
-            caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
-            clock: Clock::new(sample.snapshot),
-            charset: invocation.charset,
-            names: Names::new(invocation.system),
-        };
-        let tasks = sample.tasks;
         let mut counts = Counts::default();
 
-        for (task, _) in &tasks {
+        for (task, _) in &sample.tasks {
             counts.add(task.state());
         }
 
@@ -384,8 +424,12 @@ impl<'a> Frames<'a> {
                 i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
             });
         let time = (invocation.calendar)(taken);
+        let label = self.options.alternate().then(|| self.options.group_label());
         let facts = Facts {
             program: invocation.program.as_bytes(),
+            group: label
+                .as_deref()
+                .map(|label| (label, self.window.flags.contains(WindowFlags::SHOW_TASKON))),
             time: time.as_ref(),
             uptime: sample.snapshot.uptime.as_secs_f64(),
             users: system.map_or(0, |system| system.users),
@@ -404,45 +448,76 @@ impl<'a> Frames<'a> {
             memory: sample.memory,
             scale: self.options.summary_scale,
         };
-        let settings = Settings {
-            flags: self.window.flags,
-            scale: self.options.task_scale,
-            zero_suppress: self.options.zero_suppress,
-            time_unit: TimeUnit::from_scale(self.options.tics_scaled),
-            cpu_scale: sample.scale,
-            cpu_maximum: self.cpu_maximum,
-            memory_total: sample.memory.map(|(memory, _)| memory.total / 1024),
-        };
-        let area = TaskArea {
-            window: &self.window,
-            columns: &self.columns,
-            user: self.options.filter.user(),
-            settings: &settings,
-        };
-        let rows = tasks
-            .into_iter()
-            .map(|(task, delta)| Row {
-                task,
-                delta,
-                level: 0,
-            })
-            .collect();
+        draw(&facts, self.screen, &self.window)
+    }
 
-        draw(&facts, &area, rows, &mut self.scroll, &mut context)
+    /// Share the snapshot and value caches, not the sort order or forest depth.
+    fn tasks(
+        &mut self,
+        sample: &Sample<'_>,
+        peers: Option<&Snapshot>,
+        summary_rows: i64,
+        mut draw: impl FnMut(&TaskArea<'_>, Vec<Row<'_>>, &mut Scroll, &mut Frame<'_>) -> i64,
+    ) {
+        let invocation = self.invocation;
+        let mut context = Frame {
+            identities: sample.snapshot,
+            peers,
+            caller: Caller::new(Uid::from(invocation.euid), Gid::from(invocation.egid)),
+            clock: Clock::new(sample.snapshot),
+            charset: invocation.charset,
+            names: Names::new(invocation.system),
+        };
+        let mut remaining = self.screen.rows - summary_rows - 1;
+        for (position, (index, columns)) in self.layouts.iter().enumerate() {
+            if remaining <= 0 && self.options.alternate() {
+                break;
+            }
+            let window = self.options.window_group(*index);
+            let settings = Settings {
+                flags: window.flags,
+                scale: self.options.task_scale,
+                zero_suppress: self.options.zero_suppress,
+                time_unit: TimeUnit::from_scale(self.options.tics_scaled),
+                cpu_scale: sample.scale,
+                cpu_maximum: self.cpu_maximum,
+                memory_total: sample.memory.map(|(memory, _)| memory.total / 1024),
+            };
+            let area = TaskArea {
+                window,
+                columns,
+                user: self.options.group_user(*index),
+                remaining,
+                windows: i64::try_from(self.layouts.len() - position)
+                    .expect("at most four windows"),
+                settings: &settings,
+            };
+            let rows = sample
+                .tasks
+                .iter()
+                .map(|&(task, delta)| Row {
+                    task,
+                    delta,
+                    level: 0,
+                })
+                .collect();
+            remaining -= draw(&area, rows, &mut self.scroll[*index], &mut context);
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use darwin_proc::{CalendarTime, Pid, Uid};
     use pretty_assertions::assert_eq;
-    use procps_core::{Charset, FieldGroup, Process};
+    use procps_core::{Charset, FieldGroup, Process, SnapshotRequest};
     use rstest::rstest;
 
     use super::{Frames, Invocation, Screen, selection};
     use crate::{
         system::{System, testing::system},
         top::{
+            config::Config,
             fields::Field,
             options::{Options, Window, WindowFlags},
             sample::{
@@ -472,6 +547,16 @@ mod tests {
         }
     }
 
+    pub(in crate::top) fn request(options: &Options) -> SnapshotRequest {
+        let system = system();
+        let invocation = invocation(&system);
+        let screen = Screen {
+            columns: 80,
+            rows: 24,
+        };
+        Frames::new(options, &invocation, screen, 1).plan().request
+    }
+
     fn tasks(options: &Options, columns: usize, process: Process) -> String {
         let system = system();
         let invocation = invocation(&system);
@@ -479,10 +564,115 @@ mod tests {
         let mut frames = Frames::new(options, &invocation, screen, 1);
         let snapshot = snapshot(3_723.0, vec![process], host(&[]));
         let sample = Sampler::default().sample(&snapshot, &selection(options), options.cpu_mode);
-        let bytes = frames.render(sample, None, |_, area, rows, scroll, context| {
-            area.write(rows, screen.rows, scroll, context)
+        let mut bytes = Vec::new();
+        frames.tasks(&sample, None, 0, |area, rows, scroll, context| {
+            area.write(rows, scroll, context, &mut bytes)
         });
         String::from_utf8(bytes).expect("ASCII task area")
+    }
+
+    fn alternate() -> Options {
+        let mut config = Config {
+            alternate: true,
+            current: 1,
+            ..Config::default()
+        };
+        for saved in &mut config.windows {
+            saved.window = Window {
+                fields: vec![(Field::Pid, true), (Field::Command, true)],
+                flags: WindowFlags::SHOW_TASKON
+                    | WindowFlags::SHOW_IDLEPS
+                    | WindowFlags::SHOW_JRNUMS,
+                sort: Field::Pid,
+                ..Window::default()
+            };
+        }
+        Options::from(config)
+    }
+
+    #[rstest]
+    #[case::equal_shares(14, 0, false, [3, 3, 4, 4])]
+    #[case::filtered(14, 0, true, [1, 4, 4, 5])]
+    #[case::explicit_limit(14, 10, false, [11, 1, 1, 1])]
+    #[case::overcommitted(14, 30, false, [14, 0, 0, 0])]
+    #[case::headers_only(2, 0, false, [1, 1, 0, 0])]
+    fn alternate_windows_share_only_the_lines_still_unused(
+        #[case] remaining: i64,
+        #[case] limit: usize,
+        #[case] filtered: bool,
+        #[case] expected: [usize; 4],
+    ) {
+        let mut options = alternate();
+        let first = &mut options.saved.as_mut().expect("configuration").windows[0].window;
+        first.max_tasks = limit;
+        if filtered {
+            first
+                .filters
+                .add(true, b"PID=99")
+                .expect("valid PID filter");
+        }
+        let system = system();
+        let invocation = invocation(&system);
+        let screen = Screen {
+            columns: 7,
+            rows: remaining + 1,
+        };
+        let mut frames = Frames::new(&options, &invocation, screen, 1);
+        let processes = (1..=20).map(|pid| busy(pid, 0, 0, 0)).collect();
+        let snapshot = snapshot(1.0, processes, host(&[]));
+        let sample = Sampler::default().sample(&snapshot, &selection(&options), options.cpu_mode);
+        let (lines, message) = frames.styled(&sample, None);
+        let mut heights = [0; 4];
+        let mut index = 0;
+        for line in &lines[message + 1..] {
+            if let digit @ b'1'..=b'4' = line.as_bytes()[0] {
+                index = usize::from(digit - b'1');
+            }
+            heights[index] += 1;
+        }
+        assert_eq!(heights, expected);
+    }
+
+    #[test]
+    fn alternate_prefix_affects_fitting_and_highlighting_and_pages_are_per_group() {
+        let mut options = alternate();
+        options.window.flags.insert(WindowFlags::SHOW_HICOLS);
+        let windows = &mut options.saved.as_mut().expect("configuration").windows;
+        windows[2].window.flags.remove(WindowFlags::SHOW_TASKON);
+        windows[3].window.flags.remove(WindowFlags::SHOW_TASKON);
+        let system = system();
+        let invocation = invocation(&system);
+        let screen = Screen {
+            columns: 14,
+            rows: 9,
+        };
+        let mut frames = Frames::new(&options, &invocation, screen, 1);
+        let processes = (1..=6).map(|pid| busy(pid, 0, 0, 0)).collect();
+        let snapshot = snapshot(1.0, processes, host(&[]));
+        let sample = Sampler::default().sample(&snapshot, &selection(&options), options.cpu_mode);
+        frames.styled(&sample, None);
+        let mut scroll = frames.scroll;
+        scroll[1].apply(Movement::PageDown, options.window.flags);
+        scroll[0].apply(Movement::Right, options.window.flags);
+        let mut frames = Frames::with_scroll(&options, &invocation, screen, 1, scroll);
+        let mut expected = vec![
+            Line::default(),
+            Line::new(Style::Header, "1COMMAND      "),
+            Line::new(Style::Task, " busy         "),
+            Line::new(Style::Task, " busy         "),
+            Line::new(Style::Task, " busy         "),
+            Line::new(Style::Header, "2  PID "),
+        ];
+        for pid in 3..=5 {
+            let mut line = Line::new(Style::Task, " ");
+            line.push(Style::Highlight, format!("    {pid} "));
+            expected.push(line);
+        }
+        for (index, line) in expected[1..].iter_mut().enumerate() {
+            line.set_group(index / 4);
+        }
+        assert_eq!(frames.styled(&sample, None), (expected, 0));
+        assert_eq!(frames.columns().collect::<Vec<_>>(), vec![Field::Pid]);
     }
 
     #[test]
@@ -501,7 +691,7 @@ mod tests {
         let mut process = busy(10, 0, 0, 0);
         process.info.comm = "abcdefghijk".into();
         let snapshot = snapshot(1.0, vec![process], host(&[]));
-        let mut scroll = Scroll::default();
+        let mut scroll = [Scroll::default(); 4];
         for (movement, arguments, header, task) in [
             (None, false, "  PID ", "   10 "),
             (Some(Movement::Right), true, "COMMAND   ", "[abcdefg+ "),
@@ -510,7 +700,7 @@ mod tests {
             (Some(Movement::Left), true, "COMMAND   ", "hijk]     "),
         ] {
             if let Some(movement) = movement {
-                scroll.apply(movement, options.window.flags);
+                scroll[0].apply(movement, options.window.flags);
             }
             let mut frames = Frames::with_scroll(&options, &invocation, screen, 1, scroll);
             assert!(frames.window.flags.contains(WindowFlags::VIEW_SCROLL));
@@ -520,8 +710,9 @@ mod tests {
             );
             let sample =
                 Sampler::default().sample(&snapshot, &selection(&options), options.cpu_mode);
-            let lines = frames.render(sample, None, |_, area, rows, scroll, context| {
-                area.styled(rows, screen.rows, scroll, context)
+            let mut lines = Vec::new();
+            frames.tasks(&sample, None, 0, |area, rows, scroll, context| {
+                area.styled(rows, scroll, context, &mut lines)
             });
             scroll = frames.scroll;
             assert_eq!(
@@ -533,15 +724,15 @@ mod tests {
             );
         }
         assert_eq!(
-            scroll.coordinates(80),
+            scroll[0].coordinates(80),
             Line::new(
                 Style::Normal,
                 "  scroll coordinates: y = 1/1 (tasks), x = 2/2 (fields) + 8"
             )
         );
-        scroll.apply(Movement::Home, options.window.flags);
+        scroll[0].apply(Movement::Home, options.window.flags);
         let frames = Frames::with_scroll(&options, &invocation, screen, 1, scroll);
-        assert_eq!(frames.columns.fields, vec![(Field::Pid, 5)]);
+        assert_eq!(frames.columns().collect::<Vec<_>>(), vec![Field::Pid]);
     }
 
     #[rstest]

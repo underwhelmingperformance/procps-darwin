@@ -25,12 +25,12 @@ use super::{
     fields::Field,
     filters::Filters,
     frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
-    input::{Action, FilterPrompt, Input, Sort, View},
+    input::{Action, FilterPrompt, Groups, Input, Sort, View},
     options::{Filter, Options, Window, WindowFlags},
     parser::user_filter,
     sample::Sampler,
     screen::{Cursor, Line, Renderer, Style},
-    summary::{Screen, Summary},
+    summary::Screen,
     terminfo::Capabilities,
     toggle::Toggle,
     window::Scroll,
@@ -78,7 +78,7 @@ struct Display {
     message: usize,
     has_tasks: bool,
     columns: Vec<Field>,
-    scroll: Scroll,
+    scroll: [Scroll; 4],
 }
 
 impl Sort {
@@ -105,21 +105,23 @@ impl Sort {
 }
 
 impl Display {
-    fn invalidate_fields(&mut self) {
+    fn invalidate_fields(&mut self, current: usize) {
         self.lines.truncate(self.message + 1);
         self.columns.clear();
-        self.scroll.reset_fields();
-        self.scroll.rescan();
+        self.scroll[current].reset_fields();
+        self.scroll[current].rescan();
     }
 
-    fn overlay(&mut self, view: View, screen: Screen, flags: WindowFlags) -> Cursor {
+    fn overlay(&mut self, view: View, screen: Screen, options: &Options) -> Cursor {
         let row = self.message;
         let Some(line) = self.lines.get_mut(row) else {
             return Cursor::Monitor;
         };
         match view {
-            View::Monitor if flags.contains(WindowFlags::VIEW_SCROLL) => {
-                *line = self.scroll.coordinates(screen.columns);
+            View::Monitor
+                if options.visible() && options.window.flags.contains(WindowFlags::VIEW_SCROLL) =>
+            {
+                *line = self.scroll[options.current()].coordinates(screen.columns);
                 Cursor::Hidden {
                     row,
                     column: line.as_bytes().len(),
@@ -162,23 +164,11 @@ impl Display {
         options: &Options,
         reading: &Reading,
     ) {
-        let screen = frames.screen;
         let sample = sampler.sample(&reading.snapshot, &selection(options), options.cpu_mode);
         self.has_tasks = !sample.tasks.is_empty();
-        self.lines = frames.render(
-            sample,
-            reading.peers.as_ref(),
-            |facts, area, rows, scroll, context| {
-                let (mut lines, used) = Summary::styled(facts, screen, area.window);
-                self.columns.clear();
-                self.columns
-                    .extend(area.columns.fields.iter().map(|&(field, _)| field));
-                self.message = lines.len();
-                lines.push(Line::default());
-                lines.extend(area.styled(rows, screen.rows - used - 1, scroll, context));
-                lines
-            },
-        );
+        (self.lines, self.message) = frames.styled(&sample, reading.peers.as_ref());
+        self.columns.clear();
+        self.columns.extend(frames.columns());
         self.scroll = frames.scroll;
     }
 }
@@ -264,9 +254,7 @@ impl<'a> Monitor<'a> {
             let (lines, cursor) = editor.render(&self.options.window, &group, self.screen);
             return self.renderer.render(stdout, self.screen, &lines, cursor);
         }
-        let cursor = self
-            .display
-            .overlay(view, self.screen, self.options.window.flags);
+        let cursor = self.display.overlay(view, self.screen, &self.options);
         self.renderer
             .render(stdout, self.screen, &self.display.lines, cursor)
     }
@@ -306,8 +294,8 @@ impl<'a> Monitor<'a> {
         }
         self.options.tics_scaled = 0;
         self.options.filter = Filter::All;
-        self.display.invalidate_fields();
-        self.display.scroll = Scroll::default();
+        self.display.invalidate_fields(self.options.current());
+        self.display.scroll[self.options.current()] = Scroll::default();
         self.replan();
     }
 
@@ -336,7 +324,7 @@ impl<'a> Monitor<'a> {
                 .map(|error| error.to_string()),
             FilterPrompt::Summary => None,
         };
-        self.display.scroll.rescan();
+        self.display.scroll[self.options.current()].rescan();
         self.replan();
         if let Some(message) = error {
             self.input.defer_message(message);
@@ -354,12 +342,14 @@ impl<'a> Monitor<'a> {
         let message = command.apply(&mut self.options, types);
         if command == Toggle::Threads {
             self.processors = None;
-            self.display.scroll.reset_tasks();
+            for scroll in &mut self.display.scroll {
+                scroll.reset_tasks();
+            }
         }
         if command == Toggle::Colours {
             self.renderer.set_palette(&self.options);
         }
-        self.display.scroll.rescan();
+        self.display.scroll[self.options.current()].rescan();
         self.replan();
         if let Some(message) = message {
             self.input.defer_message(message.to_owned());
@@ -380,8 +370,91 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    fn save(&mut self) {
+        let settings = Config::for_save(&self.options, self.input.delay());
+        let path = self.file.destination.display();
+        let message = match self.file.save(&settings.encode()) {
+            Ok(()) => format!("Wrote configuration to '{path}'"),
+            Err(error) => format!(
+                "Failed '{path}' open: {}",
+                crate::strerror::describe(&error)
+            ),
+        };
+        if self.count == 0 {
+            self.startup_message = Some(message);
+            return;
+        }
+        self.input.defer_message(message);
+        self.due = None;
+        self.redraw = true;
+    }
+
+    fn groups(&mut self, command: Groups) -> Action {
+        let current = self.options.current();
+        let config = self.options.saved.get_or_insert_with(Default::default);
+        match command {
+            Groups::Alternate => config.alternate = !config.alternate,
+            Groups::Select(index) => self.options.select_group(index),
+            Groups::Cycle(forward) => self
+                .options
+                .select_group((current + if forward { 1 } else { 3 }) % 4),
+            _ if !config.alternate => {
+                self.input
+                    .defer_message("Command disabled, 'A' mode required".to_owned());
+                return Action::Redraw;
+            }
+            Groups::Next => self.options.select_group((current + 1) % 4),
+            Groups::Previous => self.options.select_group((current + 3) % 4),
+            Groups::Toggle => self.options.window.flags.toggle(WindowFlags::SHOW_TASKON),
+            Groups::Invert => {
+                self.options.window.flags.toggle(WindowFlags::SHOW_TASKON);
+                for (index, saved) in config.windows.iter_mut().enumerate() {
+                    if index != current {
+                        saved.window.flags.toggle(WindowFlags::SHOW_TASKON);
+                    }
+                }
+            }
+            Groups::ResetAll => {
+                for index in 0..4 {
+                    self.options.select_group(index);
+                    self.reset();
+                }
+                self.options.select_group(current);
+            }
+        }
+        self.renderer.set_palette(&self.options);
+        self.display.columns.clear();
+        self.display.lines.clear();
+        self.display.lines.push(Line::default());
+        self.display.message = 0;
+        self.display.repaint_on_refresh = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.input.change_group(&self.options)
+    }
+
     fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
+        if !self.options.visible() && action.needs_visible_window() {
+            let label = self.options.group_label();
+            self.input.defer_message(format!(
+                "Command disabled, activate {} with '-' or '_'",
+                String::from_utf8_lossy(&label)
+            ));
+            self.due = None;
+            self.redraw = true;
+            return Ok(false);
+        }
         match action {
+            Action::Groups(command) => {
+                let next = self.groups(command);
+                return self.action(next, stdout);
+            }
+            Action::WindowHelp => {
+                let config = self.options.saved.get_or_insert_with(Default::default);
+                self.input
+                    .windows(std::array::from_fn(|i| config.windows[i].name.clone()));
+                self.due = None;
+                self.redraw = true;
+            }
             Action::Quit => return Ok(true),
             Action::None => (),
             Action::Reset => self.reset(),
@@ -402,8 +475,7 @@ impl<'a> Monitor<'a> {
             }
             Action::Palette(editor, done) => self.palette(editor, done),
             Action::Idle => {
-                self.display
-                    .scroll
+                self.display.scroll[self.options.current()]
                     .toggle_idle(&mut self.options.window.flags);
                 self.replan();
             }
@@ -415,12 +487,11 @@ impl<'a> Monitor<'a> {
             Action::ApplyFilter(prompt, line) => self.apply_filter(prompt, &line),
             Action::Sort(sort) => {
                 sort.apply(&mut self.options.window, &self.display.columns);
-                self.display.scroll.rescan();
+                self.display.scroll[self.options.current()].rescan();
                 self.replan();
             }
             Action::Scroll(movement) => {
-                self.display
-                    .scroll
+                self.display.scroll[self.options.current()]
                     .apply(movement, self.options.window.flags);
                 self.replan();
             }
@@ -435,29 +506,12 @@ impl<'a> Monitor<'a> {
             }
             Action::Edit(key) => {
                 if self.input.edit_field(key, &mut self.options.window) {
-                    self.display.invalidate_fields();
+                    self.display.invalidate_fields(self.options.current());
                     self.generation = self.generation.wrapping_add(1);
                 }
                 self.redraw = true;
             }
-            Action::Save => {
-                let settings = Config::for_save(&self.options, self.input.delay());
-                let path = self.file.destination.display();
-                let message = match self.file.save(&settings.encode()) {
-                    Ok(()) => format!("Wrote configuration to '{path}'"),
-                    Err(error) => format!(
-                        "Failed '{path}' open: {}",
-                        crate::strerror::describe(&error)
-                    ),
-                };
-                if self.count == 0 {
-                    self.startup_message = Some(message);
-                    return Ok(false);
-                }
-                self.input.defer_message(message);
-                self.due = None;
-                self.redraw = true;
-            }
+            Action::Save => self.save(),
             Action::Redraw => {
                 self.due = None;
                 self.paint(stdout)?;
@@ -1020,6 +1074,71 @@ mod tests {
         assert_eq!(monitor.feed(b"W", expiry), super::Action::Save);
         let config = super::Config::for_save(&monitor.options, monitor.input.delay());
         assert_eq!(config, super::Config::default());
+    }
+
+    #[test]
+    fn group_changes_keep_user_selection_local_and_save_field_edits() -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let user = UserFilter {
+            uid: 16,
+            matching: UserMatch::Effective,
+            include: true,
+        };
+        let options = Options {
+            filter: Filter::User(user),
+            ..Options::default()
+        };
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        monitor.count = 1;
+        monitor.display.has_tasks = true;
+        let mut output = Vec::new();
+        // The test terminfo entry defines BackTab as "ab".
+        monitor.input = super::Input::new(&monitor.options);
+        let mut press = |monitor: &mut Monitor<'_>, key: u8| -> std::io::Result<()> {
+            let action = monitor.feed(&[key], Instant::now());
+            assert!(!monitor.action(action, &mut output)?);
+            Ok(())
+        };
+        for key in b"fa" {
+            press(&mut monitor, *key)?;
+        }
+        assert_eq!(monitor.options.filter, Filter::All);
+        for key in b"dqhH1\r" {
+            press(&mut monitor, *key)?;
+        }
+        let saved = super::Config::for_save(&monitor.options, monitor.input.delay());
+        let mut expected = super::Config::default();
+        expected.windows[1].window.fields[0].1 = false;
+        assert_eq!(
+            (saved, monitor.options.filter),
+            (expected, Filter::User(user))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_group_prompt_works_while_an_alternate_frame_is_pending() -> std::io::Result<()> {
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut monitor = Monitor::new(
+            Options::default(),
+            &invocation,
+            &caps,
+            super::ConfigFile::default(),
+        );
+        monitor.count = 1;
+        monitor.display.has_tasks = true;
+        monitor.display.lines = vec![Line::default(), Line::new(Style::Header, "PID")];
+        let mut output = Vec::new();
+        for key in b"Ag" {
+            let action = monitor.feed(&[*key], Instant::now());
+            assert!(!monitor.action(action, &mut output)?);
+        }
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("Choose field group"), "{text}");
+        assert!(!text.contains("PID"), "{text}");
+        Ok(())
     }
 
     #[test]

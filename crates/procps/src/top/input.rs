@@ -51,11 +51,45 @@ pub(super) enum Action {
     Edit(EditKey),
     Scroll(Movement),
     Coordinates,
+    Groups(Groups),
+    WindowHelp,
     OpenFilter(FilterPrompt),
     ApplyFilter(FilterPrompt, String),
     Idle,
     Reset,
     Quit,
+}
+
+impl Action {
+    pub(super) fn needs_visible_window(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle
+                | Self::Coordinates
+                | Self::Scroll(_)
+                | Self::OpenFilter(_)
+                | Self::Sort(Sort::Previous | Sort::Next | Sort::Reverse)
+                | Self::Toggle(
+                    Toggle::Command
+                        | Toggle::Column
+                        | Toggle::Rows
+                        | Toggle::Colours
+                        | Toggle::Forest
+                )
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Groups {
+    Alternate,
+    Cycle(bool),
+    Select(usize),
+    Next,
+    Previous,
+    Toggle,
+    Invert,
+    ResetAll,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +171,8 @@ pub(super) enum View {
 enum Page {
     Monitor,
     Help,
+    Choose,
+    Windows([Vec<u8>; 4]),
     Fields(FieldEditor),
     Colours(ColourEditor),
     Editing {
@@ -169,14 +205,7 @@ impl Input {
             page: Page::Monitor,
             secure: options.secure,
             cumulative: options.window.flags.contains(WindowFlags::SHOW_CTIMES),
-            window: options.saved.as_deref().map_or_else(
-                || b"1:Def".to_vec(),
-                |config| {
-                    let mut label = format!("{}:", config.current + 1).into_bytes();
-                    label.extend(&config.windows[config.current].name);
-                    label
-                },
-            ),
+            window: options.group_label(),
             delay: options.delay,
             history: Vec::new(),
             overwrite: false,
@@ -251,6 +280,21 @@ impl Input {
         result
     }
 
+    pub(super) fn windows(&mut self, groups: [Vec<u8>; 4]) {
+        self.page = Page::Windows(groups);
+    }
+
+    pub(super) fn change_group(&mut self, options: &Options) -> Action {
+        self.window = options.group_label();
+        self.cumulative = options.window.flags.contains(WindowFlags::SHOW_CTIMES);
+        match self.page {
+            Page::Fields(_) => Action::Fields,
+            Page::Colours(_) => Action::Colours,
+            Page::Windows(_) => Action::Redraw,
+            _ => Action::Refresh,
+        }
+    }
+
     pub(super) fn open_fields(&mut self, window: &Window) {
         self.page = Page::Fields(FieldEditor::new(window));
     }
@@ -266,6 +310,18 @@ impl Input {
         match &self.page {
             Page::Monitor => View::Monitor,
             Page::Help => View::Help { lines: self.help() },
+            Page::Windows(groups) => View::Help {
+                lines: self.window_help(groups),
+            },
+            Page::Choose => {
+                let label = prompt("Choose field group (1 - 4)", columns);
+                View::Prompt {
+                    cursor: label.len(),
+                    label,
+                    text: String::new(),
+                    overwrite: false,
+                }
+            }
             Page::Colours(editor) => View::Colours {
                 editor: *editor,
                 group: self.window.clone(),
@@ -364,10 +420,57 @@ impl Input {
                 Style::Normal,
                 "  1,5,t,m      CPUs, core types, task states and memory",
             ),
+            Line::new(
+                Style::Normal,
+                "  A,g,a,w      Toggle windows, select a group or cycle groups",
+            ),
+            Line::new(
+                Style::Normal,
+                "  -,_          Toggle one window or invert all; H for window help",
+            ),
             Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
             Line::default(),
             Line::new(Style::Normal, "Type 'q' or <Esc> to continue "),
+        ]);
+        lines
+    }
+
+    fn window_help(&self, groups: &[Vec<u8>; 4]) -> Vec<Line> {
+        let mut title = Line::new(Style::Bold, "Help for Windows / Field Groups");
+        title.push(Style::Normal, " - Current Window: ");
+        title.push(Style::Header, &self.window);
+        let mut lines = vec![
+            title,
+            Line::default(),
+            Line::new(
+                Style::Normal,
+                "  A       Switch between single and alternate display",
+            ),
+            Line::new(Style::Normal, "  g       Choose a field group by number"),
+        ];
+        for (index, name) in groups.iter().enumerate() {
+            let mut group = Line::new(Style::Bold, format!("          {} = ", index + 1));
+            group.push(Style::Normal, name);
+            lines.push(group);
+        }
+        lines.extend([
+            Line::default(),
+            Line::new(Style::Bold, "In alternate display mode:"),
+            Line::new(Style::Normal, "  a,w     Select the next or previous group"),
+            Line::new(
+                Style::Normal,
+                "  -,_     Toggle the current window or invert all windows",
+            ),
+            Line::new(
+                Style::Normal,
+                "  =,+     Reset the current window or all windows",
+            ),
+            Line::default(),
+            Line::new(
+                Style::Normal,
+                "Use 1 to 4, a or w now. Press Enter to return ",
+            ),
         ]);
         lines
     }
@@ -402,9 +505,12 @@ impl Input {
     pub(super) fn resize(&mut self) -> Action {
         self.clear_key();
         match self.page {
-            Page::Help | Page::Fields(_) | Page::Colours(_) | Page::Message { .. } => {
-                Action::Redraw
-            }
+            Page::Help
+            | Page::Windows(_)
+            | Page::Choose
+            | Page::Fields(_)
+            | Page::Colours(_)
+            | Page::Message { .. } => Action::Redraw,
             Page::Editing {
                 filter: Some(prompt @ FilterPrompt::User(_)),
                 ..
@@ -456,7 +562,20 @@ impl Input {
                     self.page = Page::Monitor;
                     return Action::Refresh;
                 }
+                Page::Help if key == Key::Character('H') => return Action::WindowHelp,
                 Page::Help => return Action::Redraw,
+                Page::Choose => {
+                    self.page = Page::Monitor;
+                    return key.group().map_or(Action::Refresh, Action::Groups);
+                }
+                Page::Windows(_) if matches!(key, Key::Enter | Key::Character('q')) => {
+                    self.page = Page::Monitor;
+                    return Action::Refresh;
+                }
+                Page::Windows(_) => return key.group().map_or(Action::Redraw, Action::Groups),
+                Page::Fields(_) | Page::Colours(_) if matches!(key, Key::Character('a' | 'w')) => {
+                    return Action::Groups(Groups::Cycle(key == Key::Character('a')));
+                }
                 Page::Colours(_) => {
                     let command = match key {
                         Key::Up => ColourKey::Up,
@@ -510,6 +629,13 @@ impl Input {
             Key::Character(' ') | Key::Enter => return Action::Refresh,
             Key::Character('h' | '?') => Page::Help,
             Key::Character('f') => return Action::Fields,
+            Key::Character('g') => Page::Choose,
+            Key::Character('A') => return Action::Groups(Groups::Alternate),
+            Key::Character('a') => return Action::Groups(Groups::Next),
+            Key::Character('w') => return Action::Groups(Groups::Previous),
+            Key::Character('-') => return Action::Groups(Groups::Toggle),
+            Key::Character('_') => return Action::Groups(Groups::Invert),
+            Key::Character('+') => return Action::Groups(Groups::ResetAll),
             Key::Character('Z') => return Action::Colours,
             Key::Character('C') => return Action::Coordinates,
             Key::Character('d' | 's') if self.secure => {
@@ -603,6 +729,14 @@ enum Key {
 }
 
 impl Key {
+    fn group(self) -> Option<Groups> {
+        match self {
+            Self::Character(ch @ '1'..='4') => Some(Groups::Select(ch as usize - '1' as usize)),
+            Self::Character(ch @ ('a' | 'w')) => Some(Groups::Cycle(ch == 'a')),
+            _ => None,
+        }
+    }
+
     fn toggle(self) -> Option<Toggle> {
         Some(match self {
             Self::Character('c') => Toggle::Command,
@@ -892,6 +1026,8 @@ mod tests {
             "  c,H,V        Toggle command lines, threads and forest view".into(),
             "  x,y,z,Z      Highlight sort column or running tasks; toggle or edit colours".into(),
             "  1,5,t,m      CPUs, core types, task states and memory".into(),
+            "  A,g,a,w      Toggle windows, select a group or cycle groups".into(),
+            "  -,_          Toggle one window or invert all; H for window help".into(),
             "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),

@@ -17,7 +17,7 @@ use crate::{
         frame::{Frames, Invocation, PRIMING, Plan, selection},
         options::{Options, Width},
         sample::Sampler,
-        summary::{Screen, Summary},
+        summary::Screen,
     },
 };
 
@@ -125,16 +125,7 @@ pub(crate) fn run(
         let _refresh = tracing::debug_span!("refresh", frame = count).entered();
         let reading = plan.collect(source)?;
         let sample = sampler.sample(&reading.snapshot, &selection, options.cpu_mode);
-        let bytes = frames.render(
-            sample,
-            reading.peers.as_ref(),
-            |facts, area, rows, scroll, context| {
-                let (summary, summary_rows) = Summary::write(facts, screen, area.window);
-                let lines = screen.rows - summary_rows - 1;
-                let tasks = area.write(rows, lines, scroll, context);
-                [summary, tasks, b"\n\n".to_vec()].concat()
-            },
-        );
+        let bytes = frames.write(&sample, reading.peers.as_ref());
         let _ = stdout.write_all(&bytes);
         let _ = stdout.flush();
 
@@ -168,12 +159,12 @@ mod tests {
             testing::{FakeSystem, system},
         },
         top::{
+            config::Config,
             fields::Field,
-            frame::{cpu_maximum, finished, request},
+            frame::{cpu_maximum, finished, tests::request},
             options::{CpuMode, Filter, Mode, Options, Scale, Tasks, Width, Window, WindowFlags},
             sample::tests::{busy, snapshot, system as host, ticks},
             summary::Screen,
-            window::Columns,
         },
     };
 
@@ -321,6 +312,124 @@ mod tests {
             iterations: NonZeroU32::new(1),
             ..Options::default()
         }
+    }
+
+    fn alternate() -> Options {
+        let mut config = Config {
+            alternate: true,
+            current: 2,
+            ..Config::default()
+        };
+        for saved in &mut config.windows {
+            saved.window = Window {
+                fields: vec![(Field::Pid, true)],
+                flags: WindowFlags::SHOW_JRNUMS
+                    | WindowFlags::SHOW_TASKON
+                    | WindowFlags::SHOW_IDLEPS,
+                sort: Field::Pid,
+                ..Window::default()
+            };
+        }
+        config.windows[0].window.fields.push((Field::Cpu, true));
+        config.windows[1]
+            .window
+            .flags
+            .insert(WindowFlags::QSRT_NORMAL);
+        config.windows[3].window.fields.push((Field::Cpu, true));
+        config.windows[3]
+            .window
+            .filters
+            .add(true, b"PID=10")
+            .expect("valid PID filter");
+        let mut options = Options {
+            mode: Mode::Batch,
+            iterations: NonZeroU32::new(1),
+            ..Options::from(config)
+        };
+        options.window.flags.remove(WindowFlags::SHOW_TASKON);
+        options.window.flags.insert(WindowFlags::VIEW_LOADAV);
+        options
+    }
+
+    #[test]
+    fn alternate_groups_share_one_sample_but_sort_and_filter_independently()
+    -> Result<(), SourceError> {
+        let mut options = alternate();
+        let processes = |ticks| vec![busy(10, ticks, 0, 0), busy(20, ticks, 0, 0)];
+        options.window.flags.insert(WindowFlags::VIEW_STATES);
+        assert_eq!(
+            frames(&options, processes)?,
+            "3:Mem - 22:15:01 up 1 min,  1 user,  load average: 0.72, 0.96, 1.00\n\
+             Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie\n\
+             %Cpu0  :  30.0/10.0   40[            ]   %Cpu1  :  10.0/0.0    10[            ] \n\n\
+             1  PID  %CPU\n    10  30.0\n    20  30.0\n\
+             2  PID\n    20\n    10\n\
+             4  PID  %CPU\n    10  30.0\n\n"
+        );
+        options.window.flags.remove(WindowFlags::VIEW_STATES);
+        let config = options.saved.as_mut().expect("alternate configuration");
+        for saved in &mut config.windows {
+            saved.window.flags.remove(WindowFlags::SHOW_TASKON);
+        }
+        assert_eq!(
+            request(&options),
+            SnapshotRequest::default()
+                .with(FieldGroup::Usage)
+                .with(FieldGroup::Threads)
+                .with_system()
+        );
+        assert_eq!(
+            frames(&options, processes)?,
+            "3:Mem - 22:15:01 up 1 min,  1 user,  load average: 0.72, 0.96, 1.00\n\n\n"
+        );
+        options
+            .saved
+            .as_mut()
+            .expect("alternate configuration")
+            .alternate = false;
+        assert_eq!(
+            frames(&options, processes)?,
+            "top - 22:15:01 up 1 min,  1 user,  load average: 0.72, 0.96, 1.00\n\n  PID\n   10\n   20\n\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_request_unites_visible_columns_and_sort_keys_including_session_peers()
+    -> Result<(), SourceError> {
+        let mut options = alternate();
+        options.filter = Filter::Pids(vec![Pid::from(10)]);
+        options.window.sort = Field::Environment;
+        options.window.fields.push((Field::OpenFiles, true));
+        let windows = &mut options
+            .saved
+            .as_mut()
+            .expect("alternate configuration")
+            .windows;
+        windows[0].window.sort = Field::Command;
+        windows[0].window.flags.insert(WindowFlags::SHOW_CMDLIN);
+        windows[1].window.fields.push((Field::Code, true));
+        windows[3].window.sort = Field::Sid;
+        let mut zombie = busy(10, 0, 0, 0);
+        zombie.info.status = Status::Zombie;
+        let source = Sequence::new(vec![snapshot(100.0, vec![zombie], host(&[ticks(0, 0, 0)]))]);
+        render(&options, &source)?;
+        let prime = SnapshotRequest::default()
+            .with(FieldGroup::Usage)
+            .with_system()
+            .for_processes([Pid::from(10)]);
+        assert_eq!(
+            source.1.take(),
+            vec![
+                prime.clone(),
+                prime
+                    .with(FieldGroup::Threads)
+                    .with(FieldGroup::Arguments)
+                    .with(FieldGroup::RegionTotals),
+                SnapshotRequest::default()
+            ]
+        );
+        Ok(())
     }
 
     /// Records what was written before each flush.
@@ -768,7 +877,7 @@ mod tests {
         options.window.flags.remove(WindowFlags::SHOW_CMDLIN);
         options.window.fields = vec![(Field::Pid, true), (field, true)];
         options.window.sort = Field::Pid;
-        let request = request(&options, &Columns::new(&options.window, 80, 1));
+        let request = request(&options);
 
         assert_eq!(
             FieldGroup::ALL
@@ -926,11 +1035,11 @@ mod tests {
             filter: Filter::Pids(vec![Pid::from(10), Pid::from(20)]),
             ..Options::default()
         };
-        let default = request(&options, &Columns::new(&options.window, 80, 1));
+        let default = request(&options);
         options.window.flags.remove(WindowFlags::SHOW_CMDLIN);
         options.window.fields = vec![(Field::Pid, true), (Field::Code, true), (Field::Used, true)];
         options.window.sort = Field::OpenFiles;
-        let changed = request(&options, &Columns::new(&options.window, 80, 1));
+        let changed = request(&options);
         let groups = |request: &SnapshotRequest| -> Vec<FieldGroup> {
             FieldGroup::ALL
                 .into_iter()

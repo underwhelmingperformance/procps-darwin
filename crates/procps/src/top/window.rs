@@ -8,7 +8,8 @@
 // forest view). Row highlighting follows procps-ng v4.0.8 src/top/top.c
 // (`task_show`), as do wider columns (`zap_fieldstab`). Scrolling follows
 // procps-ng v4.0.8 src/top/top.c (`keys_window`, `window_hlp`, `show_scroll`,
-// `calibrate_fields`), src/top/top.h and src/top/top_nls.c.
+// `calibrate_fields`), src/top/top.h and src/top/top_nls.c. Alternate
+// windows follow v4.0.8 `build_headers`, `task_show` and `frame_hlp`.
 
 use std::{cmp::Reverse, collections::HashMap, fmt::Write};
 
@@ -30,6 +31,8 @@ use crate::{
 pub(crate) struct Columns {
     /// The fields that fit, with their widths (`procflgs` and `maxpflgs`).
     pub(crate) fields: Vec<(Field, usize)>,
+    /// The zero-based group index when the window has a number prefix.
+    group: Option<usize>,
     /// The column header (`columnhdr`).
     pub(crate) header: Vec<u8>,
 }
@@ -40,7 +43,7 @@ impl Columns {
     /// choose them.
     #[cfg(test)]
     pub(crate) fn new(window: &Window, columns: usize, processors: usize) -> Self {
-        Self::with_fixed_widest(window, columns, processors, 0, &mut Scroll::default())
+        Self::with_fixed_widest(window, columns, processors, 0, None, &mut Scroll::default())
     }
 
     pub(super) fn with_fixed_widest(
@@ -48,8 +51,10 @@ impl Columns {
         columns: usize,
         processors: usize,
         fixed_widest: i32,
+        group: Option<usize>,
         scroll: &mut Scroll,
     ) -> Self {
+        let columns = columns.saturating_sub(usize::from(group.is_some()));
         // -1 starts at the base widths. procps-ng's subsequent automatic
         // growth needs truncation history across interactive refreshes and
         // a new batch snapshot plan after each change of widths.
@@ -117,20 +122,25 @@ impl Columns {
             .into_iter()
             .map(|field| (field, fixed(field).unwrap_or(variable_width)))
             .collect();
-        let header = fields
-            .iter()
-            .flat_map(|&(field, width)| {
-                let spec = field.spec();
-                let right = match spec.alignment {
-                    Alignment::Text => window.flags.contains(WindowFlags::SHOW_JRSTRS),
-                    Alignment::Number => window.flags.contains(WindowFlags::SHOW_JRNUMS),
-                };
+        let mut header = Vec::with_capacity(columns + 1);
+        if let Some(index) = group {
+            header.push(b"1234"[index]);
+        }
+        header.extend(fields.iter().flat_map(|&(field, width)| {
+            let spec = field.spec();
+            let right = match spec.alignment {
+                Alignment::Text => window.flags.contains(WindowFlags::SHOW_JRSTRS),
+                Alignment::Number => window.flags.contains(WindowFlags::SHOW_JRNUMS),
+            };
 
-                justify_header(spec.name.as_bytes(), width, right)
-            })
-            .collect();
+            justify_header(spec.name.as_bytes(), width, right)
+        }));
 
-        Self { fields, header }
+        Self {
+            fields,
+            group,
+            header,
+        }
     }
 }
 
@@ -244,7 +254,10 @@ pub(crate) struct Scroll {
     scan: i64,
     before_idle: (i64, i64),
     tasks: i64,
+    /// The window's task limit, before clipping to the screen (`winlines`).
     lines: i64,
+    /// Page movement allows for the header only in single-window mode.
+    page: i64,
     /// Index among all enabled fields, including those off screen (`begpflg`).
     field: usize,
     fields: usize,
@@ -265,6 +278,7 @@ impl Default for Scroll {
             before_idle: (0, 0),
             tasks: 0,
             lines: 0,
+            page: 0,
             field: 0,
             fields: 0,
             end: 0,
@@ -322,8 +336,8 @@ impl Scroll {
             _ if !flags.contains(WindowFlags::SHOW_IDLEPS) => (),
             Movement::Up => self.scan = -1,
             Movement::Down => self.scan = 1,
-            Movement::PageUp if self.first > 0 => self.scan = -(self.lines - 2),
-            Movement::PageDown if self.first < self.tasks - 1 => self.scan = self.lines - 2,
+            Movement::PageUp if self.first > 0 => self.scan = -self.page,
+            Movement::PageDown if self.first < self.tasks - 1 => self.scan = self.page,
             Movement::PageUp | Movement::PageDown => (),
             Movement::Home => {
                 self.first = 0;
@@ -391,6 +405,10 @@ pub(crate) struct TaskArea<'a> {
     pub(crate) columns: &'a Columns,
     /// The user filter of `-u` or `-U`.
     pub(crate) user: Option<&'a UserFilter>,
+    /// Lines still available, including headers.
+    pub(super) remaining: i64,
+    /// Visible windows still to draw, including this one.
+    pub(super) windows: i64,
     /// What the values depend on.
     pub(crate) settings: &'a Settings,
 }
@@ -398,17 +416,15 @@ pub(crate) struct TaskArea<'a> {
 impl TaskArea<'_> {
     /// The lines of the task area, each after a newline, as procps-ng's
     /// `window_show` writes them in batch mode: the column header, then a
-    /// row for each task that fits in `lines` lines. procps-ng removes the
-    /// spaces at the end of each line in batch mode.
+    /// row for each task that fits. Return the number of lines written.
     pub(crate) fn write(
         &self,
         rows: Vec<Row<'_>>,
-        lines: i64,
         scroll: &mut Scroll,
         context: &mut Frame<'_>,
-    ) -> Vec<u8> {
-        let mut output = Vec::new();
-        self.show(rows, lines, scroll, context, |_, bytes, _| {
+        output: &mut Vec<u8>,
+    ) -> i64 {
+        self.show(rows, scroll, context, |_, bytes, _| {
             let end = bytes
                 .iter()
                 .rposition(|&byte| byte != b' ')
@@ -416,46 +432,54 @@ impl TaskArea<'_> {
 
             output.push(b'\n');
             output.extend_from_slice(&bytes[..end]);
-        });
-        output
+        })
     }
 
     /// The header and task rows, including the padding in their last cells.
     pub(crate) fn styled(
         &self,
         rows: Vec<Row<'_>>,
-        lines: i64,
         scroll: &mut Scroll,
         context: &mut Frame<'_>,
-    ) -> Vec<Line> {
-        let mut output = Vec::new();
-        self.show(rows, lines, scroll, context, |style, bytes, highlight| {
-            if let Some(range) = highlight
+        output: &mut Vec<Line>,
+    ) -> i64 {
+        self.show(rows, scroll, context, |style, bytes, highlight| {
+            let mut line = if let Some(range) = highlight
                 && style == Style::Task
             {
                 let mut line = Line::new(style, &bytes[..range.start]);
                 line.push(Style::Highlight, &bytes[range.clone()]);
                 line.push(style, &bytes[range.end..]);
-                output.push(line);
-                return;
+                line
+            } else {
+                Line::new(style, bytes)
+            };
+            if let Some(index) = self.columns.group {
+                line.set_group(index);
             }
-            output.push(Line::new(style, bytes));
-        });
-        output
+            output.push(line);
+        })
     }
 
     fn show(
         &self,
         mut rows: Vec<Row<'_>>,
-        lines: i64,
         scroll: &mut Scroll,
         context: &mut Frame<'_>,
         mut line: impl FnMut(Style, &[u8], Option<std::ops::Range<usize>>),
-    ) {
+    ) -> i64 {
         line(Style::Header, &self.columns.header, None);
         scroll.tasks = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        scroll.lines = if self.window.max_tasks > 0 {
+            i64::try_from(self.window.max_tasks).unwrap_or(i64::MAX)
+        } else if self.columns.group.is_some() {
+            (self.remaining - self.windows) / self.windows
+        } else {
+            self.remaining
+        };
+        scroll.page = scroll.lines - if self.columns.group.is_some() { 1 } else { 2 };
         if rows.is_empty() {
-            return;
+            return 1;
         }
 
         let flags = self.window.flags;
@@ -483,6 +507,9 @@ impl TaskArea<'_> {
         let mut render = |row: &Row<'_>| {
             let mut highlight = None;
             let mut cells = Vec::with_capacity(self.columns.header.len());
+            if self.columns.group.is_some() {
+                cells.push(b' ');
+            }
             for &(field, width) in &self.columns.fields {
                 let value = cell(
                     field,
@@ -507,12 +534,7 @@ impl TaskArea<'_> {
             selected_user(self.user, row)
                 && (self.window.filters.entries().len() == 0 || render(row).is_some())
         });
-        scroll.lines = if self.window.max_tasks > 0 {
-            i64::try_from(self.window.max_tasks).unwrap_or(i64::MAX)
-        } else {
-            lines
-        };
-        let most = lines.min(scroll.lines.saturating_add(1));
+        let most = self.remaining.min(scroll.lines.saturating_add(1));
         let idle = flags.contains(WindowFlags::SHOW_IDLEPS);
         let mut shown = 1;
 
@@ -544,6 +566,7 @@ impl TaskArea<'_> {
             );
             shown += 1;
         }
+        shown
     }
 }
 
@@ -653,7 +676,7 @@ mod tests {
     ) -> String {
         let system = system();
         let mut context = frame(snapshot, &system);
-        let columns = Columns::with_fixed_widest(window, 20, 1, 0, scroll);
+        let columns = Columns::with_fixed_widest(window, 20, 1, 0, None, scroll);
         let settings = Settings {
             flags: window.flags,
             scale: Scale::Mebibytes,
@@ -667,6 +690,8 @@ mod tests {
             window,
             columns: &columns,
             user,
+            remaining: lines,
+            windows: 1,
             settings: &settings,
         };
         let rows = snapshot
@@ -683,7 +708,9 @@ mod tests {
             })
             .collect();
 
-        String::from_utf8_lossy(&area.write(rows, lines, scroll, &mut context)).into_owned()
+        let mut output = Vec::new();
+        area.write(rows, scroll, &mut context, &mut output);
+        String::from_utf8_lossy(&output).into_owned()
     }
 
     #[rstest]
@@ -1197,6 +1224,8 @@ mod tests {
             window: &window,
             columns: &columns,
             user: None,
+            remaining: 3,
+            windows: 1,
             settings: &settings,
         };
         let rows: Vec<_> = snapshot.processes[0]
@@ -1209,17 +1238,25 @@ mod tests {
             })
             .collect();
 
+        let mut lines = Vec::new();
+        area.styled(
+            rows.clone(),
+            &mut Scroll::default(),
+            &mut context,
+            &mut lines,
+        );
         assert_eq!(
-            area.styled(rows.clone(), 3, &mut Scroll::default(), &mut context),
+            lines,
             vec![
                 Line::new(Style::Header, "  PID COMMAND       "),
                 Line::new(Style::Task, "    8 worker        "),
                 Line::new(Style::Highlight, "    9  `- io~6      "),
             ]
         );
+        let mut output = Vec::new();
+        area.write(rows, &mut Scroll::default(), &mut context, &mut output);
         assert_eq!(
-            String::from_utf8_lossy(&area.write(rows, 100, &mut Scroll::default(), &mut context))
-                .into_owned(),
+            String::from_utf8_lossy(&output).into_owned(),
             "\n  PID COMMAND\n    8 worker\n    9  `- io~6"
         );
     }

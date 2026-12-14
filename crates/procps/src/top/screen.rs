@@ -9,6 +9,7 @@
 use std::io::{self, Write};
 
 use crate::top::{
+    config::Config,
     options::{Options, WindowFlags},
     summary::Screen,
     terminfo::Capabilities,
@@ -36,6 +37,7 @@ pub(crate) enum Style {
 pub(crate) struct Line {
     text: Vec<u8>,
     spans: Vec<(Style, usize)>,
+    group: Option<usize>,
 }
 
 impl Line {
@@ -60,6 +62,11 @@ impl Line {
         }
     }
 
+    /// Alternate headers and tasks use the palette of their own group.
+    pub(super) const fn set_group(&mut self, index: usize) {
+        self.group = Some(index);
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.text
     }
@@ -75,7 +82,7 @@ pub(crate) enum Cursor {
     Visible { row: usize, column: usize },
 }
 
-/// The current window's palette, expanded by `capsmk`.
+/// A window's palette, expanded by `capsmk`.
 #[derive(Default, Eq, PartialEq)]
 struct Palette {
     summary: Vec<u8>,
@@ -87,8 +94,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(caps: &Capabilities, options: &Options) -> Self {
-        let flags = options.window.flags;
+    fn new(caps: &Capabilities, flags: WindowFlags, colours: [i16; 5]) -> Self {
         let colour = |index| {
             if flags.contains(WindowFlags::SHOW_COLORS)
                 && let Ok(index) = u8::try_from(index)
@@ -104,10 +110,7 @@ impl Palette {
         } else {
             caps.bold().to_vec()
         };
-        let [summary, messages, heading, task, xy] =
-            options.saved.as_deref().map_or([1, 1, 3, -1, 1], |config| {
-                config.windows[config.current].colours
-            });
+        let [summary, messages, heading, task, xy] = colours;
         let mut highlight = colour(xy);
         if flags.contains(WindowFlags::SHOW_HIBOLD) {
             highlight.extend_from_slice(&bold);
@@ -170,7 +173,8 @@ fn literal(out: &mut Vec<u8>, text: &[u8], mut room: usize) -> (usize, bool) {
 /// Only the last successful paint on an addressable terminal is reusable.
 pub(crate) struct Renderer<'a> {
     caps: &'a Capabilities,
-    palette: Palette,
+    palettes: [Palette; 4],
+    current: usize,
     screen: Option<Screen>,
     previous: Vec<Line>,
     last_row_width: usize,
@@ -181,7 +185,8 @@ impl<'a> Renderer<'a> {
     pub(crate) fn new(caps: &'a Capabilities, options: &Options) -> Self {
         let mut renderer = Self {
             caps,
-            palette: Palette::default(),
+            palettes: Default::default(),
+            current: 0,
             screen: None,
             previous: Vec::new(),
             last_row_width: 0,
@@ -193,9 +198,25 @@ impl<'a> Renderer<'a> {
 
     /// A palette change can alter the appearance of otherwise identical lines.
     pub(super) fn set_palette(&mut self, options: &Options) {
-        let palette = Palette::new(self.caps, options);
-        if palette != self.palette {
-            self.palette = palette;
+        let defaults;
+        let config = if let Some(config) = options.saved.as_deref() {
+            config
+        } else {
+            defaults = Config::default();
+            &defaults
+        };
+        let palettes = std::array::from_fn(|index| {
+            let saved = &config.windows[index];
+            let flags = if index == config.current {
+                options.window.flags
+            } else {
+                saved.window.flags
+            };
+            Palette::new(self.caps, flags, saved.colours)
+        });
+        if config.current != self.current || palettes != self.palettes {
+            self.current = config.current;
+            self.palettes = palettes;
             self.invalidate();
         }
     }
@@ -364,7 +385,7 @@ impl<'a> Renderer<'a> {
         for &(style, end) in &line.spans {
             let before = out.len();
             if !self.caps.reset().is_empty() {
-                self.attributes(out, style);
+                self.attributes(out, style, line.group);
             }
             let styled = out.len() != before;
             let (width, fits) = literal(out, &line.text[start..end], columns - cells);
@@ -380,8 +401,8 @@ impl<'a> Renderer<'a> {
         cells
     }
 
-    fn attributes(&self, out: &mut Vec<u8>, style: Style) {
-        let palette = &self.palette;
+    fn attributes(&self, out: &mut Vec<u8>, style: Style, group: Option<usize>) {
+        let palette = &self.palettes[group.unwrap_or(self.current)];
         match style {
             Style::Normal => (),
             Style::Task => out.extend(&palette.task),
@@ -492,7 +513,7 @@ mod tests {
         ]
         .map(|style| {
             let mut bytes = Vec::new();
-            renderer.attributes(&mut bytes, style);
+            renderer.attributes(&mut bytes, style, None);
             String::from_utf8(bytes).expect("test attribute")
         });
         assert_eq!(
@@ -516,13 +537,13 @@ mod tests {
         options.window.flags.insert(WindowFlags::VIEW_NOBOLD);
         let mut renderer = Renderer::new(&caps, &options);
         let mut output = Vec::new();
-        renderer.attributes(&mut output, Style::Prompt);
-        renderer.attributes(&mut output, Style::Highlight);
+        renderer.attributes(&mut output, Style::Prompt, None);
+        renderer.attributes(&mut output, Style::Highlight, None);
         assert_eq!(output, b"fg1offfg1off");
         output.clear();
         options.window.flags.remove(WindowFlags::SHOW_HIBOLD);
         renderer.set_palette(&options);
-        renderer.attributes(&mut output, Style::Highlight);
+        renderer.attributes(&mut output, Style::Highlight, None);
         assert_eq!(output, b"fg1reverse");
     }
 
@@ -544,6 +565,84 @@ mod tests {
         renderer.set_palette(&options);
         renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
         assert_eq!(output, b"<1,0>hide");
+        Ok(())
+    }
+
+    #[test]
+    fn alternate_rows_use_their_own_colours_and_highlight_flags() -> io::Result<()> {
+        let caps = addressed();
+        let mut config = Config {
+            alternate: true,
+            current: 2,
+            ..Config::default()
+        };
+        config.windows[1].colours = [6, 3, 7, 4, 2];
+        config.windows[1]
+            .window
+            .flags
+            .remove(WindowFlags::SHOW_HIBOLD);
+        let mut options = Options::from(config);
+        options.window.flags.remove(WindowFlags::SHOW_COLORS);
+        let mut renderer = Renderer::new(&caps, &options);
+        let mut lines = [
+            Line::new(Style::Summary, "Tasks:"),
+            Line::new(Style::Header, "2 PID"),
+            Line::new(Style::Task, "  "),
+        ];
+        lines[1].set_group(1);
+        lines[2].push(Style::Highlight, "123");
+        lines[2].set_group(1);
+        let mut output = Vec::new();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(
+            output,
+            b"offclear<0,0>Tasks:<1,0>fg7reverse2 PIDoff<2,0>fg4  offfg2reverse123off<2,5>hide"
+        );
+
+        output.clear();
+        lines[2].set_group(2);
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"<2,0>el  bold123off<2,5>hide");
+        Ok(())
+    }
+
+    #[test]
+    fn selection_and_other_groups_palette_edits_repaint_identical_lines() -> io::Result<()> {
+        let caps = addressed();
+        let mut config = Config {
+            alternate: true,
+            ..Config::default()
+        };
+        let mut renderer = Renderer::new(&caps, &Options::from(config.clone()));
+        let mut lines = [
+            Line::new(Style::Message, "!"),
+            Line::new(Style::Header, "4"),
+        ];
+        lines[1].set_group(3);
+        let mut output = Vec::new();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(
+            output,
+            b"offclear<0,0>fg1reverse!off<1,0>fg2reverse4off<2,0>hide"
+        );
+
+        output.clear();
+        config.current = 1;
+        renderer.set_palette(&Options::from(config.clone()));
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(
+            output,
+            b"offclear<0,0>fg6reverse!off<1,0>fg2reverse4off<2,0>hide"
+        );
+
+        output.clear();
+        config.windows[3].colours[2] = 4;
+        renderer.set_palette(&Options::from(config));
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(
+            output,
+            b"offclear<0,0>fg6reverse!off<1,0>fg4reverse4off<2,0>hide"
+        );
         Ok(())
     }
 
