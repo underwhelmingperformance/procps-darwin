@@ -203,6 +203,15 @@ read -r line
 #[case("{ resize = [3, 11] }", r#"{ down = "rows" }"#)]
 #[case("{ resize = [3, 11] }", r#"{ reverse = "reordered" }"#)]
 #[case::visible_thread_ids("{ resize = [3, 11] }", r#"{ threads = "monitor" }"#)]
+#[case::colour_target_outside_editor("{ resize = [3, 11] }", r#"{ colour-target = "H" }"#)]
+#[case::invalid_colour_target(
+    "{ resize = [3, 11] }",
+    r#"{ colour-map = "colours" }, { colour-target = "k" }, { quit = "monitor" }"#
+)]
+#[case::invalid_colour_value(
+    "{ resize = [3, 11] }",
+    r#"{ colour-map = "colours" }, { colour-value = 8 }, { enter = "monitor" }"#
+)]
 #[case::display_key_at_prompt(
     "{ resize = [3, 11] }",
     r#"{ delay = "prompt" }, { colour = "monitor" }"#

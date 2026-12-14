@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Z commits task, summary, message and header colours; q restores the task colour but keeps the highlight"
+command = ["top", "-1", "-c", "-d", "60", "-o", "PID", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 24
+columns = 80
+steps = [
+  { highlight-column = "monitor" },
+  { colour-map = "colours" },
+  { colour-value = 4 },
+  { colour-target = "S" },
+  { colour-value = 2 },
+  { colour-target = "M" },
+  { colour-value = 3 },
+  { colour-target = "H" },
+  { colour-value = 6 },
+  { enter = "monitor" },
+  { colour-map = "colours" },
+  { down = "colours" },
+  { colour-target = "X" },
+  { colour-value = 5 },
+  { quit = "monitor" },
+  { quit = "exit" },
+]

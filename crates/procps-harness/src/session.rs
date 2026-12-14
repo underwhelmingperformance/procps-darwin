@@ -255,11 +255,17 @@ fn lead() -> Result<Report, Error> {
     let (command, output) = if let Some(script) = &request.scenario.terminal {
         pty = Pty::open(script).map_err(io_error)?;
         let pid = arguments.last().expect("validated terminal selection");
-        pty.run(&mut command, script, &request.scenario.mask, pid)
-            .map_err(|error| match error {
-                RunError::Check(message) => Error::PtyRun { message },
-                RunError::Io(source) => io_error(source),
-            })?
+        pty.run(
+            &mut command,
+            script,
+            &request.scenario.mask,
+            pid,
+            &mut names,
+        )
+        .map_err(|error| match error {
+            RunError::Check(message) => Error::PtyRun { message },
+            RunError::Io(source) => io_error(source),
+        })?
     } else {
         let child = command
             .stdin(Stdio::null())
@@ -274,16 +280,16 @@ fn lead() -> Result<Report, Error> {
         return Ok(Report::PidOutOfRange { pid: command });
     }
 
-    names.extend([(COMMAND.to_owned(), command)]);
-
     let mut outcome = Outcome::try_from(output)?;
-    if request.scenario.terminal.is_none() {
+    if request.scenario.terminal.is_some() {
+        // The terminal masks stdout separately for each checkpoint.
+        outcome.stderr = names.mask(&outcome.stderr);
+    } else {
+        names.extend([(COMMAND.to_owned(), command)]);
         outcome.stdout = request.scenario.mask.apply(&outcome.stdout);
+        outcome = outcome.masked(&names);
     }
-    let outcome = Outcome {
-        fixtures: fixtures.finish()?,
-        ..outcome.masked(&names)
-    };
+    outcome.fixtures = fixtures.finish()?;
 
     Ok(Report::Finished { outcome })
 }

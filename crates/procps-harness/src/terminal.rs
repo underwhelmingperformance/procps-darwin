@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     mask::{Mask, TopSummary},
-    scenario::FixtureSpec,
+    pids::PidNames,
+    scenario::{COMMAND, FixtureSpec},
     screen,
     spawn::SpawnAlone,
 };
@@ -59,6 +60,9 @@ enum Step {
     HighlightColumn(Checkpoint),
     HighlightRows(Checkpoint),
     Colour(Checkpoint),
+    ColourMap(Checkpoint),
+    ColourTarget(char),
+    ColourValue(u8),
     EffectiveUser(Checkpoint),
     AnyUser(Checkpoint),
     Escape(Checkpoint),
@@ -103,6 +107,8 @@ enum Checkpoint {
     Columns,
     #[display("fields")]
     Fields,
+    #[display("colours")]
+    Colours,
     #[display("help")]
     Help,
     #[display("prompt")]
@@ -132,7 +138,7 @@ fn monitor_cursor(screen: &vt100::Screen, task: u16) -> bool {
 
 /// A refresh may leave every cell unchanged. Replay it from home so the
 /// update itself must position the cursor, even for a cursor-only refresh.
-fn monitor_update_complete(screen: &vt100::Screen, bytes: &[u8]) -> bool {
+fn update_complete(screen: &vt100::Screen, bytes: &[u8]) -> bool {
     let (rows, columns) = screen.size();
     let mut parser = vt100::Parser::new(rows, columns, 0);
     parser.process(bytes);
@@ -171,11 +177,24 @@ fn monitor_order(screen: &vt100::Screen, pids: &[&str], visible: usize) -> Optio
 }
 
 impl Checkpoint {
+    fn record(self, screen: &vt100::Screen, mask: &Mask, names: &PidNames, output: &mut String) {
+        // The colour preview contains example tasks, not live data. Even
+        // their five-digit PIDs may coincide with the session's PIDs.
+        if self == Self::Colours {
+            screen::record(screen, &self.to_string(), &Mask::default(), output);
+        } else {
+            let mut frame = String::new();
+            screen::record(screen, &self.to_string(), mask, &mut frame);
+            output.push_str(&names.mask(&frame));
+        }
+    }
+
     fn before(self, screen: &vt100::Screen, pids: &[&str]) -> String {
         match self {
             Self::Reordered => monitor_order(screen, pids, pids.len()).unwrap_or_default(),
             // Navigation often changes only the highlight, not the text.
             Self::Fields => screen.contents_formatted_basic(),
+            Self::Colours => screen.contents(),
             _ => String::new(),
         }
     }
@@ -241,6 +260,17 @@ impl Checkpoint {
                 text.contains("Fields Management")
                     && text.contains("* PID")
                     && screen.contents_formatted_basic() != before
+            }
+            Self::Colours => {
+                // A stale footer may still be visible during a repaint.
+                // Wait for the cursor at its end. Darwin does not yet offer
+                // window switching, so its final instruction differs.
+                text.starts_with("Help for color mapping")
+                    && text != before
+                    && input().is_some_and(|line| {
+                        line.ends_with("<Enter> to commit and end ")
+                            || line.ends_with("<Enter> to commit the colour settings and return ")
+                    })
             }
             Self::Help => {
                 !screen.hide_cursor()
@@ -326,8 +356,8 @@ impl Terminal {
         let mut criterion_room = 0;
         for step in &self.steps {
             use Checkpoint::{
-                Columns, Criterion, Exit, Fields, Filter, Filtered, Filters, Help, Monitor, Prompt,
-                Reordered, Rows, Seconds, User,
+                Colours, Columns, Criterion, Exit, Fields, Filter, Filtered, Filters, Help,
+                Monitor, Prompt, Reordered, Rows, Seconds, User,
             };
             current = match (current, step) {
                 (Monitor, Step::Resize([rows, columns])) => {
@@ -373,6 +403,13 @@ impl Terminal {
                     Filtered(*visible)
                 }
                 (Monitor, Step::Help(Help)) => Help,
+                (Monitor, Step::ColourMap(Colours))
+                | (
+                    Colours,
+                    Step::ColourTarget('S' | 'M' | 'H' | 'T' | 'X')
+                    | Step::ColourValue(0..=7)
+                    | Step::Down(Colours),
+                ) => Colours,
                 (
                     Monitor,
                     Step::Reverse(Reordered)
@@ -406,7 +443,8 @@ impl Terminal {
                 | (User, Step::Escape(Monitor))
                 | (Rows, Step::Up(Monitor))
                 | (Columns, Step::Left(Monitor))
-                | (Fields | Help, Step::Quit(Monitor)) => Monitor,
+                | (Colours, Step::Enter(Monitor))
+                | (Fields | Help | Colours, Step::Quit(Monitor)) => Monitor,
                 (Monitor | Filtered(_), Step::Quit(Exit)) => Exit,
                 _ => return Err("unexpected input or checkpoint for this screen"),
             };
@@ -489,6 +527,12 @@ impl Pty {
             Step::HighlightColumn(next) => (b"x", next),
             Step::HighlightRows(next) => (b"y", next),
             Step::Colour(next) => (b"z", next),
+            Step::ColourMap(next) => (b"Z", next),
+            Step::ColourTarget(target) => (
+                &[u8::try_from(target).expect("ASCII target")],
+                Checkpoint::Colours,
+            ),
+            Step::ColourValue(value) => (&[b'0' + value], Checkpoint::Colours),
             Step::EffectiveUser(next) => (b"u", next),
             Step::AnyUser(next) => (b"U", next),
             Step::Escape(next) => (b"\x1b", next),
@@ -526,6 +570,7 @@ impl Pty {
         script: &Terminal,
         mask: &Mask,
         selection: &str,
+        names: &mut PidNames,
     ) -> Result<(u32, Output), RunError> {
         let pids: Vec<_> = selection.split(',').collect();
         let original = tcgetattr(&self.slave).map_err(io::Error::from)?;
@@ -535,6 +580,7 @@ impl Pty {
             .stdout(self.slave.try_clone()?)
             .stderr(Stdio::piped())
             .spawn_alone()?;
+        names.extend([(COMMAND.to_owned(), child.id())]);
         let errors = child.stderr.take().expect("piped stderr");
         nonblocking(&errors)?;
         let mut session = Session {
@@ -552,12 +598,7 @@ impl Pty {
             // Field grids differ in size on Darwin. Synchronise each key on
             // a visible change, then compare the entire resulting monitor.
             if next != Checkpoint::Fields || status.is_some() {
-                screen::record(
-                    session.pty.parser.screen(),
-                    &next.to_string(),
-                    mask,
-                    &mut stdout,
-                );
+                next.record(session.pty.parser.screen(), mask, names, &mut stdout);
             }
             if let Some(status) = status {
                 break status;
@@ -606,6 +647,7 @@ impl Session<'_> {
                 | Checkpoint::Reordered
                 | Checkpoint::Rows
                 | Checkpoint::Columns
+                | Checkpoint::Colours
         )
         .then(Vec::new);
         loop {
@@ -649,7 +691,7 @@ impl Session<'_> {
             if next.reached(screen, pids, &before)
                 && update
                     .as_deref()
-                    .is_none_or(|bytes| monitor_update_complete(screen, bytes))
+                    .is_none_or(|bytes| update_complete(screen, bytes))
             {
                 return Ok(None);
             }
@@ -683,7 +725,55 @@ fn drain(
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+
     use super::Checkpoint;
+    use crate::{mask::Mask, pids::PidNames};
+
+    #[test]
+    fn colours_wait_for_a_changed_preview_and_the_cursor_at_the_end_of_the_footer() {
+        let mut parser = vt100::Parser::new(
+            24.try_into().expect("rows"),
+            80.try_into().expect("columns"),
+            0,
+        );
+        let colours = Checkpoint::Colours;
+        parser.process(b"Help for color mapping\r\ncurrent target is T\x1b[24;1H");
+        assert!(!colours.reached(parser.screen(), &[], ""));
+        parser.process(b"   <Enter> to commit ");
+        assert!(!colours.reached(parser.screen(), &[], ""));
+        parser.process(b"and end ");
+        assert!(colours.reached(parser.screen(), &[], ""));
+        let before = colours.before(parser.screen(), &[]);
+        assert!(!colours.reached(parser.screen(), &[], &before));
+        parser.process(b"\x1b[2;1Hcurrent target is H\x1b[24;1H   <Enter> to commit ");
+        assert!(!colours.reached(parser.screen(), &[], &before));
+        parser.process(b"and end ");
+        assert!(colours.reached(parser.screen(), &[], &before));
+    }
+
+    #[test]
+    fn colours_keep_sample_pids_and_values_even_when_they_match_the_fixture() {
+        let mut parser = vt100::Parser::new(
+            2.try_into().expect("rows"),
+            12.try_into().expect("columns"),
+            0,
+        );
+        parser.process(b"  PID VIRT\r\n\x1b[34m17284 1380");
+        let names: PidNames = [("one".to_owned(), 17284)].into_iter().collect();
+        let mask = Mask {
+            top_columns: vec!["VIRT".to_owned()],
+            ..Mask::default()
+        };
+        let mut output = String::new();
+        Checkpoint::Colours.record(parser.screen(), &mask, &names, &mut output);
+        Checkpoint::Monitor.record(parser.screen(), &mask, &names, &mut output);
+        assert_eq!(
+            output,
+            "colours 12x2 cursor 1,10 visible\n|  PID VIRT  |\n|17284 1380  | 0..10:fg=4\n\
+             monitor 12x2 cursor 1,10 visible\n|  PID VIRT  |\n|{one} ******| 0..10:fg=4\n"
+        );
+    }
 
     #[test]
     fn filter_list_accepts_none_or_a_full_width_truncation() {
