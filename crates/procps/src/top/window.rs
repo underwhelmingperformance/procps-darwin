@@ -463,6 +463,84 @@ impl TaskArea<'_> {
         })
     }
 
+    fn order(&self, rows: &mut Vec<Row<'_>>, context: &mut Frame<'_>) -> CommandLines {
+        let flags = self.window.flags;
+        let mut commands = CommandLines::default();
+        if flags.contains(WindowFlags::SHOW_FOREST) {
+            forest(rows, context);
+        } else if self.window.sort == Field::Command && flags.contains(WindowFlags::SHOW_CMDLIN) {
+            let mut key = |row: &Row<'_>| commands.get(&row.task, context.charset);
+            if flags.contains(WindowFlags::QSRT_NORMAL) {
+                rows.sort_by_cached_key(|row| Reverse(key(row)));
+            } else {
+                rows.sort_by_cached_key(key);
+            }
+        } else {
+            sort(
+                rows,
+                self.window.sort,
+                flags.contains(WindowFlags::QSRT_NORMAL),
+                context,
+                flags,
+            );
+        }
+
+        commands
+    }
+
+    fn render_row(
+        &self,
+        row: &Row<'_>,
+        offset: usize,
+        context: &mut Frame<'_>,
+        commands: &mut CommandLines,
+    ) -> Option<(Vec<u8>, Option<std::ops::Range<usize>>)> {
+        let mut highlight = None;
+        let mut cells = Vec::with_capacity(self.columns.header.len());
+        if self.columns.group.is_some() {
+            cells.push(b' ');
+        }
+        for &(field, width) in &self.columns.fields {
+            let value = cell(field, row, width, context, self.settings, commands, offset);
+            if !self.window.filters.matches(field, &value) {
+                return None;
+            }
+            if field == self.window.sort && self.window.flags.contains(WindowFlags::SHOW_HICOLS) {
+                highlight = Some(cells.len()..cells.len() + value.len());
+            }
+            cells.extend(value);
+        }
+        Some((cells, highlight))
+    }
+
+    pub(super) fn find(
+        &self,
+        mut rows: Vec<Row<'_>>,
+        scroll: &mut Scroll,
+        context: &mut Frame<'_>,
+        query: &[u8],
+        found: &mut bool,
+    ) -> bool {
+        let mut commands = self.order(&mut rows, context);
+        let start = usize::try_from(scroll.first).unwrap_or(0);
+        for (index, row) in rows.iter().enumerate().skip(start) {
+            let Some((cells, _)) = self.render_row(row, scroll.offset, context, &mut commands)
+            else {
+                continue;
+            };
+            if !cells.windows(query.len()).any(|part| part == query) {
+                continue;
+            }
+            *found = true;
+            if index != start {
+                scroll.first = i64::try_from(index).expect("task index fits i64");
+                scroll.scan = 0;
+                return true;
+            }
+        }
+        false
+    }
+
     fn show(
         &self,
         mut rows: Vec<Row<'_>>,
@@ -485,53 +563,9 @@ impl TaskArea<'_> {
         }
 
         let flags = self.window.flags;
-        let mut commands = CommandLines::default();
-        if flags.contains(WindowFlags::SHOW_FOREST) {
-            forest(&mut rows, context);
-        } else if self.window.sort == Field::Command && flags.contains(WindowFlags::SHOW_CMDLIN) {
-            let mut key = |row: &Row<'_>| commands.get(&row.task, context.charset);
-            if flags.contains(WindowFlags::QSRT_NORMAL) {
-                rows.sort_by_cached_key(|row| Reverse(key(row)));
-            } else {
-                rows.sort_by_cached_key(key);
-            }
-        } else {
-            sort(
-                &mut rows,
-                self.window.sort,
-                flags.contains(WindowFlags::QSRT_NORMAL),
-                context,
-                flags,
-            );
-        }
-
+        let mut commands = self.order(&mut rows, context);
         let offset = scroll.offset;
-        let mut render = |row: &Row<'_>| {
-            let mut highlight = None;
-            let mut cells = Vec::with_capacity(self.columns.header.len());
-            if self.columns.group.is_some() {
-                cells.push(b' ');
-            }
-            for &(field, width) in &self.columns.fields {
-                let value = cell(
-                    field,
-                    row,
-                    width,
-                    context,
-                    self.settings,
-                    &mut commands,
-                    offset,
-                );
-                if !self.window.filters.matches(field, &value) {
-                    return None;
-                }
-                if field == self.window.sort && flags.contains(WindowFlags::SHOW_HICOLS) {
-                    highlight = Some(cells.len()..cells.len() + value.len());
-                }
-                cells.extend(value);
-            }
-            Some((cells, highlight))
-        };
+        let mut render = |row: &Row<'_>| self.render_row(row, offset, context, &mut commands);
         scroll.locate(&rows, |row| {
             selected_user(self.user, row)
                 && (self.window.filters.entries().len() == 0 || render(row).is_some())

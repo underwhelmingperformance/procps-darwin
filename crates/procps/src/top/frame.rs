@@ -27,7 +27,7 @@ use crate::{
         fields::Field,
         options::{CpuMode, Mode, Options, Tasks, Window, WindowFlags},
         row::{Row, Settings},
-        sample::{Sample, Selection},
+        sample::{Delta, Sample, Selection},
         screen::Line,
         summary::{Counts, Facts, Screen, Summary},
         text::TimeUnit,
@@ -235,6 +235,46 @@ pub(super) struct Plan {
     needs_peers: bool,
 }
 
+/// Keep the sampled deltas with the owned snapshot. A locate command can
+/// then inspect rows below the screen without sampling a second time.
+pub(super) struct LastSample {
+    reading: Reading,
+    deltas: Vec<Delta>,
+    scale: f32,
+    memory: Option<(procps_core::LinuxMemory, procps_core::LinuxSwap)>,
+}
+
+impl LastSample {
+    pub(super) fn new(
+        reading: Reading,
+        deltas: Vec<Delta>,
+        scale: f32,
+        memory: Option<(procps_core::LinuxMemory, procps_core::LinuxSwap)>,
+    ) -> Self {
+        Self {
+            reading,
+            deltas,
+            scale,
+            memory,
+        }
+    }
+
+    fn sample(&self, options: &Options) -> Sample<'_> {
+        let snapshot = &self.reading.snapshot;
+        Sample {
+            snapshot,
+            tasks: selection(options)
+                .tasks(snapshot)
+                .into_iter()
+                .zip(self.deltas.iter().copied())
+                .collect(),
+            scale: self.scale,
+            processors: None,
+            memory: self.memory,
+        }
+    }
+}
+
 pub(super) struct Reading {
     pub(super) snapshot: Snapshot,
     pub(super) peers: Option<Snapshot>,
@@ -380,6 +420,25 @@ impl<'a> Frames<'a> {
     }
 
     /// The monitor's lines, including a blank message row, and its index.
+    pub(super) fn find(&mut self, last: &LastSample, query: &[u8], found: &mut bool) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let current = self.options.current();
+        self.layouts.retain(|(index, _)| *index == current);
+        let mut located = false;
+        self.tasks(
+            &last.sample(self.options),
+            last.reading.peers.as_ref(),
+            0,
+            |area, rows, scroll, context| {
+                located = area.find(rows, scroll, context, query, found);
+                0
+            },
+        );
+        located
+    }
+
     pub(super) fn styled(
         &mut self,
         sample: &Sample<'_>,
