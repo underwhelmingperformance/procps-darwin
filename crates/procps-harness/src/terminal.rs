@@ -41,7 +41,7 @@ pub(crate) struct Terminal {
 
 /// Wait for the specified screen after each keystroke.
 /// A resize is [rows, columns] in the monitoring window.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Step {
     Space(Checkpoint),
@@ -49,6 +49,14 @@ enum Step {
     Quit(Checkpoint),
     Help(Checkpoint),
     Delay(Checkpoint),
+    Idle(Checkpoint),
+    EffectiveUser(Checkpoint),
+    AnyUser(Checkpoint),
+    Escape(Checkpoint),
+    Filter(Checkpoint),
+    FilterCase(Checkpoint),
+    Criterion(String),
+    ShowFilters(Checkpoint),
     Reverse(Checkpoint),
     SortLeft(Checkpoint),
     SortRight(Checkpoint),
@@ -68,6 +76,16 @@ enum Step {
 enum Checkpoint {
     #[display("monitor")]
     Monitor,
+    #[display("filtered {_0}")]
+    Filtered(usize),
+    #[display("user")]
+    User,
+    #[display("filter")]
+    Filter,
+    #[display("criterion")]
+    Criterion(usize),
+    #[display("filters")]
+    Filters,
     #[display("reordered")]
     Reordered,
     #[display("rows")]
@@ -120,35 +138,33 @@ fn monitor_update_complete(screen: &vt100::Screen, bytes: &[u8]) -> bool {
     parser.screen().cursor_position() != cursor
 }
 
-/// The unscrolled monitor shows each selected PID exactly once. Down
-/// skips the first task. Do not accept a partial repaint with duplicate PIDs.
-fn monitor_order(screen: &vt100::Screen, pids: &[&str], skipped: usize) -> Option<String> {
+/// Scrolling and filtering can leave fewer tasks than selected PIDs.
+/// Do not accept a partial repaint with duplicate PIDs or stale rows.
+fn monitor_order(screen: &vt100::Screen, pids: &[&str], visible: usize) -> Option<String> {
     let (rows, columns) = screen.size();
     let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
-    lines.find(|(_, line)| line.split_whitespace().next() == Some("PID"))?;
+    let (mut last, _) = lines.find(|(_, line)| line.split_whitespace().next() == Some("PID"))?;
     let mut order = Vec::new();
-    for _ in skipped..pids.len() {
+    for _ in 0..visible {
         let (row, line) = lines.next()?;
+        last = row;
         let pid = line.split_whitespace().next()?;
         let &selected = pids.iter().find(|&&selected| selected == pid)?;
         if order.contains(&selected) {
             return None;
         }
         order.push(selected);
-        if order.len() + skipped == pids.len() && monitor_cursor(screen, row) {
-            if skipped != 0 && !lines.next()?.1.trim().is_empty() {
-                return None;
-            }
-            return Some(order.join(","));
-        }
     }
-    None
+    if visible < pids.len() && lines.any(|(_, line)| !line.trim().is_empty()) {
+        return None;
+    }
+    monitor_cursor(screen, last).then(|| order.join(","))
 }
 
 impl Checkpoint {
     fn before(self, screen: &vt100::Screen, pids: &[&str]) -> String {
         match self {
-            Self::Reordered => monitor_order(screen, pids, 0).unwrap_or_default(),
+            Self::Reordered => monitor_order(screen, pids, pids.len()).unwrap_or_default(),
             // Navigation often changes only the highlight, not the text.
             Self::Fields => screen.contents_formatted_basic(),
             _ => String::new(),
@@ -160,13 +176,37 @@ impl Checkpoint {
         let prompt = text
             .lines()
             .find(|line| line.starts_with("Change delay from "));
+        let input = || {
+            let (row, column) = screen.cursor_position();
+            text.lines()
+                .nth(usize::from(row))
+                .filter(|line| !screen.hide_cursor() && usize::from(column) == line.len())
+        };
         match self {
-            Self::Monitor | Self::Rows | Self::Reordered => {
-                let skipped = usize::from(self == Self::Rows);
+            Self::Monitor | Self::Rows | Self::Reordered | Self::Filtered(_) => {
+                let visible = match self {
+                    Self::Filtered(count) => count,
+                    Self::Rows => pids.len() - 1,
+                    _ => pids.len(),
+                };
                 prompt.is_none()
                     && screen.hide_cursor()
-                    && monitor_order(screen, pids, skipped).is_some_and(|order| order != before)
+                    && monitor_order(screen, pids, visible)
+                        .is_some_and(|order| self != Self::Reordered || order != before)
             }
+            Self::User => input() == Some("Which user (blank for all) "),
+            Self::Filters => input().is_some_and(|line| {
+                line.starts_with("<Enter> to resume, filters: ") && line.ends_with("' ")
+            }),
+            Self::Filter => input().is_some_and(|line| {
+                line.starts_with("add filter #") && line.ends_with("[!]FLD?VAL ")
+            }),
+            Self::Criterion(length) => input().is_some_and(|line| {
+                line.starts_with("add filter #")
+                    && line
+                        .split_once("[!]FLD?VAL ")
+                        .is_some_and(|(_, value)| value.len() == length)
+            }),
             Self::Columns => {
                 let (rows, columns) = screen.size();
                 let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
@@ -261,12 +301,14 @@ impl Terminal {
         check_size(self.rows, self.columns)?;
         let mut size = (self.rows, self.columns);
         let mut current = Checkpoint::Monitor;
-        for &step in &self.steps {
+        for step in &self.steps {
             use Checkpoint::{
-                Columns, Exit, Fields, Help, Monitor, Prompt, Reordered, Rows, Seconds,
+                Columns, Criterion, Exit, Fields, Filter, Filtered, Filters, Help, Monitor, Prompt,
+                Reordered, Rows, Seconds, User,
             };
             current = match (current, step) {
                 (Monitor, Step::Resize([rows, columns])) => {
+                    let (rows, columns) = (*rows, *columns);
                     check_size(rows, columns)?;
                     // Linux sends no SIGWINCH if the size stays the same.
                     if size == (rows, columns) {
@@ -276,9 +318,24 @@ impl Terminal {
                     Monitor
                 }
                 (Monitor, Step::Space(next @ (Monitor | Exit)))
-                | (Monitor | Prompt | Seconds(_), Step::Enter(next @ (Monitor | Exit))) => next,
+                | (Monitor | Prompt | Seconds(_), Step::Enter(next @ (Monitor | Exit))) => *next,
                 (Monitor, Step::Delay(Prompt)) => Prompt,
-                (Prompt, Step::Seconds(value)) => Seconds(value),
+                (Prompt, Step::Seconds(value)) => Seconds(*value),
+                (Monitor, Step::Idle(Filtered(0))) => Filtered(0),
+                // procps-ng 4.0.8 clears -p on every user submission, even
+                // empty or invalid input. Only Escape preserves the selection.
+                (Monitor, Step::EffectiveUser(User) | Step::AnyUser(User)) => User,
+                (Monitor | Filtered(_), Step::Filter(Filter) | Step::FilterCase(Filter)) => Filter,
+                (Filter, Step::Criterion(value))
+                    if (1..=32).contains(&value.len())
+                        && value.bytes().all(|byte| byte.is_ascii_graphic()) =>
+                {
+                    Criterion(value.len())
+                }
+                (Filtered(_), Step::ShowFilters(Filters)) => Filters,
+                (Criterion(_) | Filters, Step::Enter(Filtered(visible))) if *visible <= count => {
+                    Filtered(*visible)
+                }
                 (Monitor, Step::Help(Help)) => Help,
                 (
                     Monitor,
@@ -298,10 +355,12 @@ impl Terminal {
                     | Step::Space(Fields)
                     | Step::Sort(Fields),
                 ) => Fields,
-                (Rows, Step::Up(Monitor))
+                (Filtered(0), Step::Idle(Monitor))
+                | (User, Step::Escape(Monitor))
+                | (Rows, Step::Up(Monitor))
                 | (Columns, Step::Left(Monitor))
                 | (Fields | Help, Step::Quit(Monitor)) => Monitor,
-                (Monitor, Step::Quit(Exit)) => Exit,
+                (Monitor | Filtered(_), Step::Quit(Exit)) => Exit,
                 _ => return Err("unexpected input or checkpoint for this screen"),
             };
         }
@@ -366,13 +425,21 @@ impl Pty {
         Ok(())
     }
 
-    fn send(&mut self, step: Step) -> io::Result<Checkpoint> {
-        let (bytes, next): (&[u8], _) = match step {
+    fn send(&mut self, step: &Step) -> io::Result<Checkpoint> {
+        let (bytes, next): (&[u8], _) = match *step {
             Step::Space(next) => (b" ", next),
             Step::Enter(next) => (b"\r", next),
             Step::Quit(next) => (b"q", next),
             Step::Help(next) => (b"h", next),
             Step::Delay(next) => (b"d", next),
+            Step::Idle(next) => (b"i", next),
+            Step::EffectiveUser(next) => (b"u", next),
+            Step::AnyUser(next) => (b"U", next),
+            Step::Escape(next) => (b"\x1b", next),
+            Step::Filter(next) => (b"o", next),
+            Step::FilterCase(next) => (b"O", next),
+            Step::Criterion(ref value) => (value.as_bytes(), Checkpoint::Criterion(value.len())),
+            Step::ShowFilters(next) => (b"\x0f", next),
             Step::Reverse(next) => (b"R", next),
             Step::SortLeft(next) => (b"<", next),
             Step::SortRight(next) => (b">", next),
@@ -441,7 +508,7 @@ impl Pty {
             }
             next = session
                 .pty
-                .send(*steps.next().expect("validated exit step"))?;
+                .send(steps.next().expect("validated exit step"))?;
         };
         if tcgetattr(&session.pty.slave).map_err(io::Error::from)? != original {
             return Err(RunError::Check(
@@ -478,7 +545,11 @@ impl Session<'_> {
         let mut changed = false;
         let mut update = matches!(
             next,
-            Checkpoint::Monitor | Checkpoint::Reordered | Checkpoint::Rows | Checkpoint::Columns
+            Checkpoint::Monitor
+                | Checkpoint::Filtered(_)
+                | Checkpoint::Reordered
+                | Checkpoint::Rows
+                | Checkpoint::Columns
         )
         .then(Vec::new);
         loop {
@@ -592,6 +663,44 @@ mod tests {
         assert!(!Checkpoint::Columns.reached(parser.screen(), &["23456"], ""));
         parser.process(b"\x1b[2;1Hjane S beta\x1b[K\r\n");
         assert!(Checkpoint::Columns.reached(parser.screen(), &["23456"], ""));
+    }
+
+    #[test]
+    fn filtering_waits_for_the_last_stale_row_to_disappear() {
+        let mut parser = vt100::Parser::new(
+            4.try_into().expect("rows"),
+            12.try_into().expect("columns"),
+            0,
+        );
+        let pids = ["12345", "23456"];
+        parser.process(b"\x1b[?25lPID\r\n12345\r\n23456\r");
+        assert!(!Checkpoint::Filtered(1).reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[J");
+        assert!(Checkpoint::Filtered(1).reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[2;1H99999\r\n");
+        assert!(!Checkpoint::Filtered(1).reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[2;1H");
+        assert!(!Checkpoint::Filtered(0).reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[J");
+        assert!(Checkpoint::Filtered(0).reached(parser.screen(), &pids, ""));
+    }
+
+    #[test]
+    fn a_filter_waits_for_the_prompt_and_the_complete_echo() {
+        let mut parser = vt100::Parser::new(
+            4.try_into().expect("rows"),
+            80.try_into().expect("columns"),
+            0,
+        );
+        parser.process(b"add filter #1 (ignoring case) as: ");
+        assert!(!Checkpoint::Filter.reached(parser.screen(), &[], ""));
+        parser.process(b"[!]FLD?VAL ");
+        assert!(Checkpoint::Filter.reached(parser.screen(), &[], ""));
+        let echoed = Checkpoint::Criterion("COMMAND=ALPHA".len());
+        parser.process(b"COMMAND=A");
+        assert!(!echoed.reached(parser.screen(), &[], ""));
+        parser.process(b"LPHA");
+        assert!(echoed.reached(parser.screen(), &[], ""));
     }
 
     #[test]

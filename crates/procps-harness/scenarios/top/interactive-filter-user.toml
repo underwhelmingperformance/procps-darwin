@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Escape cancels both the effective and any user prompts without clearing -p"
+command = ["top", "-1", "-c", "-d", "60", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { effective-user = "user" },
+  { escape = "monitor" },
+  { any-user = "user" },
+  { escape = "monitor" },
+  { quit = "exit" },
+]
