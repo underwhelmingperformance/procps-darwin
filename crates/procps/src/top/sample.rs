@@ -162,7 +162,7 @@ impl Selection<'_> {
     /// The tasks of `snapshot`, in the order in which procps-ng reads them:
     /// each process, or each of its threads. Linux omits pid 0 from `/proc`,
     /// so procps-ng never shows it, and we omit Darwin's `kernel_task`.
-    fn tasks<'a>(&self, snapshot: &'a Snapshot) -> Vec<LinuxTask<'a>> {
+    pub(super) fn tasks<'a>(&self, snapshot: &'a Snapshot) -> Vec<LinuxTask<'a>> {
         let processes = self
             .processes(snapshot)
             .into_iter()

@@ -60,6 +60,8 @@ pub(super) enum Action {
     ApplyFilter(FilterPrompt, String),
     Idle,
     Reset,
+    OpenLocate,
+    Locate(Option<String>),
     Quit,
 }
 
@@ -68,6 +70,8 @@ impl Action {
         matches!(
             self,
             Self::Idle
+                | Self::OpenLocate
+                | Self::Locate(_)
                 | Self::Coordinates
                 | Self::Scroll(_)
                 | Self::OpenFilter(_)
@@ -173,6 +177,7 @@ pub(super) enum View {
 #[derive(Clone, Copy, Debug)]
 enum Purpose {
     Delay,
+    Locate,
     Filter(FilterPrompt),
     Process(ProcessPrompt),
 }
@@ -264,6 +269,14 @@ impl Input {
 
     pub(super) const fn delay(&self) -> Duration {
         self.delay
+    }
+
+    pub(super) fn open_locate(&mut self) {
+        self.page = Page::Editing {
+            editor: Editor::default(),
+            purpose: Purpose::Locate,
+            label: "Locate string".to_owned(),
+        };
     }
 
     pub(super) fn open_process(&mut self, prompt: ProcessPrompt) {
@@ -412,11 +425,11 @@ impl Input {
             ),
             Line::new(
                 Style::Normal,
-                "  Arrows,C     Scroll rows and columns; toggle coordinates",
+                "  Arrows,PgUp/PgDn,Home/End  Scroll; C toggles coordinates",
             ),
             Line::new(
                 Style::Normal,
-                "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
+                "  L,&          Locate text or find the next occurrence",
             ),
             Line::new(
                 Style::Normal,
@@ -645,6 +658,8 @@ impl Input {
             Key::Character('W') => return Action::Save,
             Key::Character('=') => return Action::Reset,
             _ if !has_tasks => return Action::Refresh,
+            Key::Character('L') => return Action::OpenLocate,
+            Key::Character('&') => return Action::Locate(None),
             Key::Character('i') => return Action::Idle,
             Key::Character(ch @ ('o' | 'O')) => {
                 return Action::OpenFilter(FilterPrompt::Column {
@@ -720,6 +735,7 @@ impl Input {
             self.history.truncate(50);
         }
         match purpose {
+            Purpose::Locate => return Action::Locate(Some(line)),
             Purpose::Process(prompt) => return Action::SubmitProcess(prompt, line),
             Purpose::Filter(FilterPrompt::Summary) => return Action::Refresh,
             Purpose::Filter(prompt) => return Action::ApplyFilter(prompt, line),
@@ -1112,8 +1128,8 @@ mod tests {
             "  <,>,R        Previous or next sort column; reverse sort order".into(),
             "  M,N,P,T      Sort by memory, PID, CPU or time".into(),
             "  f            Manage fields and select the sort field".into(),
-            "  Arrows,C     Scroll rows and columns; toggle coordinates".into(),
-            "  PgUp/PgDn    Scroll a page; Home/End go to the start or end".into(),
+            "  Arrows,PgUp/PgDn,Home/End  Scroll; C toggles coordinates".into(),
+            "  L,&          Locate text or find the next occurrence".into(),
             "  o,O,Ctrl-O   Filter by column (ignore or match case); list filters".into(),
             "  u,U          Filter by effective user or any user".into(),
             "  i,=          Toggle idle tasks; reset selection and filters".into(),

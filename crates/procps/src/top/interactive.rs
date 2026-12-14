@@ -24,7 +24,7 @@ use super::{
     error::TopError,
     fields::Field,
     filters::Filters,
-    frame::{Frames, Invocation, PRIMING, Plan, Reading, selection},
+    frame::{Frames, Invocation, LastSample, PRIMING, Plan, Reading, selection},
     input::{Action, FilterPrompt, Groups, Input, Sort, View},
     options::{Filter, Options, Tasks, Window, WindowFlags},
     parser::user_filter,
@@ -73,6 +73,9 @@ fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
 
 #[derive(Default)]
 struct Display {
+    last: Option<LastSample>,
+    queries: [String; 4],
+    found: bool,
     terminal_log_writes: u64,
     repaint_on_refresh: bool,
     lines: Vec<Line>,
@@ -164,7 +167,7 @@ impl Display {
         frames: &mut Frames<'_>,
         sampler: &mut Sampler,
         options: &Options,
-        reading: &Reading,
+        reading: Reading,
     ) {
         let sample = sampler.sample(&reading.snapshot, &selection(options), options.cpu_mode);
         self.has_tasks = !sample.tasks.is_empty();
@@ -181,6 +184,13 @@ impl Display {
         self.columns.clear();
         self.columns.extend(frames.columns());
         self.scroll = frames.scroll;
+        for line in &mut self.lines[self.message + 1..] {
+            line.highlight_matches(&self.queries, options.current());
+        }
+        let deltas = sample.tasks.iter().map(|(_, delta)| *delta).collect();
+        let scale = sample.scale;
+        let memory = sample.memory;
+        self.last = Some(LastSample::new(reading, deltas, scale, memory));
     }
 }
 
@@ -307,6 +317,7 @@ impl<'a> Monitor<'a> {
         self.options.filter = Filter::All;
         self.display.invalidate_fields(self.options.current());
         self.display.scroll[self.options.current()] = Scroll::default();
+        self.display.queries[self.options.current()].clear();
         self.replan();
     }
 
@@ -399,6 +410,7 @@ impl<'a> Monitor<'a> {
     fn invalidate_request(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.display.targets.clear();
+        self.display.last = None;
     }
 
     fn start_process(&self, operation: Operation) -> Result<Option<ProcessPrompt>, String> {
@@ -428,6 +440,42 @@ impl<'a> Monitor<'a> {
             Ok(None) => self.replan(),
             Err(message) => self.input.defer_message(message),
         }
+    }
+
+    fn locate(&mut self, query: Option<String>) {
+        let current = self.options.current();
+        if let Some(query) = query {
+            self.display.queries[current] = query;
+            self.display.found = false;
+            if self.display.queries[current].is_empty() {
+                self.replan();
+                return;
+            }
+        }
+        let query = &self.display.queries[current];
+        let message = if query.is_empty() {
+            "Locate next inactive, use \"L\"".to_owned()
+        } else {
+            if let (Some(last), Some(processors)) = (&self.display.last, self.processors) {
+                let mut frames = Frames::with_scroll(
+                    &self.options,
+                    self.invocation,
+                    self.screen,
+                    processors,
+                    self.display.scroll,
+                );
+                if frames.find(last, query.as_bytes(), &mut self.display.found) {
+                    self.display.scroll[current] = frames.scroll[current];
+                    self.replan();
+                    return;
+                }
+            }
+            let prefix = if self.display.found { "another " } else { "" };
+            format!("{prefix}\"{query}\" not found")
+        };
+        self.input.defer_message(message);
+        self.redraw = true;
+        self.due = None;
     }
 
     fn save(&mut self) {
@@ -568,6 +616,12 @@ impl<'a> Monitor<'a> {
                     self.options.secure,
                 ));
             }
+            Action::OpenLocate => {
+                self.input.open_locate();
+                self.due = None;
+                self.redraw = true;
+            }
+            Action::Locate(query) => self.locate(query),
             Action::Save => self.save(),
             Action::Redraw => {
                 self.due = None;
@@ -662,7 +716,7 @@ impl<'a> Monitor<'a> {
             self.display.scroll,
         );
         self.display
-            .update(&mut frames, &mut self.sampler, &self.options, &reading);
+            .update(&mut frames, &mut self.sampler, &self.options, reading);
         if let Some(message) = self.startup_message.take() {
             self.input.defer_message(message);
             self.due = None;

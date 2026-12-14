@@ -67,6 +67,43 @@ impl Line {
         self.group = Some(index);
     }
 
+    pub(super) fn highlight_matches(&mut self, queries: &[String; 4], current: usize) {
+        let query = queries[self.group.unwrap_or(current)].as_bytes();
+        if query.is_empty()
+            || self
+                .spans
+                .first()
+                .is_none_or(|(style, _)| *style == Style::Header)
+        {
+            return;
+        }
+
+        let mut start = 0;
+        let mut spans = Vec::new();
+        let mut next = 0;
+        while let Some(offset) = self.text[start..]
+            .windows(query.len())
+            .position(|part| part == query)
+        {
+            let hit = start + offset;
+            while start < hit {
+                let (style, end) = self.spans[next];
+                start = end.min(hit);
+                spans.push((style, start));
+                next += usize::from(start == end);
+            }
+            start = hit + query.len();
+            spans.push((Style::Header, start));
+            while self.spans.get(next).is_some_and(|&(_, end)| end <= start) {
+                next += 1;
+            }
+        }
+        if !spans.is_empty() {
+            spans.extend_from_slice(&self.spans[next..]);
+            self.spans = spans;
+        }
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.text
     }
@@ -444,6 +481,24 @@ mod tests {
             terminfo::{self, Capabilities},
         },
     };
+
+    #[test]
+    fn locate_matches_cross_styles_and_preserve_group_colours() {
+        let mut line = Line::new(Style::Task, "ab");
+        line.push(Style::Highlight, "cdc");
+        line.push(Style::Task, "dcd");
+        line.set_group(1);
+        line.highlight_matches(
+            &[String::new(), "bcd".into(), String::new(), String::new()],
+            0,
+        );
+        let mut expected = Line::new(Style::Task, "a");
+        expected.push(Style::Header, "bcd");
+        expected.push(Style::Highlight, "c");
+        expected.push(Style::Task, "dcd");
+        expected.set_group(1);
+        assert_eq!(line, expected);
+    }
 
     const SCREEN: Screen = Screen {
         columns: 6,
