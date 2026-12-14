@@ -37,7 +37,11 @@ arrow keys to scroll, `R` to reverse the sort order and `q` to quit. Process
 actions are a [later milestone][interactive]. The first release still targets
 batch mode.
 
-Press `W` to save settings, including the delay and sort field. Both commands
+Press `o` and enter `COMMAND=top` to show rows whose visible command contains
+`top`. Press Ctrl-O to list filters or `=` to clear them. Resetting also clears
+any PID or user selection.
+
+Press `W` to save settings, including the filters and sort field. Both commands
 can read Linux configuration files, but **saving replaces the personal file with
 a Darwin file** without prompting or keeping a backup. Linux `top` cannot read
 that file. See [configuration paths and formats][settings].
