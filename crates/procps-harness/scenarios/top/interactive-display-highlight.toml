@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "x highlights the sort column, y leaves sleeping rows alone and z toggles colour"
+command = ["top", "-1", "-c", "-d", "60", "-o", "PID", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 10
+columns = 80
+steps = [
+  { highlight-column = "monitor" },
+  { highlight-rows = "monitor" },
+  { colour = "monitor" },
+  { highlight-column = "monitor" },
+  { colour = "monitor" },
+  { quit = "exit" },
+]
