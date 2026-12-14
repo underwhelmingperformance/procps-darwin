@@ -1813,9 +1813,12 @@ when `XDG_CONFIG_HOME` is unset or relative. Read `/etc/topdefaultrc` only when
 neither personal file opens. Validate the first file that opens before parsing
 options. Even `-A` and `-V` report an incompatible file and exit 1.
 
-#### 8.3 Sorting and fields
+#### 8.3 Sorting and fields (done)
 
-Field management (`f`) and the sort field (`<`, `>`).
+Field management (`f`), adjacent sort columns (`<`, `>`), direct sort keys (`M`,
+`N`, `P`, `T`), sort direction (`R`), scrolling and coordinates (`C`). The
+editor lists all 88 fields. `W` saves the selection, order and sort key but not
+the scroll position.
 
 #### 8.4 Filtering
 

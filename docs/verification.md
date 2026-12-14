@@ -42,16 +42,21 @@ commit `6ff6549fe68d1d1211570f0784e29a4de35b478b`). Its SHA-256 is
 glibc 2.44, `--enable-watch8bit` and `--with-systemd`. The harness removes
 `--disable-modern-top` to test the upstream display defaults.
 
-Use the `interactive-window`, `interactive-refresh`, `interactive-resize`,
-`interactive-delay` and `interactive-help` scenarios under
-`crates/procps-harness/scenarios/top`. The harness opens a private PTY with
-`TERM=xterm-256color`, selects a sleeping fixture and waits for the expected
-screen before each input or resize. The independent `vt100` parser records rows,
-cell attributes, colours and cursor state. It checks the screen again at exit.
-The harness compares the final termios settings with the original ones. The
-snapshot masks cover live summary values, graph fills and the specified volatile
-columns. The help comparison substitutes the shorter command list and its cursor
-position. Batch comparisons still check bytes.
+Use the `interactive-*` scenarios under `crates/procps-harness/scenarios/top`.
+The harness opens a private PTY with `TERM=xterm-256color`, selects sleeping
+fixtures and waits for the expected screen before each input or resize. The
+independent `vt100` parser records rows, cell attributes, colours and cursor
+state. It checks the screen again at exit. The harness compares the final
+termios settings with the original ones. The snapshot masks cover live summary
+values, graph fills and the specified volatile columns. The help comparison
+substitutes the shorter command list and its cursor position. Batch comparisons
+still check bytes.
+
+The sorting and scrolling scenarios check the order of the fixture rows and the
+visible columns. In the field editor, the harness waits for a change of text or
+attributes after each key. It compares the complete monitor screen on return.
+Darwin lists seven extra fields, so separate tests check the editor layout,
+focus, move selection and resize behaviour.
 
 Run `cargo test --locked -p procps --test interactive` for restoration on quit,
 iteration limits, signals, suspension and continuation, failed writes and a
@@ -73,7 +78,7 @@ the following command twice with Docker. Omit the SHA to refresh the upstream
 revision and use the reported SHA to reproduce that run.
 
 ```sh
-scripts/compare-uutils 767200033502cb7e2e80c8bc91a40493d96c7b73 > comparison.tsv
+scripts/compare-uutils a4a67722ced448d84f27305344a75a2776d86905 > comparison.tsv
 ```
 
 The comparison builds the four standalone binaries with
@@ -83,10 +88,10 @@ capabilities in a private PID namespace. The TSV gives each scenario's
 classification and details of mismatches. Compare the first four columns: live
 values in failure diagnostics can vary.
 
-Two runs agreed on all 404 classifications. Exclude four unscoped `pkill`
+Two runs agreed on all 410 classifications. Exclude four unscoped `pkill`
 invocations from both scores: `help`, `help-after-unsupported-option`,
-`no-criteria` and `signal-without-criteria`. On the remaining **400 cases**,
-Darwin matched **391** exactly and uutils matched **54**. This measures only
+`no-criteria` and `signal-without-criteria`. On the remaining **406 cases**,
+Darwin matched **397** exactly and uutils matched **54**. This measures only
 these fixtures, not platform support. The nine Darwin differences comprise the
 seven paired outcomes and the extra Darwin fields in `ps L` and `top -O`. Darwin
 had no failures or unsupported cases on this corpus. No deliberate uutils
@@ -115,12 +120,12 @@ messages, count as failures.
 | `top`   | configuration       |            2 |          0 |            0 |           2 |      0 |        0 |
 | `top`   | diagnostics         |           22 |          0 |            1 |           0 |     21 |        0 |
 | `top`   | help                |            2 |          1 |            0 |           0 |      3 |        0 |
-| `top`   | pty                 |            4 |          1 |            0 |           5 |      0 |        0 |
+| `top`   | pty                 |           10 |          1 |            0 |          11 |      0 |        0 |
 | `top`   | terminal-validation |            5 |          0 |            0 |           0 |      5 |        0 |
-| Total   | All                 |          391 |          9 |           54 |          95 |    251 |        4 |
+| Total   | All                 |          397 |          9 |           54 |         101 |    251 |        4 |
 
 The uutils `top` rejected `-b` in all 21 batch cases and both configuration
-cases. It rejected `-1` before the first frame in all five PTY cases. Those
+cases. It rejected `-1` before the first frame in all eleven PTY cases. Those
 results do not test its key handling. The uutils `ps` rejected 14 ordering cases
 and 16 thread or signal cases. The uutils `pgrep` matched five of the 30 regular
 expression cases.

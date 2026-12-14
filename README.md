@@ -31,8 +31,10 @@ nix run .#top -- -b -n 1 -p "$$"
 
 To try the interactive window, run `nix run .#top -- -1` in a terminal. Press
 Enter or Space to refresh, `d` or `s` to edit the delay, and `h` or `?` for
-help. Press `q` to leave help or quit the monitor. Field editing and process
-actions are [later milestones][interactive]. The first release still targets
+help. Press `f` to edit fields. Use Up and Down to choose a field, Space to show
+or hide it and `s` to sort by it. Press `q` to return to the monitor. Use the
+arrow keys to scroll, `R` to reverse the sort order and `q` to quit. Process
+actions are a [later milestone][interactive]. The first release still targets
 batch mode.
 
 Press `W` to save settings, including the delay and sort field. Both commands

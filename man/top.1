@@ -63,6 +63,34 @@ or Escape to return.
 .It Cm d , s
 Edit the delay in seconds, unless secure mode is active.
 Press Enter to accept the value or Escape to cancel.
+.It Cm f
+Manage fields.
+Use Up and Down to move between fields.
+Home and Page Up select the first field, End and Page Down the last.
+Press Right to move a field with Up and Down, then Left or Enter to finish.
+Press Space or
+.Cm d
+to show or hide the field, or
+.Cm s
+to sort by it.
+Press
+.Cm q
+or Escape to return to the monitor.
+.It Cm < , >
+Sort by the previous or next column on screen.
+.It Cm M , N , P , T
+Sort by memory usage, PID, CPU usage or CPU time, respectively.
+.It Cm R
+Reverse the sort order.
+.It Cm Up , Down , Left , Right
+Scroll by one task or column.
+When only a variable-width column fits, scroll through its text.
+.It Cm Page Up , Page Down
+Scroll by a page of tasks.
+.It Cm Home , End
+Return to the first task and column or scroll towards the end of the table.
+.It Cm C
+Toggle the display of row and column coordinates.
 .It Cm W
 Save the current settings in Darwin format.
 Replace the personal configuration file atomically without prompting or
@@ -75,7 +103,8 @@ cannot read the resulting file.
 The monitor adapts to changes in terminal size.
 Help and redraws do not count towards
 .Fl n .
-Field editing and process actions are not yet available.
+Choosing a sort field or reversing the order leaves forest view.
+Process actions are not yet available.
 .Sh OPTIONS
 .Ss Sampling
 .Bl -tag -width Ds
