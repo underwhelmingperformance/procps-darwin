@@ -233,10 +233,12 @@ parse, even with `-A` or `-V`. The separate secure-mode policy in `/etc/toprc`
 takes precedence over a personal delay.
 
 Import Linux versions `a` and `f` through `o`. The monitor displays the selected
-window and preserves the other three. It keeps filter and inspection records
-without applying or executing them. It preserves the alternate-screen and
-core-type settings for later milestones. Automatic widening (`Fixed_widest=-1`)
-uses the initial widths.
+window and preserves the other three. Both modes apply saved column filters to
+visible cells. A hidden field or a column outside the current view does not
+restrict the rows. Malformed filter blocks and inspection records are preserved
+without applying filters from those blocks or running commands. The monitor
+preserves the alternate-screen and core-type settings for later milestones.
+Automatic widening (`Fixed_widest=-1`) uses the initial widths.
 
 `W` replaces the personal file with a private file in the same directory. It
 does not prompt or create a backup. Files are limited to 1 MiB. A failed save

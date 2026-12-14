@@ -94,8 +94,44 @@ When idle tasks are hidden, only Left and Right scroll.
 Home and End do not change the column in this mode.
 .It Cm C
 Toggle the display of row and column coordinates.
+.It Cm o , O
+Add a filter on a visible column.
+Use
+.Cm o
+to ignore case in the value or
+.Cm O
+to match case.
+For example,
+.Cm COMMAND=top
+matches any displayed command containing
+.Dq top .
+Prefix the field with
+.Cm \&!
+to exclude matches.
+The operators
+.Cm <
+and
+.Cm >
+compare the formatted text, including padding.
+A row must pass every filter on its visible columns.
+.It Cm Ctrl-O
+List the column filters.
+Press Enter to resume.
+.It Cm u , U
+Select an effective user or any user ID of the task, respectively.
+Enter a user or numeric ID, optionally preceded by
+.Cm \&!
+to exclude that user.
+Press Escape to cancel.
+Submitting the prompt clears any PID selection, even for an invalid user.
+An empty line selects all users.
+.It Cm i
+Show or hide idle tasks.
+.It Cm =
+Clear the PID selection, user and column filters and task limit.
+Show idle tasks and return to the first row and column.
 .It Cm W
-Save the current settings in Darwin format.
+Save the current settings and column filters in Darwin format.
 Replace the personal configuration file atomically without prompting or
 keeping a backup.
 Linux

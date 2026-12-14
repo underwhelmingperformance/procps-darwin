@@ -1820,9 +1820,11 @@ Field management (`f`), adjacent sort columns (`<`, `>`), direct sort keys (`M`,
 editor lists all 88 fields. `W` saves the selection, order and sort key but not
 the scroll position.
 
-#### 8.4 Filtering
+#### 8.4 Filtering (done)
 
-`o`, `O`, `u`, `U` and `i`.
+Filter visible cells with `o` and `O`, list the filters with Ctrl-O and save
+them with `W`. Select users with `u` or `U` and toggle idle tasks with `i`.
+Submitting a user or resetting the window with `=` clears PID selection.
 
 #### 8.5 Display toggles
 
