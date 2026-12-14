@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`main`, `frame_make`,
-// `build_headers`, `adj_geometry` and `zap_fieldstab`).
+// `build_headers`, `adj_geometry` and `zap_fieldstab`). Scroll coordinates
+// follow procps-ng v4.0.8 src/top/top.c (`wins_stage_2`).
 
 use std::{
     ffi::OsStr,
@@ -23,7 +24,7 @@ use crate::{
     system::System,
     top::{
         fields::Field,
-        options::{CpuMode, Options, Tasks, Window, WindowFlags},
+        options::{CpuMode, Mode, Options, Tasks, Window, WindowFlags},
         row::{Row, Settings},
         sample::{Sample, Selection},
         summary::{Counts, Facts, Screen},
@@ -241,11 +242,11 @@ pub(super) struct Frames<'a> {
     /// The window, as procps-ng finishes it after start-up.
     pub(super) window: Window,
     /// The columns of the window.
-    columns: Columns,
+    pub(super) columns: Columns,
     /// The highest `%CPU`.
     cpu_maximum: f32,
-    /// Where the task area starts.
-    scroll: Scroll,
+    /// Copy this back after rendering, once the first task is known.
+    pub(super) scroll: Scroll,
 }
 
 pub(super) struct Plan {
@@ -303,9 +304,29 @@ impl<'a> Frames<'a> {
         screen: Screen,
         processors: usize,
     ) -> Self {
-        let window = finished(&options.window, processors);
-        let columns =
-            Columns::with_fixed_widest(&window, screen.columns, processors, options.fixed_widest);
+        Self::with_scroll(options, invocation, screen, processors, Scroll::default())
+    }
+
+    /// Plan and draw with the same horizontal position: moving a field
+    /// into view can change which groups the snapshot must contain.
+    pub(super) fn with_scroll(
+        options: &'a Options,
+        invocation: &'a Invocation<'a>,
+        screen: Screen,
+        processors: usize,
+        mut scroll: Scroll,
+    ) -> Self {
+        let mut window = finished(&options.window, processors);
+        if options.mode == Mode::Interactive {
+            window.flags |= options.window.flags & WindowFlags::VIEW_SCROLL;
+        }
+        let columns = Columns::with_fixed_widest(
+            &window,
+            screen.columns,
+            processors,
+            options.fixed_widest,
+            &mut scroll,
+        );
         Self {
             options,
             invocation,
@@ -313,7 +334,7 @@ impl<'a> Frames<'a> {
             window,
             columns,
             cpu_maximum: cpu_maximum(options, processors),
-            scroll: Scroll::default(),
+            scroll,
         }
     }
 
@@ -413,19 +434,21 @@ impl<'a> Frames<'a> {
 mod tests {
     use darwin_proc::{CalendarTime, Pid, Uid};
     use pretty_assertions::assert_eq;
-    use procps_core::{Charset, Process};
+    use procps_core::{Charset, FieldGroup, Process};
     use rstest::rstest;
 
     use super::{Frames, Invocation, Screen, selection};
     use crate::{
-        system::testing::system,
+        system::{System, testing::system},
         top::{
             fields::Field,
-            options::{Options, Window},
+            options::{Options, Window, WindowFlags},
             sample::{
                 Sampler,
                 tests::{busy, snapshot, system as host},
             },
+            screen::{Line, Style},
+            window::{Movement, Scroll},
         },
     };
 
@@ -436,16 +459,20 @@ mod tests {
         }
     }
 
-    fn tasks(options: &Options, columns: usize, process: Process) -> String {
-        let system = system();
-        let invocation = Invocation {
+    fn invocation(system: &dyn System) -> Invocation<'_> {
+        Invocation {
             program: "top".as_ref(),
             euid: 501,
             egid: 20,
             charset: Charset::Utf8,
             calendar: CalendarTime::utc,
-            system: &system,
-        };
+            system,
+        }
+    }
+
+    fn tasks(options: &Options, columns: usize, process: Process) -> String {
+        let system = system();
+        let invocation = invocation(&system);
         let screen = Screen { columns, rows: 24 };
         let mut frames = Frames::new(options, &invocation, screen, 1);
         let snapshot = snapshot(3_723.0, vec![process], host(&[]));
@@ -454,6 +481,65 @@ mod tests {
             area.write(rows, screen.rows, scroll, context)
         });
         String::from_utf8(bytes).expect("ASCII task area")
+    }
+
+    #[test]
+    fn horizontal_scrolling_replans_the_request_and_moves_within_a_lone_variable_field() {
+        let system = system();
+        let invocation = invocation(&system);
+        let mut options = Options {
+            window: window(&[Field::Pid, Field::Command]),
+            ..Options::default()
+        };
+        options.window.flags.insert(WindowFlags::VIEW_SCROLL);
+        let screen = Screen {
+            columns: 10,
+            rows: 4,
+        };
+        let mut process = busy(10, 0, 0, 0);
+        process.info.comm = "abcdefghijk".into();
+        let snapshot = snapshot(1.0, vec![process], host(&[]));
+        let mut scroll = Scroll::default();
+        for (movement, arguments, header, task) in [
+            (None, false, "  PID ", "   10 "),
+            (Some(Movement::Right), true, "COMMAND   ", "[abcdefg+ "),
+            (Some(Movement::Right), true, "COMMAND   ", "hijk]     "),
+            (Some(Movement::Right), true, "COMMAND   ", "          "),
+            (Some(Movement::Left), true, "COMMAND   ", "hijk]     "),
+        ] {
+            if let Some(movement) = movement {
+                scroll.apply(movement, options.window.flags);
+            }
+            let mut frames = Frames::with_scroll(&options, &invocation, screen, 1, scroll);
+            assert!(frames.window.flags.contains(WindowFlags::VIEW_SCROLL));
+            assert_eq!(
+                frames.plan().request.wants(FieldGroup::Arguments),
+                arguments
+            );
+            let sample =
+                Sampler::default().sample(&snapshot, &selection(&options), options.cpu_mode);
+            let lines = frames.render(sample, None, |_, area, rows, scroll, context| {
+                area.styled(rows, screen.rows, scroll, context)
+            });
+            scroll = frames.scroll;
+            assert_eq!(
+                lines,
+                vec![
+                    Line::new(Style::Header, header),
+                    Line::new(Style::Task, task)
+                ]
+            );
+        }
+        assert_eq!(
+            scroll.coordinates(80),
+            Line::new(
+                Style::Normal,
+                "  scroll coordinates: y = 1/1 (tasks), x = 2/2 (fields) + 8"
+            )
+        );
+        scroll.apply(Movement::Home, options.window.flags);
+        let frames = Frames::with_scroll(&options, &invocation, screen, 1, scroll);
+        assert_eq!(frames.columns.fields, vec![(Field::Pid, 5)]);
     }
 
     #[rstest]

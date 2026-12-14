@@ -13,13 +13,15 @@ use crate::{
     ctype::width,
     program::PROCPS_NG_VERSION,
     top::{
+        field_editor::{EditKey, FieldEditor},
         fields::Field,
         number::make_float,
-        options::{Options, WindowFlags},
+        options::{Options, Window, WindowFlags},
         parser::delay,
         screen::{Line, Style},
         terminfo::{Capabilities, Key as TerminalKey},
         text::delta,
+        window::Movement,
     },
 };
 
@@ -40,6 +42,10 @@ pub(super) enum Action {
     Refresh,
     Save,
     Sort(Sort),
+    Fields,
+    Edit(EditKey),
+    Scroll(Movement),
+    Coordinates,
     Quit,
 }
 
@@ -71,6 +77,10 @@ impl Sort {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum View {
     Monitor,
+    Fields {
+        editor: FieldEditor,
+        group: Vec<u8>,
+    },
     Help {
         lines: Vec<Line>,
     },
@@ -89,6 +99,7 @@ pub(super) enum View {
 enum Page {
     Monitor,
     Help,
+    Fields(FieldEditor),
     Delay(Editor),
     Message {
         text: String,
@@ -173,10 +184,25 @@ impl Input {
         self.delay
     }
 
+    pub(super) fn open_fields(&mut self, window: &Window) {
+        self.page = Page::Fields(FieldEditor::new(window));
+    }
+
+    pub(super) fn edit_field(&mut self, key: EditKey, window: &mut Window) -> bool {
+        let Page::Fields(editor) = &mut self.page else {
+            return false;
+        };
+        editor.apply(key, window)
+    }
+
     pub(super) fn view(&self, columns: usize) -> View {
         match &self.page {
             Page::Monitor => View::Monitor,
             Page::Help => View::Help { lines: self.help() },
+            Page::Fields(editor) => View::Fields {
+                editor: *editor,
+                group: self.window.clone(),
+            },
             Page::Message { text, .. } => {
                 let end = text.floor_char_boundary(columns.saturating_sub(2));
                 View::Message {
@@ -228,6 +254,16 @@ impl Input {
                 "  M,N,P,T      Sort by memory, PID, CPU or time",
             ),
             Line::new(Style::Normal, "  R            Reverse sort order"),
+            Line::new(
+                Style::Normal,
+                "  f            Manage fields and select the sort field",
+            ),
+            Line::new(Style::Normal, "  Arrows       Scroll rows and columns"),
+            Line::new(
+                Style::Normal,
+                "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
+            ),
+            Line::new(Style::Normal, "  C            Toggle scroll coordinates"),
             Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
             Line::default(),
@@ -263,7 +299,7 @@ impl Input {
     pub(super) fn resize(&mut self) -> Action {
         self.clear_key();
         match self.page {
-            Page::Help | Page::Message { .. } => Action::Redraw,
+            Page::Help | Page::Fields(_) | Page::Message { .. } => Action::Redraw,
             Page::Monitor | Page::Delay(_) => {
                 self.page = Page::Monitor;
                 Action::Refresh
@@ -304,13 +340,12 @@ impl Input {
             };
             self.clear_key();
             match &mut self.page {
-                Page::Help => {
-                    if key == Key::Character('q') {
-                        self.page = Page::Monitor;
-                        return Action::Refresh;
-                    }
-                    return Action::Redraw;
+                Page::Help | Page::Fields(_) if key == Key::Character('q') => {
+                    self.page = Page::Monitor;
+                    return Action::Refresh;
                 }
+                Page::Help => return Action::Redraw,
+                Page::Fields(_) => return key.edit().map_or(Action::Redraw, Action::Edit),
                 Page::Delay(editor) => {
                     if key == Key::Enter {
                         let line = std::mem::take(&mut editor.text);
@@ -335,11 +370,16 @@ impl Input {
             _ if !has_tasks => return Action::Refresh,
             Key::Character(' ') | Key::Enter => return Action::Refresh,
             Key::Character('h' | '?') => Page::Help,
+            Key::Character('f') => return Action::Fields,
+            Key::Character('C') => return Action::Coordinates,
             Key::Character('d' | 's') if self.secure => {
                 return self.message("Unavailable in secure mode", now);
             }
             Key::Character('d' | 's') => Page::Delay(Editor::default()),
             _ => {
+                if let Some(movement) = key.movement() {
+                    return Action::Scroll(movement);
+                }
                 if let Some(sort) = Sort::from_key(key) {
                     return Action::Sort(sort);
                 }
@@ -404,7 +444,39 @@ enum Key {
     End,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Unknown,
+}
+
+impl Key {
+    fn edit(self) -> Option<EditKey> {
+        Some(match self {
+            Self::Up => EditKey::Up,
+            Self::Down => EditKey::Down,
+            Self::Left | Self::Enter => EditKey::Left,
+            Self::Right => EditKey::Right,
+            Self::Home | Self::PageUp => EditKey::First,
+            Self::End | Self::PageDown => EditKey::Last,
+            Self::Character(' ' | 'd') => EditKey::Toggle,
+            Self::Character('s') => EditKey::Sort,
+            _ => return None,
+        })
+    }
+
+    fn movement(self) -> Option<Movement> {
+        Some(match self {
+            Self::Up => Movement::Up,
+            Self::Down => Movement::Down,
+            Self::Left => Movement::Left,
+            Self::Right => Movement::Right,
+            Self::Home => Movement::Home,
+            Self::End => Movement::End,
+            Self::PageUp => Movement::PageUp,
+            Self::PageDown => Movement::PageDown,
+            _ => return None,
+        })
+    }
 }
 
 impl From<TerminalKey> for Key {
@@ -419,7 +491,9 @@ impl From<TerminalKey> for Key {
             TerminalKey::End => Self::End,
             TerminalKey::Up => Self::Up,
             TerminalKey::Down => Self::Down,
-            TerminalKey::PageDown | TerminalKey::PageUp | TerminalKey::BackTab => Self::Unknown,
+            TerminalKey::PageDown => Self::PageDown,
+            TerminalKey::PageUp => Self::PageUp,
+            TerminalKey::BackTab => Self::Unknown,
         }
     }
 }
@@ -438,6 +512,8 @@ fn decode(bytes: &[u8]) -> Option<Key> {
         b"\x1b[D" | b"\x1bOD" | b"\x1bh" | b"\xc3\xa8" => Key::Left,
         b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" | b"\x1b\x08" | b"\xc2\x88" => Key::Home,
         b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"\x1b\x0c" | b"\xc2\x8c" => Key::End,
+        b"\x1b[5~" | b"\x1b\x0b" | b"\xc2\x8b" => Key::PageUp,
+        b"\x1b[6~" | b"\x1b\x0a" | b"\xc2\x8a" => Key::PageDown,
         b"\x1b" | b"\x1bO" => return None,
         [0x1b, b'[', rest @ ..]
             if rest.len() < 16 && rest.iter().all(|b| (0x20..=0x3f).contains(b)) =>
@@ -590,7 +666,7 @@ mod tests {
     fn without_tasks_only_quit_takes_effect() {
         let now = Instant::now();
         let mut input = Input::new(&Options::default());
-        for key in b"h?ds~ <>RMNPT" {
+        for key in b"h?ds~ <>RMNPTfC" {
             assert_eq!(input.feed(&[*key], now, false, 80), Action::Refresh);
             assert_eq!(input.view(80), View::Monitor);
         }
@@ -638,6 +714,10 @@ mod tests {
             "  <,>          Sort by the previous or next column".into(),
             "  M,N,P,T      Sort by memory, PID, CPU or time".into(),
             "  R            Reverse sort order".into(),
+            "  f            Manage fields and select the sort field".into(),
+            "  Arrows       Scroll rows and columns".into(),
+            "  PgUp/PgDn    Scroll a page; Home/End go to the start or end".into(),
+            "  C            Toggle scroll coordinates".into(),
             "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),

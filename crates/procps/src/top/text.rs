@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/top/top.c ("Special UTF-8 Multi-Byte
-// support" and "Basic Formatting support"). The time scale follows
-// procps-ng v4.0.8 src/top/top.c (`scale_tics`).
+// support" and "Basic Formatting support"). The time scale and scrolling
+// follow procps-ng v4.0.8 src/top/top.c (`scale_tics` and `varUTF8`).
 
 use crate::{ctype::width as glibc_width, top::options::Scale};
 
@@ -196,6 +196,19 @@ pub(crate) fn wide_text(value: &[u8], width: usize, right: bool) -> Vec<u8> {
     };
 
     justify(&kept, width + width_delta, right)
+}
+
+/// `varUTF8` skips whole characters before fitting the rest of the cell.
+/// An offset inside a double-width character leaves it visible.
+pub(super) fn variable_text(value: &[u8], offset: usize, width: usize, right: bool) -> Vec<u8> {
+    let visible = if offset == 0 {
+        value
+    } else if offset < value.len() - delta(value) {
+        &value[embody(value, isize::try_from(offset).unwrap_or(isize::MAX))..]
+    } else {
+        &[]
+    };
+    wide_text(visible, width, right)
 }
 
 /// `value` with C's `%#.Nf`, which always has a decimal point.
@@ -412,6 +425,17 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(shown(&number(value, width, true)), expected);
+    }
+
+    #[rstest]
+    #[case::boundary("日本語éab", "b    ")]
+    #[case::double_width_character("日本語a本b", "本b  ")]
+    #[case::end("日本語éa", "     ")]
+    fn variable_text_skips_cells_before_truncation(#[case] value: &str, #[case] expected: &str) {
+        assert_eq!(
+            shown(&super::variable_text(value.as_bytes(), 8, 4, false)),
+            expected
+        );
     }
 
     #[test]

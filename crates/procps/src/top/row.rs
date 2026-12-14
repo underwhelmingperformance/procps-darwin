@@ -6,8 +6,9 @@
 
 // Translated from procps-ng v4.0.7 src/top/top.c (`task_show`), and from the
 // parts of library/pids.c that give the values and their sort types.
-// Zero suppression follows procps-ng v4.0.8 src/top/top.c (`task_show`,
-// `make_num`, `scale_mem`, `scale_num`, `scale_pcnt` and `scale_tics`).
+// Zero suppression and scrolling follow procps-ng v4.0.8 src/top/top.c
+// (`task_show`, `make_num`, `scale_mem`, `scale_num`, `scale_pcnt` and
+// `scale_tics`).
 
 use std::{
     collections::HashMap,
@@ -256,6 +257,7 @@ pub(crate) fn cell(
     context: &mut Frame<'_>,
     settings: &Settings,
     lines: &mut CommandLines,
+    offset: usize,
 ) -> Vec<u8> {
     let task = &row.task;
     let process = task.process();
@@ -338,6 +340,7 @@ pub(crate) fn cell(
         )
     };
     let id = |id: u32| text::number(i64::from(id), width, numbers);
+    let variable = |value: &[u8]| text::variable_text(value, offset, width, strings);
 
     match field {
         Field::State => text::character(
@@ -508,25 +511,16 @@ pub(crate) fn cell(
 
             text::wide_text(&name, width, strings)
         }
-        Field::Environment => text::wide_text(
-            process.linux_environment_line(context.charset).as_bytes(),
-            width,
-            strings,
-        ),
-        Field::Executable => text::wide_text(&executable(context, process), width, strings),
-        Field::SupplementaryGroups => {
-            let groups = supplementary_groups(context, process);
-
-            text::wide_text(&groups, width, strings)
+        Field::Environment => variable(process.linux_environment_line(context.charset).as_bytes()),
+        Field::Executable => variable(&executable(context, process)),
+        Field::SupplementaryGroups => variable(&supplementary_groups(context, process)),
+        Field::SupplementaryGids => {
+            let gids = supplementary_gids(process);
+            text::text(gids.get(offset..).unwrap_or_default(), width, strings)
         }
-        Field::SupplementaryGids => text::text(&supplementary_gids(process), width, strings),
-        Field::Command => text::wide_text(
-            command(context, row, settings.flags, lines).as_bytes(),
-            width,
-            strings,
-        ),
+        Field::Command => variable(command(context, row, settings.flags, lines).as_bytes()),
         Field::Wchan | Field::Lxc | Field::Docker => dash(width, strings),
-        Field::Cgroups | Field::CgroupName => text::wide_text(b"-", width, strings),
+        Field::Cgroups | Field::CgroupName => variable(b"-"),
         // These show Linux concepts that macOS lacks: the processor and NUMA
         // node that the task last ran on, autogroups, the OOM killer, the
         // login user ID, namespaces and proportional sizes. The others are
@@ -738,6 +732,7 @@ mod tests {
             context,
             settings,
             &mut CommandLines::default(),
+            0,
         )
     }
 
