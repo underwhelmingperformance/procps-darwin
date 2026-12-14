@@ -181,6 +181,7 @@ fn child() -> Result<()> {
         .remove(OutputModes::from_bits_retain(libc::TAB3));
     expected.special_codes[SpecialCodeIndex::VMIN] = 1;
     expected.special_codes[SpecialCodeIndex::VTIME] = 0;
+    expected.special_codes[SpecialCodeIndex::VDISCARD] = libc::_POSIX_VDISABLE;
     assert_eq!(
         format!("{:?}", tcgetattr(io::stdin())?),
         format!("{expected:?}")
