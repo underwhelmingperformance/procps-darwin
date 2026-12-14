@@ -52,6 +52,19 @@ pub(super) enum ProcessPrompt {
 }
 
 impl ProcessPrompt {
+    pub(super) fn short_label(self) -> String {
+        match self {
+            Self::Choose(Operation::Signal, pid) => format!("Signal PID [{}]", pid.as_raw()),
+            Self::Choose(Operation::Renice, pid) => format!("Renice PID [{}]", pid.as_raw()),
+            Self::Value(Operation::Signal, target) => {
+                format!("Signal {} [TERM]", target.pid().as_raw())
+            }
+            Self::Value(Operation::Renice, target) => {
+                format!("Nice value for {}", target.pid().as_raw())
+            }
+        }
+    }
+
     pub(super) fn label(self) -> String {
         match self {
             Self::Choose(Operation::Signal, pid) => {
