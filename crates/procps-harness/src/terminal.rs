@@ -196,7 +196,13 @@ impl Checkpoint {
             }
             Self::User => input() == Some("Which user (blank for all) "),
             Self::Filters => input().is_some_and(|line| {
-                line.starts_with("<Enter> to resume, filters: ") && line.ends_with("' ")
+                line.strip_prefix("<Enter> to resume, filters: ")
+                    .is_some_and(|list| {
+                        list == "none "
+                            || list.ends_with("' ")
+                            || (line.len() + 1 == usize::from(screen.size().1.get())
+                                && line.ends_with(' '))
+                    })
             }),
             Self::Filter => input().is_some_and(|line| {
                 line.starts_with("add filter #") && line.ends_with("[!]FLD?VAL ")
@@ -301,6 +307,7 @@ impl Terminal {
         check_size(self.rows, self.columns)?;
         let mut size = (self.rows, self.columns);
         let mut current = Checkpoint::Monitor;
+        let mut criterion_room = 0;
         for step in &self.steps {
             use Checkpoint::{
                 Columns, Criterion, Exit, Fields, Filter, Filtered, Filters, Help, Monitor, Prompt,
@@ -325,9 +332,19 @@ impl Terminal {
                 // procps-ng 4.0.8 clears -p on every user submission, even
                 // empty or invalid input. Only Escape preserves the selection.
                 (Monitor, Step::EffectiveUser(User) | Step::AnyUser(User)) => User,
-                (Monitor | Filtered(_), Step::Filter(Filter) | Step::FilterCase(Filter)) => Filter,
+                (Monitor | Filtered(_), Step::Filter(Filter) | Step::FilterCase(Filter)) => {
+                    let case = if matches!(step, Step::FilterCase(_)) {
+                        "case sensitive"
+                    } else {
+                        "ignoring case"
+                    };
+                    // At most five criteria fit in a 16-step script.
+                    let prompt = format!("add filter #1 ({case}) as: [!]FLD?VAL ");
+                    criterion_room = usize::from(size.1.get()).saturating_sub(prompt.len() + 2);
+                    Filter
+                }
                 (Filter, Step::Criterion(value))
-                    if (1..=32).contains(&value.len())
+                    if (1..=criterion_room.min(32)).contains(&value.len())
                         && value.bytes().all(|byte| byte.is_ascii_graphic()) =>
                 {
                     Criterion(value.len())
@@ -628,6 +645,25 @@ fn drain(
 #[cfg(test)]
 mod tests {
     use super::Checkpoint;
+
+    #[test]
+    fn filter_list_accepts_none_or_a_full_width_truncation() {
+        for listing in ["none", "'COMMAND=alpha' + '!COMMAND=beta"] {
+            let text = format!("<Enter> to resume, filters: {listing} ");
+            let mut parser = vt100::Parser::new(
+                4.try_into().expect("rows"),
+                u16::try_from(text.len() + 1)
+                    .expect("short listing")
+                    .try_into()
+                    .expect("nonzero columns"),
+                0,
+            );
+            parser.process(text.as_bytes());
+            assert!(Checkpoint::Filters.reached(parser.screen(), &[], ""));
+            parser.process(b"\r");
+            assert!(!Checkpoint::Filters.reached(parser.screen(), &[], ""));
+        }
+    }
 
     #[test]
     fn a_sort_waits_for_the_complete_new_pid_order() {
