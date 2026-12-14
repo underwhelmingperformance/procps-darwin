@@ -1631,16 +1631,11 @@ entries on one line.
 In the numeric layout, `Mem` shows total, used, available and `buff/cache`.
 `Swap` shows total, used and free swap, then free physical memory.
 
-procps-ng 4.0.8's `top` can show only the performance cores or only the
-efficiency cores, with the interactive `5` command or the `core_types` setting
-of `toprc`. Batch mode has no option for it, and `-1` turns it off, so `top`
-does not read core types yet. Task 8.5 adds the command, with a source in
-`darwin-proc`. On Apple silicon, each processor's entry in IOKit's device tree,
-`IODeviceTree:/cpus/cpu<N>`, has its `logical-cpu-id` and a `cluster-type`, so
-the cores can be told apart without the hyper-threads that procps-ng's library
-looks for. The cluster types are not only `E` and `P`, because hwloc's Darwin
-code also recognises `M`. Task 8.5 must decide how each cluster type maps to
-procps-ng's performance and efficiency cores.
+The `5` command and the `core_types` setting distinguish performance and
+efficiency cores. `-1` clears that selection. On Apple silicon, `darwin-proc`
+reads the IOKit device tree by logical CPU number. `top` groups `P` and `M` as
+performance and `E` as efficiency. Unclassified processors appear only when both
+types are visible.
 
 #### 6.3 Fields and sorting (done)
 
@@ -1826,7 +1821,7 @@ Filter visible cells with `o` and `O`, list the filters with Ctrl-O and save
 them with `W`. Select users with `u` or `U` and toggle idle tasks with `i`.
 Submitting a user or resetting the window with `=` clears PID selection.
 
-#### 8.5 Display toggles
+#### 8.5 Display toggles (done)
 
 `c`, `H`, `V`, `x`, `y`, `z`, `1`, `t` and `m`, colour (`Z`), and the core types
 (`5`), as task 6.2 describes. Match the five-way `m` cycle, including the choice

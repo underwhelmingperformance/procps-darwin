@@ -125,6 +125,31 @@ to exclude that user.
 Press Escape to cancel.
 Submitting the prompt clears any PID selection, even for an invalid user.
 An empty line selects all users.
+.It Cm c , H , V
+Toggle command lines, thread mode or forest view, respectively.
+.It Cm x , y
+Toggle highlighting of the sort column or running tasks, respectively.
+.It Cm z , Z
+Toggle colour or edit the palette.
+In the editor, choose a target with
+.Cm S , M , H , T
+or
+.Cm X .
+Select a colour with the arrow keys or a digit from 0 to 7.
+Press Enter to accept changes.
+Escape and
+.Cm q
+restore the previous settings except for the highlight colour.
+.It Cm 1
+Switch between the combined and individual processor displays.
+.It Cm 5
+Cycle through labelled processors, performance cores, efficiency cores
+and all processors without labels.
+This command requires an efficiency core.
+.It Cm t
+Cycle through numbers, bars, blocks and hidden task and CPU statistics.
+.It Cm m
+Cycle through memory displays, including a memory line without swap.
 .It Cm i
 Show or hide idle tasks.
 .It Cm =

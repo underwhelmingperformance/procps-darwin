@@ -182,11 +182,23 @@ Linux's other states, such as the idle state `I`, in the same place.
 
 Each processor line shows one entry of `host_processor_info`, and the line for
 every processor together shows their sum, where procps-ng shows the first line
-of `/proc/stat`. procps-ng can show the performance and efficiency cores of a
-hybrid processor apart, with its interactive `5` command or a setting in
-`toprc`, and it finds a core's type from the hyper-threads that `/proc/cpuinfo`
-lists for it. Batch mode does not offer that choice, so the tools do not yet
-read the core types of Apple silicon.
+of `/proc/stat`.
+
+For `5` and the saved `core_types` setting, read `cluster-type` from each child
+of `IODeviceTree:/cpus`. [XNU][cpu-id] publishes the kernel CPU number as
+`logical-cpu-id`. Use that number to match each entry to the Mach counters. The
+order of the device tree entries can differ.
+
+Apple silicon can have [three cluster codes][cluster-codes]. The two classes in
+procps-ng cannot distinguish the intermediate and highest performance tiers.
+Show `E` as efficiency and both `M` and `P` as performance. With labels enabled,
+an unknown or missing type keeps the `Cpu` prefix. Neither restricted view
+includes those processors.
+
+[cpu-id]:
+  https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/iokit/Kernel/IOPlatformExpert.cpp#L1690-L1708
+[cluster-codes]:
+  https://github.com/open-mpi/hwloc/blob/560beb35f5a5bda36d6e2de383ce8d750fc3f071/hwloc/topology-darwin.c#L138-L150
 
 ## Fields of `top`
 

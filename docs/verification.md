@@ -63,6 +63,12 @@ cancellation of the two user prompts. Submitting a user or resetting the window
 clears the PID restriction. Unit tests cover those operations so the PTY
 scenarios always select only their fixtures.
 
+Five display scenarios check 49 screens across changes of CPU and memory layout,
+thread mode, command lines, trees, colour and highlights. The thread scenario
+hides sleeping rows because thread IDs differ between systems. Short screens
+hide volatile processor and memory values during transitions. Unit tests use
+fixed readings to check the layouts in full.
+
 Run `cargo test --locked -p procps --test interactive` for restoration on quit,
 iteration limits, signals, suspension and continuation, failed writes and a
 missing forced helper. The last check requires an absent helper socket. With the
@@ -88,15 +94,15 @@ scripts/compare-uutils a4a67722ced448d84f27305344a75a2776d86905 > comparison.tsv
 
 The comparison builds the four standalone binaries with
 `cargo build --locked --release` on arm64 Linux (Debian 12, glibc 2.36, Rust and
-Cargo 1.99.1, uutils/procps 0.0.1). It runs the commands as UID 65534 without
+Cargo 1.100.1, uutils/procps 0.0.1). It runs the commands as UID 65534 without
 capabilities in a private PID namespace. The TSV gives each scenario's
 classification and details of mismatches. Compare the first four columns: live
 values in failure diagnostics can vary.
 
-Two runs agreed on all 413 classifications. Exclude four unscoped `pkill`
+Two runs agreed on all 418 classifications. Exclude four unscoped `pkill`
 invocations from both scores: `help`, `help-after-unsupported-option`,
-`no-criteria` and `signal-without-criteria`. On the remaining **409 cases**,
-Darwin matched **400** exactly and uutils matched **54**. This measures only
+`no-criteria` and `signal-without-criteria`. On the remaining **414 cases**,
+Darwin matched **405** exactly and uutils matched **54**. This measures only
 these fixtures, not platform support. The nine Darwin differences comprise the
 seven paired outcomes and the extra Darwin fields in `ps L` and `top -O`. Darwin
 had no failures or unsupported cases on this corpus. No deliberate uutils
@@ -125,12 +131,12 @@ messages, count as failures.
 | `top`   | configuration       |            2 |          0 |            0 |           2 |      0 |        0 |
 | `top`   | diagnostics         |           22 |          0 |            1 |           0 |     21 |        0 |
 | `top`   | help                |            2 |          1 |            0 |           0 |      3 |        0 |
-| `top`   | pty                 |           13 |          1 |            0 |          14 |      0 |        0 |
+| `top`   | pty                 |           18 |          1 |            0 |          19 |      0 |        0 |
 | `top`   | terminal-validation |            5 |          0 |            0 |           0 |      5 |        0 |
-| Total   | All                 |          400 |          9 |           54 |         104 |    251 |        4 |
+| Total   | All                 |          405 |          9 |           54 |         109 |    251 |        4 |
 
 The uutils `top` rejected `-b` in all 21 batch cases and both configuration
-cases. It rejected `-1` before the first frame in all 14 PTY cases. Those
+cases. It rejected `-1` before the first frame in all 19 PTY cases. Those
 results do not test its key handling. The uutils `ps` rejected 14 ordering cases
 and 16 thread or signal cases. The uutils `pgrep` matched five of the 30 regular
 expression cases.
