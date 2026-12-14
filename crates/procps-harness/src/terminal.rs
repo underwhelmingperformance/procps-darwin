@@ -50,6 +50,13 @@ enum Step {
     Quit(Checkpoint),
     Help(Checkpoint),
     Delay(Checkpoint),
+    Alternate(Checkpoint),
+    NextWindow(Checkpoint),
+    PreviousWindow(Checkpoint),
+    ToggleWindow(Checkpoint),
+    InvertWindows(Checkpoint),
+    Group(Checkpoint),
+    Choose { key: char, wait: Checkpoint },
     Idle(Checkpoint),
     TaskStates(Checkpoint),
     Memory(Checkpoint),
@@ -89,6 +96,10 @@ enum Step {
 enum Checkpoint {
     #[display("monitor")]
     Monitor,
+    #[display("windows {_0}")]
+    Windows(u8),
+    #[display("group")]
+    Group,
     #[display("filtered {_0}")]
     Filtered(usize),
     #[display("user")]
@@ -153,12 +164,14 @@ fn update_complete(screen: &vt100::Screen, bytes: &[u8]) -> bool {
     parser.screen().cursor_position() != cursor
 }
 
-/// Scrolling and filtering can leave fewer tasks than selected PIDs.
-/// Do not accept a partial repaint with duplicate PIDs or stale rows.
-fn monitor_order(screen: &vt100::Screen, pids: &[&str], visible: usize) -> Option<String> {
-    let (rows, columns) = screen.size();
-    let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
-    let (mut last, _) = lines.find(|(_, line)| line.split_whitespace().next() == Some("PID"))?;
+/// A PID can occur once per window, not twice within the same window.
+fn task_order<'a>(
+    lines: &mut impl Iterator<Item = (u16, String)>,
+    pids: &[&'a str],
+    visible: usize,
+    header: u16,
+) -> Option<(u16, Vec<&'a str>)> {
+    let mut last = header;
     let mut order = Vec::new();
     for _ in 0..visible {
         let (row, line) = lines.next()?;
@@ -170,13 +183,85 @@ fn monitor_order(screen: &vt100::Screen, pids: &[&str], visible: usize) -> Optio
         }
         order.push(selected);
     }
+    Some((last, order))
+}
+
+/// Scrolling and filtering can leave fewer tasks than selected PIDs.
+/// Do not accept a partial repaint with duplicate PIDs or stale rows.
+fn monitor_order(screen: &vt100::Screen, pids: &[&str], visible: usize) -> Option<String> {
+    let (rows, columns) = screen.size();
+    let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
+    let (header, _) = lines.find(|(_, line)| line.split_whitespace().next() == Some("PID"))?;
+    let (last, order) = task_order(&mut lines, pids, visible, header)?;
     if visible < pids.len() && lines.any(|(_, line)| !line.trim().is_empty()) {
         return None;
     }
     monitor_cursor(screen, last).then(|| order.join(","))
 }
 
+/// The alternate-window scripts leave room for the full PID selection in
+/// each visible group. Even with all groups hidden the message row remains.
+fn windows_ready(screen: &vt100::Screen, pids: &[&str], visible: u8) -> bool {
+    let (rows, columns) = screen.size();
+    let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
+    let Some((mut last, _)) = lines.find(|(_, line)| line.trim().is_empty()) else {
+        return false;
+    };
+    let mut previous = 0;
+    for _ in 0..visible {
+        let Some((row, header)) = lines.next() else {
+            return false;
+        };
+        let mut fields = header.split_whitespace();
+        let Some(number) = fields.next().and_then(|n| n.parse::<u8>().ok()) else {
+            return false;
+        };
+        if number <= previous || number > 4 || fields.next() != Some("PID") {
+            return false;
+        }
+        previous = number;
+        let Some((task, _)) = task_order(&mut lines, pids, pids.len(), row) else {
+            return false;
+        };
+        last = task;
+    }
+    lines.all(|(_, line)| line.trim().is_empty()) && monitor_cursor(screen, last)
+}
+
 impl Checkpoint {
+    /// Group selection takes one key and returns to the same display mode.
+    /// Neither selection nor cycling changes the number of visible windows.
+    fn window_step(self, step: &Step, group_from: &mut Self) -> Option<Self> {
+        use Checkpoint::{Group, Monitor, Windows};
+        match (self, step) {
+            (Monitor, Step::Alternate(next @ Windows(0..=4))) => Some(*next),
+            (Windows(_), Step::Alternate(Monitor)) => Some(Monitor),
+            (Windows(_), Step::NextWindow(next) | Step::PreviousWindow(next)) if *next == self => {
+                Some(self)
+            }
+            (Windows(count), Step::ToggleWindow(Windows(next @ 0..=4)))
+                if count.abs_diff(*next) == 1 =>
+            {
+                Some(Windows(*next))
+            }
+            (Windows(count), Step::InvertWindows(Windows(next))) if 4 - count == *next => {
+                Some(Windows(*next))
+            }
+            (Monitor | Windows(_), Step::Group(Group)) => {
+                *group_from = self;
+                Some(Group)
+            }
+            (
+                Group,
+                Step::Choose {
+                    key: '1'..='4' | 'a' | 'w',
+                    wait,
+                },
+            ) if *wait == *group_from => Some(*wait),
+            _ => None,
+        }
+    }
+
     fn record(self, screen: &vt100::Screen, mask: &Mask, names: &PidNames, output: &mut String) {
         // The colour preview contains example tasks, not live data. Even
         // their five-digit PIDs may coincide with the session's PIDs.
@@ -222,6 +307,8 @@ impl Checkpoint {
                     && monitor_order(screen, pids, visible)
                         .is_some_and(|order| self != Self::Reordered || order != before)
             }
+            Self::Windows(count) => screen.hide_cursor() && windows_ready(screen, pids, count),
+            Self::Group => input() == Some("Choose field group (1 - 4) "),
             Self::User => input() == Some("Which user (blank for all) "),
             Self::Filters => input().is_some_and(|line| {
                 line.strip_prefix("<Enter> to resume, filters: ")
@@ -353,11 +440,12 @@ impl Terminal {
     fn validate_steps(&self, count: usize) -> Result<(), &'static str> {
         let mut size = Self::checked_size(self.rows, self.columns)?;
         let mut current = Checkpoint::Monitor;
+        let mut group_from = Checkpoint::Monitor;
         let mut criterion_room = 0;
         for step in &self.steps {
             use Checkpoint::{
                 Colours, Columns, Criterion, Exit, Fields, Filter, Filtered, Filters, Help,
-                Monitor, Prompt, Reordered, Rows, Seconds, User,
+                Monitor, Prompt, Reordered, Rows, Seconds, User, Windows,
             };
             current = match (current, step) {
                 (Monitor, Step::Resize([rows, columns])) => {
@@ -445,8 +533,10 @@ impl Terminal {
                 | (Columns, Step::Left(Monitor))
                 | (Colours, Step::Enter(Monitor))
                 | (Fields | Help | Colours, Step::Quit(Monitor)) => Monitor,
-                (Monitor | Filtered(_), Step::Quit(Exit)) => Exit,
-                _ => return Err("unexpected input or checkpoint for this screen"),
+                (Monitor | Windows(_) | Filtered(_), Step::Quit(Exit)) => Exit,
+                _ => current
+                    .window_step(step, &mut group_from)
+                    .ok_or("unexpected input or checkpoint for this screen")?,
             };
         }
         if current != Checkpoint::Exit {
@@ -517,6 +607,13 @@ impl Pty {
             Step::Quit(next) => (b"q", next),
             Step::Help(next) => (b"h", next),
             Step::Delay(next) => (b"d", next),
+            Step::Alternate(next) => (b"A", next),
+            Step::NextWindow(next) => (b"a", next),
+            Step::PreviousWindow(next) => (b"w", next),
+            Step::ToggleWindow(next) => (b"-", next),
+            Step::InvertWindows(next) => (b"_", next),
+            Step::Group(next) => (b"g", next),
+            Step::Choose { key, wait } => (&[u8::try_from(key).expect("ASCII group key")], wait),
             Step::Idle(next) => (b"i", next),
             Step::TaskStates(next) => (b"t", next),
             Step::Memory(next) => (b"m", next),
@@ -643,6 +740,7 @@ impl Session<'_> {
         let mut update = matches!(
             next,
             Checkpoint::Monitor
+                | Checkpoint::Windows(_)
                 | Checkpoint::Filtered(_)
                 | Checkpoint::Reordered
                 | Checkpoint::Rows
@@ -792,6 +890,42 @@ mod tests {
             parser.process(b"\r");
             assert!(!Checkpoint::Filters.reached(parser.screen(), &[], ""));
         }
+    }
+
+    #[test]
+    fn windows_wait_for_the_full_selection_in_each_visible_group() {
+        let mut parser = vt100::Parser::new(
+            10.try_into().expect("rows"),
+            20.try_into().expect("columns"),
+            0,
+        );
+        let pids = ["12345", "23456"];
+        let windows = Checkpoint::Windows(2);
+        parser.process(b"\x1b[?25lTasks:\r\n\r\n1  PID\r\n 12345\r\n 23456\r\n");
+        assert!(!windows.reached(parser.screen(), &pids, ""));
+        parser.process(b"3  PID\r\n 23456\r\n 23456\r\n");
+        assert!(!windows.reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[8;1H 12345\r\n");
+        assert!(windows.reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[3;1H");
+        assert!(!Checkpoint::Windows(0).reached(parser.screen(), &pids, ""));
+        parser.process(b"\x1b[J");
+        assert!(Checkpoint::Windows(0).reached(parser.screen(), &pids, ""));
+    }
+
+    #[test]
+    fn group_selection_waits_for_the_one_key_prompt() {
+        let mut parser = vt100::Parser::new(
+            4.try_into().expect("rows"),
+            40.try_into().expect("columns"),
+            0,
+        );
+        parser.process(b"Choose field group (1 - 4)");
+        assert!(!Checkpoint::Group.reached(parser.screen(), &[], ""));
+        parser.process(b" ");
+        assert!(Checkpoint::Group.reached(parser.screen(), &[], ""));
+        parser.process(b"\x1b[?25l");
+        assert!(!Checkpoint::Group.reached(parser.screen(), &[], ""));
     }
 
     #[test]

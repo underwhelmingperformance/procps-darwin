@@ -1,0 +1,297 @@
+status = 0
+stdout = """
+monitor 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|  PID S COMMAND                                                         | 0..72:inverse,fg=3
+|{two} S harness-alpha                                                   |
+|{one} S harness-beta                                                    |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+group 72x16 cursor 2,27 visible
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|Choose field group (1 - 4)                                              | 0..27:bold,fg=1
+|  PID S COMMAND                                                         | 0..72:inverse,fg=3
+|{two} S harness-alpha                                                   |
+|{one} S harness-beta                                                    |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+monitor 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=3 6..9:bold 9..15:fg=3 15..18:bold 18..26:fg=3 26..29:bold 29..35:fg=3 35..38:bold 38..46:fg=3 46..49:bold 49..57:fg=3 57..60:bold 60..66:fg=3
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|                                                                        |
+|  PID  PPID S COMMAND                                                   | 0..72:inverse,fg=2
+|{two} {session} S harness-alpha                                             |
+|{one} {session} S harness-beta                                              |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+group 72x16 cursor 2,27 visible
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=3 6..9:bold 9..15:fg=3 15..18:bold 18..26:fg=3 26..29:bold 29..35:fg=3 35..38:bold 38..46:fg=3 46..49:bold 49..57:fg=3 57..60:bold 60..66:fg=3
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|Choose field group (1 - 4)                                              | 0..27:bold,fg=3
+|  PID  PPID S COMMAND                                                   | 0..72:inverse,fg=2
+|{two} {session} S harness-alpha                                             |
+|{one} {session} S harness-beta                                              |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+monitor 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|  PID S COMMAND                                                         | 0..72:inverse,fg=3
+|{two} S harness-alpha                                                   |
+|{one} S harness-beta                                                    |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+windows 4 72x16 cursor 15,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+windows 4 72x16 cursor 15,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=3 6..9:bold 9..15:fg=3 15..18:bold 18..26:fg=3 26..29:bold 29..35:fg=3 35..38:bold 38..46:fg=3 46..49:bold 49..57:fg=3 57..60:bold 60..66:fg=3
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+windows 4 72x16 cursor 15,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+windows 0 72x16 cursor 3,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+windows 4 72x16 cursor 15,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+windows 3 72x16 cursor 12,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|                                                                        |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+group 72x16 cursor 2,27 visible
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|Choose field group (1 - 4)                                              | 0..27:bold,fg=1
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+windows 3 72x16 cursor 12,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=5 6..9:bold 9..15:fg=5 15..18:bold 18..26:fg=5 26..29:bold 29..35:fg=5 35..38:bold 38..46:fg=5 46..49:bold 49..57:fg=5 57..60:bold 60..66:fg=5
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=5 9..14:bold 14..20:fg=5
+|                                                                        |
+|2  PID  PPID  PR  NI S COMMAND                                          | 0..72:inverse,fg=7
+| {one} {session}  20   0 S harness-beta                                     |
+| {two} {session}  20   0 S harness-alpha                                    |
+|3  PID COMMAND                                                          | 0..72:inverse,fg=4
+| {one} harness-beta                                                     |
+| {two} harness-alpha                                                    |
+|4  PID  PPID S COMMAND                                                  | 0..72:inverse,fg=2
+| {two} {session} S harness-alpha                                            |
+| {one} {session} S harness-beta                                             |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+windows 1 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=5 6..9:bold 9..15:fg=5 15..18:bold 18..26:fg=5 26..29:bold 29..35:fg=5 35..38:bold 38..46:fg=5 46..49:bold 49..57:fg=5 57..60:bold 60..66:fg=5
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=5 9..14:bold 14..20:fg=5
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+windows 1 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=3 6..9:bold 9..15:fg=3 15..18:bold 18..26:fg=3 26..29:bold 29..35:fg=3 35..38:bold 38..46:fg=3 46..49:bold 49..57:fg=3 57..60:bold 60..66:fg=3
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|                                                                        |
+|1  PID S COMMAND                                                        | 0..72:inverse,fg=3
+| {two} S harness-alpha                                                  |
+| {one} S harness-beta                                                   |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+monitor 72x16 cursor 6,0 hidden
+|Tasks: 2 total, 0 running, 2 sleep, 0 d-sleep, 0 stopped, 0 zombie      | 0..6:fg=3 6..9:bold 9..15:fg=3 15..18:bold 18..26:fg=3 26..29:bold 29..35:fg=3 35..38:bold 38..46:fg=3 46..49:bold 49..57:fg=3 57..60:bold 60..66:fg=3
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|                                                                        |
+|  PID  PPID S COMMAND                                                   | 0..72:inverse,fg=2
+|{two} {session} S harness-alpha                                             |
+|{one} {session} S harness-beta                                              |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+exit 72x16 cursor 15,0 visible
+|%Cpu(s):******/*********[*********************************************] | 0..9:fg=3 9..14:bold 14..20:fg=3
+|                                                                        |
+|  PID  PPID S COMMAND                                                   | 0..72:inverse,fg=2
+|{two} {session} S harness-alpha                                             |
+|{one} {session} S harness-beta                                              |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+|                                                                        |
+"""
+stderr = ""
+
+[fixtures]
+one = "running"
+two = "running"

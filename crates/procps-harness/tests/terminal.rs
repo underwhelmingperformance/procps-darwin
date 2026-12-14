@@ -236,10 +236,10 @@ fn criterion_length_depends_on_the_resized_width(#[case] columns: u16, #[case] f
     let steps = format!(
         r#"{{ resize = [12, {columns}] }}, {{ filter = "filter" }}, {{ criterion = "COMMAND=aaaaaaaaaaaaaaaaaaaaaaaa" }}, {{ enter = {{ filtered = 1 }} }}"#
     );
-    assert_eq!(filter_script(&steps).is_ok(), fits);
+    assert_eq!(monitor_script(&steps).is_ok(), fits);
 }
 
-fn filter_script(steps: &str) -> Result<Scenario, toml::de::Error> {
+fn monitor_script(steps: &str) -> Result<Scenario, toml::de::Error> {
     SESSION
         .replace("{ resize = [3, 11] }", steps)
         .replace("columns = 12", "columns = 80")
@@ -248,6 +248,16 @@ fn filter_script(steps: &str) -> Result<Scenario, toml::de::Error> {
 }
 
 #[rstest]
+#[case::choose_without_prompt(r#"{ choose = { key = "1", wait = "monitor" } }"#)]
+#[case::reset_at_prompt(r#"{ group = "group" }, { choose = { key = "=", wait = "monitor" } }"#)]
+#[case::choose_changes_mode(
+    r#"{ group = "group" }, { choose = { key = "a", wait = { windows = 4 } } }"#
+)]
+#[case::too_many_windows("{ alternate = { windows = 5 } }")]
+#[case::toggle_in_single_mode("{ toggle-window = { windows = 3 } }")]
+#[case::reset_all_clears_pid_selection(
+    "{ alternate = { windows = 4 } }, { reset-all = { windows = 4 } }"
+)]
 #[case::reset_clears_pid_selection(r#"{ reset = "monitor" }"#)]
 #[case::user_submission_clears_pid_selection(
     r#"{ effective-user = "user" }, { enter = "monitor" }"#
@@ -261,8 +271,8 @@ fn filter_script(steps: &str) -> Result<Scenario, toml::de::Error> {
 #[case::impossible_task_count(
     r#"{ filter = "filter" }, { criterion = "COMMAND=a" }, { enter = { filtered = 2 } }"#
 )]
-fn filter_scripts_reject_unsafe_or_invalid_input(#[case] steps: &str) {
-    assert!(filter_script(steps).is_err());
+fn scripts_reject_unsafe_or_invalid_input(#[case] steps: &str) {
+    assert!(monitor_script(steps).is_err());
 }
 
 #[rstest]
@@ -272,7 +282,7 @@ fn filter_scripts_reject_unsafe_or_invalid_input(#[case] steps: &str) {
 fn filter_scripts_keep_the_original_pid_selection(
     #[case] steps: &str,
 ) -> Result<(), toml::de::Error> {
-    filter_script(steps)?;
+    monitor_script(steps)?;
     Ok(())
 }
 
