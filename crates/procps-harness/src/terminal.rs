@@ -40,6 +40,10 @@ pub(crate) struct Terminal {
     steps: Vec<Step>,
 }
 
+const LOCATE_PROMPT: &str = "Locate string ";
+// Neither byte is a top command, even if the prompt is interrupted.
+const LOCATE_QUERY: &str = "D.D";
+
 /// Wait for the specified screen after each keystroke.
 /// A resize is [rows, columns] in the monitoring window.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -78,6 +82,10 @@ enum Step {
     FilterCase(Checkpoint),
     Criterion(String),
     ShowFilters(Checkpoint),
+    Locate(Checkpoint),
+    Query(String),
+    LocateNext(Checkpoint),
+    Resume(Checkpoint),
     Reverse(Checkpoint),
     SortLeft(Checkpoint),
     SortRight(Checkpoint),
@@ -111,6 +119,12 @@ enum Checkpoint {
     Criterion(usize),
     #[display("filters")]
     Filters,
+    #[display("locate")]
+    Locate,
+    #[display("query")]
+    Query,
+    #[display("located {_0}")]
+    Located(usize),
     #[display("reordered")]
     Reordered,
     #[display("rows")]
@@ -231,6 +245,23 @@ fn windows_ready(screen: &vt100::Screen, pids: &[&str], visible: u8) -> bool {
     lines.all(|(_, line)| line.trim().is_empty()) && monitor_cursor(screen, last)
 }
 
+/// `show_msg` pads the text on both sides and hides the cursor at its end.
+/// Compare the message itself in the golden file.
+fn message_ready(screen: &vt100::Screen, text: &str) -> bool {
+    let (row, column) = screen.cursor_position();
+    let mut lines = text.lines().skip(usize::from(row));
+    screen.hide_cursor()
+        && lines.next().is_some_and(|line| {
+            line.starts_with(' ')
+                && line.ends_with(' ')
+                && !line.trim().is_empty()
+                && line.len() == usize::from(column)
+        })
+        && lines
+            .next()
+            .is_some_and(|line| line.trim_start().starts_with("PID "))
+}
+
 impl Checkpoint {
     /// Group selection takes one key and returns to the same display mode.
     /// Neither selection nor cycling changes the number of visible windows.
@@ -261,6 +292,30 @@ impl Checkpoint {
                     wait,
                 },
             ) if *wait == *group_from => Some(*wait),
+            _ => None,
+        }
+    }
+
+    fn locate_step(self, step: &Step, count: usize, columns: NonZeroU16) -> Option<Self> {
+        use Checkpoint::{Exit, Locate, Located, Message, Monitor, Query};
+        match (self, step) {
+            (Monitor | Located(_), Step::Locate(Locate))
+                if usize::from(columns.get()) >= LOCATE_PROMPT.len() + LOCATE_QUERY.len() + 2 =>
+            {
+                Some(Locate)
+            }
+            (Locate, Step::Query(value)) if value == LOCATE_QUERY => Some(Query),
+            (Query, Step::Enter(Message)) | (Located(_), Step::LocateNext(Message)) => {
+                Some(Message)
+            }
+            (Locate | Query, Step::Enter(Located(rows)))
+            | (Located(_), Step::LocateNext(Located(rows)))
+            | (Message, Step::Resume(Located(rows)))
+                if (1..=count).contains(rows) =>
+            {
+                Some(Located(*rows))
+            }
+            (Located(_), Step::Quit(Exit)) => Some(Exit),
             _ => None,
         }
     }
@@ -299,9 +354,9 @@ impl Checkpoint {
                 .filter(|line| !screen.hide_cursor() && usize::from(column) == line.len())
         };
         match self {
-            Self::Monitor | Self::Rows | Self::Reordered | Self::Filtered(_) => {
+            Self::Monitor | Self::Rows | Self::Reordered | Self::Filtered(_) | Self::Located(_) => {
                 let visible = match self {
-                    Self::Filtered(count) => count,
+                    Self::Filtered(count) | Self::Located(count) => count,
                     Self::Rows => pids.len() - 1,
                     _ => pids.len(),
                 };
@@ -313,6 +368,10 @@ impl Checkpoint {
             Self::Windows(count) => screen.hide_cursor() && windows_ready(screen, pids, count),
             Self::Group => input() == Some("Choose field group (1 - 4) "),
             Self::User => input() == Some("Which user (blank for all) "),
+            Self::Locate => input() == Some(LOCATE_PROMPT),
+            Self::Query => {
+                input().and_then(|line| line.strip_prefix(LOCATE_PROMPT)) == Some(LOCATE_QUERY)
+            }
             Self::Filters => input().is_some_and(|line| {
                 line.strip_prefix("<Enter> to resume, filters: ")
                     .is_some_and(|list| {
@@ -370,22 +429,7 @@ impl Checkpoint {
             Self::Prompt => {
                 !screen.hide_cursor() && prompt.is_some_and(|line| line.trim_end().ends_with(" to"))
             }
-            Self::Message => {
-                // show_msg pads the text on both sides and hides the cursor
-                // at its end. Compare the message itself in the golden file.
-                let (row, column) = screen.cursor_position();
-                let mut lines = text.lines().skip(usize::from(row));
-                screen.hide_cursor()
-                    && lines.next().is_some_and(|line| {
-                        line.starts_with(' ')
-                            && line.ends_with(' ')
-                            && !line.trim().is_empty()
-                            && line.len() == usize::from(column)
-                    })
-                    && lines
-                        .next()
-                        .is_some_and(|line| line.trim_start().starts_with("PID "))
-            }
+            Self::Message => message_ready(screen, &text),
             Self::Seconds(seconds) => {
                 !screen.hide_cursor()
                     && prompt.is_some_and(|line| line.trim_end().ends_with(&format!(" {seconds}")))
@@ -573,6 +617,7 @@ impl Terminal {
                 (Monitor | Windows(_) | Filtered(_), Step::Quit(Exit)) => Exit,
                 _ => current
                     .window_step(step, &mut group_from)
+                    .or_else(|| current.locate_step(step, count, size.1))
                     .ok_or("unexpected input or checkpoint for this screen")?,
             };
         }
@@ -678,6 +723,11 @@ impl Pty {
             Step::FilterCase(next) => (b"O", next),
             Step::Criterion(ref value) => (value.as_bytes(), Checkpoint::Criterion(value.len())),
             Step::ShowFilters(next) => (b"\x0f", next),
+            Step::Locate(next) => (b"L", next),
+            Step::Query(_) => (LOCATE_QUERY.as_bytes(), Checkpoint::Query),
+            Step::LocateNext(next) => (b"&", next),
+            // Let the timed message expire without dismissing it with a key.
+            Step::Resume(next) => return Ok(next),
             Step::Reverse(next) => (b"R", next),
             Step::SortLeft(next) => (b"<", next),
             Step::SortRight(next) => (b">", next),
@@ -785,6 +835,7 @@ impl Session<'_> {
             Checkpoint::Monitor
                 | Checkpoint::Windows(_)
                 | Checkpoint::Filtered(_)
+                | Checkpoint::Located(_)
                 | Checkpoint::Reordered
                 | Checkpoint::Rows
                 | Checkpoint::Columns
@@ -1045,6 +1096,27 @@ mod tests {
         assert!(!Checkpoint::Filtered(0).reached(parser.screen(), &pids, ""));
         parser.process(b"\x1b[J");
         assert!(Checkpoint::Filtered(0).reached(parser.screen(), &pids, ""));
+    }
+
+    #[test]
+    fn locate_waits_for_the_exact_prompt_and_echo_with_a_visible_cursor() {
+        let mut parser = vt100::Parser::new(
+            4.try_into().expect("rows"),
+            80.try_into().expect("columns"),
+            0,
+        );
+        parser.process(b"\x1b[?25lLocate string ");
+        assert!(!Checkpoint::Locate.reached(parser.screen(), &[], ""));
+        parser.process(b"\x1b[?25h");
+        assert!(Checkpoint::Locate.reached(parser.screen(), &[], ""));
+        parser.process(b"D.");
+        assert!(!Checkpoint::Query.reached(parser.screen(), &[], ""));
+        parser.process(b"d");
+        assert!(!Checkpoint::Query.reached(parser.screen(), &[], ""));
+        parser.process(b"\x08D");
+        assert!(Checkpoint::Query.reached(parser.screen(), &[], ""));
+        parser.process(b"\r");
+        assert!(!Checkpoint::Query.reached(parser.screen(), &[], ""));
     }
 
     #[test]
