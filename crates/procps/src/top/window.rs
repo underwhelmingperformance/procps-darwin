@@ -6,9 +6,11 @@
 // Translated from procps-ng v4.0.7 src/top/top.c (`calibrate_fields`,
 // `build_headers`, `window_show`, `window_hlp`, `wins_usrselect` and the
 // forest view). Row highlighting follows procps-ng v4.0.8 src/top/top.c
-// (`task_show`), as do wider columns (`zap_fieldstab`).
+// (`task_show`), as do wider columns (`zap_fieldstab`). Scrolling follows
+// procps-ng v4.0.8 src/top/top.c (`keys_window`, `window_hlp`, `show_scroll`,
+// `calibrate_fields`), src/top/top.h and src/top/top_nls.c.
 
-use std::{cmp::Reverse, collections::HashMap};
+use std::{cmp::Reverse, collections::HashMap, fmt::Write};
 
 use procps_core::TaskState;
 
@@ -38,7 +40,7 @@ impl Columns {
     /// choose them.
     #[cfg(test)]
     pub(crate) fn new(window: &Window, columns: usize, processors: usize) -> Self {
-        Self::with_fixed_widest(window, columns, processors, 0)
+        Self::with_fixed_widest(window, columns, processors, 0, &mut Scroll::default())
     }
 
     pub(super) fn with_fixed_widest(
@@ -46,6 +48,7 @@ impl Columns {
         columns: usize,
         processors: usize,
         fixed_widest: i32,
+        scroll: &mut Scroll,
     ) -> Self {
         // -1 starts at the base widths. procps-ng's subsequent automatic
         // growth needs truncation history across interactive refreshes and
@@ -70,14 +73,28 @@ impl Columns {
             shown.push(Field::Pid);
         }
 
+        // End fits a suffix from the right. Right can move past that
+        // starting point, all the way to the last enabled field.
+        let minimum = |field: Field| fixed(field).unwrap_or(field.spec().name.len()) + 1;
+        scroll.fields = shown.len();
+        scroll.field = scroll.field.min(shown.len() - 1);
+        scroll.end = 0;
+        let mut remaining = columns;
+        for (index, &field) in shown.iter().enumerate().rev() {
+            let Some(room) = remaining.checked_sub(minimum(field)) else {
+                break;
+            };
+            remaining = room;
+            scroll.end = index;
+        }
+
         let mut used = 0;
         let mut variable_cells = 0;
         let mut variable_count = 0;
         let mut fitting = Vec::new();
 
-        for field in shown {
-            let name = field.spec().name;
-            let length = fixed(field).unwrap_or(name.len()) + 1;
+        for field in shown.into_iter().skip(scroll.field) {
+            let length = minimum(field);
 
             if columns < used + length {
                 break;
@@ -85,13 +102,14 @@ impl Columns {
 
             if fixed(field).is_none() {
                 variable_count += 1;
-                variable_cells += name.len();
+                variable_cells += field.spec().name.len();
             }
 
             used += length;
             fitting.push(field);
         }
 
+        scroll.variable = fitting.len() == 1 && variable_count == 1;
         let room = variable_cells + columns - used;
         let variable_width = room.checked_div(variable_count).unwrap_or(room);
 
@@ -203,24 +221,140 @@ fn sort(
     rows.extend(valued.into_iter().map(|(_, row)| row));
 }
 
-/// What the task area of a window keeps from one frame to the next.
-///
-/// At its first frame with tasks, procps-ng's `window_hlp` starts the window
-/// at the first task that passes the user filter. Batch mode does not scroll
-/// after that, so every later frame starts at the same position in its own
-/// order of tasks, even when an earlier task now passes the filter.
+/// Task-window motions in procps-ng's `keys_window`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Movement {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Transient position and the geometry of the last frame. A key uses that
+/// frame's dimensions but scans the next frame's sorted, unfiltered tasks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Scroll {
     /// The index of the first task that the window shows (`begtask`).
     first: i64,
     /// The scan to make for a visible first task, or 0 (`begnext`).
     scan: i64,
+    tasks: i64,
+    lines: i64,
+    /// Index among enabled fields, not just those that fit (`begpflg`).
+    field: usize,
+    fields: usize,
+    /// Leftmost field of the suffix that fits (`endpflg`).
+    end: usize,
+    /// The only field on screen is variable-width (`VARright`).
+    variable: bool,
+    /// Cells skipped within variable-width fields (`varcolbeg`).
+    offset: usize,
 }
 
 impl Default for Scroll {
     /// The state that procps-ng's `wins_stage_2` leaves (`mkVIZrow1`).
     fn default() -> Self {
-        Self { first: -1, scan: 1 }
+        Self {
+            first: -1,
+            scan: 1,
+            tasks: 0,
+            lines: 0,
+            field: 0,
+            fields: 0,
+            end: 0,
+            variable: false,
+            offset: 0,
+        }
+    }
+}
+
+impl Scroll {
+    pub(super) fn reset_fields(&mut self) {
+        self.field = 0;
+        self.offset = 0;
+    }
+
+    /// `do_key` requests a forward scan from the current row unless the
+    /// command already requested a move (`mkVIZrow1`).
+    pub(super) fn rescan(&mut self) {
+        if self.scan == 0 {
+            self.first -= 1;
+            self.scan = 1;
+        }
+    }
+
+    pub(super) fn apply(&mut self, movement: Movement, flags: WindowFlags) {
+        const STEP: usize = 8;
+        if self.tasks == 0 {
+            return;
+        }
+        match movement {
+            Movement::Left if self.variable && self.offset > 0 => {
+                self.offset = self.offset.saturating_sub(STEP);
+            }
+            Movement::Left => self.field = self.field.saturating_sub(1),
+            Movement::Right if self.variable => self.offset = self.offset.saturating_add(STEP),
+            Movement::Right => self.field = (self.field + 1).min(self.fields.saturating_sub(1)),
+            _ if !flags.contains(WindowFlags::SHOW_IDLEPS) => (),
+            Movement::Up => self.scan = -1,
+            Movement::Down => self.scan = 1,
+            Movement::PageUp if self.first > 0 => self.scan = -(self.lines - 2),
+            Movement::PageDown if self.first < self.tasks - 1 => self.scan = self.lines - 2,
+            Movement::PageUp | Movement::PageDown => (),
+            Movement::Home => {
+                self.first = 0;
+                self.reset_fields();
+            }
+            Movement::End => {
+                // This is a delta, even when the current row is not the first.
+                self.scan = self.tasks - self.lines + 1;
+                self.field = self.end;
+                self.offset = 0;
+            }
+        }
+        if flags.contains(WindowFlags::SHOW_TASKON) {
+            self.rescan();
+        }
+    }
+
+    pub(super) fn coordinates(&self, columns: usize) -> Line {
+        let mut message = format!(
+            "  scroll coordinates: y = {}/{} (tasks), x = {}/{} (fields)",
+            self.first + 1,
+            self.tasks,
+            self.field + 1,
+            self.fields.max(1)
+        );
+        if self.offset != 0 {
+            write!(message, " + {}", self.offset).expect("writing to a string succeeds");
+        }
+        message.truncate(columns.saturating_sub(1));
+        Line::new(Style::Normal, message)
+    }
+
+    /// `window_hlp` scans in the direction of the move and reverses at the
+    /// edge if necessary. Ordinary refreshes, including batch frames after
+    /// the first, leave the index alone even if the task there changes.
+    fn locate(&mut self, rows: &[Row<'_>], user: Option<&UserFilter>) {
+        if self.scan == 0 {
+            return;
+        }
+        let target = self.first.saturating_add(self.scan);
+        let start = usize::try_from(target).unwrap_or(0).min(rows.len() - 1);
+        let visible = |row: &Row<'_>| selected_user(user, row);
+        let forward = || rows[start..].iter().position(visible).map(|i| start + i);
+        let backward = || rows[..=start].iter().rposition(visible);
+        let found = if self.scan > 0 || target <= 0 {
+            forward().or_else(backward)
+        } else {
+            backward().or_else(forward)
+        };
+        self.first = found.and_then(|i| i64::try_from(i).ok()).unwrap_or(0);
+        self.scan = 0;
     }
 }
 
@@ -286,6 +420,7 @@ impl TaskArea<'_> {
         mut line: impl FnMut(Style, &[u8]),
     ) {
         line(Style::Header, &self.columns.header);
+        scroll.tasks = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         if rows.is_empty() {
             return;
         }
@@ -311,20 +446,13 @@ impl TaskArea<'_> {
             );
         }
 
-        if scroll.scan != 0 {
-            scroll.first = rows
-                .iter()
-                .position(|row| selected_user(self.user, row))
-                .map_or(0, |index| i64::try_from(index).unwrap_or(0));
-            scroll.scan = 0;
-        }
-
-        let window_lines = if self.window.max_tasks > 0 {
+        scroll.locate(&rows, self.user);
+        scroll.lines = if self.window.max_tasks > 0 {
             i64::try_from(self.window.max_tasks).unwrap_or(i64::MAX)
         } else {
             lines
         };
-        let most = lines.min(window_lines.saturating_add(1));
+        let most = lines.min(scroll.lines.saturating_add(1));
         let idle = flags.contains(WindowFlags::SHOW_IDLEPS);
         let mut shown = 1;
 
@@ -344,7 +472,15 @@ impl TaskArea<'_> {
                 .fields
                 .iter()
                 .flat_map(|&(field, width)| {
-                    cell(field, row, width, context, self.settings, &mut commands)
+                    cell(
+                        field,
+                        row,
+                        width,
+                        context,
+                        self.settings,
+                        &mut commands,
+                        scroll.offset,
+                    )
                 })
                 .collect();
 
@@ -372,7 +508,7 @@ mod tests {
     use procps_core::{Field as Value, Process, Snapshot, testing::thread};
     use rstest::rstest;
 
-    use super::{Columns, Scroll, TaskArea};
+    use super::{Columns, Movement, Scroll, TaskArea};
     use crate::{
         system::testing::system,
         top::{
@@ -469,7 +605,7 @@ mod tests {
     ) -> String {
         let system = system();
         let mut context = frame(snapshot, &system);
-        let columns = Columns::new(window, 20, 1);
+        let columns = Columns::with_fixed_widest(window, 20, 1, 0, scroll);
         let settings = Settings {
             flags: window.flags,
             scale: Scale::Mebibytes,
@@ -698,6 +834,106 @@ mod tests {
                 "\n  PID COMMAND\n   20 mine".to_owned(),
             )
         );
+    }
+
+    #[test]
+    fn scrolling_skips_other_users_in_both_directions_but_counts_their_rows() {
+        let snapshot = snapshot(
+            1.0,
+            (1..=5)
+                .map(|pid| process(pid, 0, "task", 1, if pid % 2 == 0 { 501 } else { 502 }))
+                .collect(),
+            host(&[]),
+        );
+        let mut window =
+            narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST - WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        let user = UserFilter {
+            uid: 501,
+            matching: UserMatch::Effective,
+            include: true,
+        };
+        let mut scroll = Scroll::default();
+        let draw =
+            |scroll: &mut Scroll| written(&snapshot, &window, &[0; 5], Some(&user), 2, scroll);
+        let first = "\n  PID COMMAND\n    2 task";
+        let last = "\n  PID COMMAND\n    4 task";
+        assert_eq!(draw(&mut scroll), first);
+        for (movement, expected) in [
+            (Movement::Down, last),
+            (Movement::Down, last),
+            (Movement::Up, first),
+            (Movement::Up, first),
+        ] {
+            scroll.apply(movement, window.flags);
+            assert_eq!(draw(&mut scroll), expected);
+        }
+        assert_eq!(
+            scroll.coordinates(80),
+            Line::new(
+                Style::Normal,
+                "  scroll coordinates: y = 2/5 (tasks), x = 1/2 (fields)"
+            )
+        );
+        assert_eq!(
+            scroll.coordinates(12),
+            Line::new(Style::Normal, "  scroll co")
+        );
+    }
+
+    #[test]
+    fn pages_overlap_and_end_adds_the_last_page_offset_to_the_current_row() {
+        let snapshot = snapshot(
+            1.0,
+            (1..=8).map(|pid| process(pid, 0, "task", 1, 501)).collect(),
+            host(&[]),
+        );
+        let mut window =
+            narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST - WindowFlags::QSRT_NORMAL);
+        window.sort = Field::Pid;
+        let mut scroll = Scroll::default();
+        let draw = |scroll: &mut Scroll| written(&snapshot, &window, &[0; 8], None, 4, scroll);
+        let first = "\n  PID COMMAND\n    1 task\n    2 task\n    3 task";
+        assert_eq!(draw(&mut scroll), first);
+        for (movement, expected) in [
+            (
+                Movement::PageDown,
+                "\n  PID COMMAND\n    3 task\n    4 task\n    5 task",
+            ),
+            (Movement::End, "\n  PID COMMAND\n    8 task"),
+            (
+                Movement::PageUp,
+                "\n  PID COMMAND\n    6 task\n    7 task\n    8 task",
+            ),
+            (Movement::Home, first),
+        ] {
+            scroll.apply(movement, window.flags);
+            assert_eq!(draw(&mut scroll), expected);
+        }
+    }
+
+    #[test]
+    fn end_fits_the_rightmost_fields_and_hiding_idle_tasks_disables_home_and_end() {
+        let snapshot = snapshot(1.0, vec![process(1, 0, "task", 1, 501)], host(&[]));
+        let mut window = narrow(WindowFlags::DEFAULT - NAMES_WITHOUT_FOREST);
+        window.fields = vec![
+            (Field::Pid, true),
+            (Field::Euser, true),
+            (Field::Nice, false),
+            (Field::Priority, true),
+            (Field::Command, true),
+        ];
+        let mut scroll = Scroll::default();
+        let draw = |scroll: &mut Scroll| written(&snapshot, &window, &[1], None, 4, scroll);
+        let first = draw(&mut scroll);
+        scroll.apply(Movement::End, window.flags - WindowFlags::SHOW_IDLEPS);
+        assert_eq!(draw(&mut scroll), first);
+        scroll.apply(Movement::End, window.flags);
+        assert_eq!(draw(&mut scroll), "\n PR COMMAND\n 20 task");
+        scroll.apply(Movement::Home, window.flags - WindowFlags::SHOW_IDLEPS);
+        assert_eq!(draw(&mut scroll), "\n PR COMMAND\n 20 task");
+        scroll.reset_fields();
+        assert_eq!(draw(&mut scroll), first);
     }
 
     #[test]

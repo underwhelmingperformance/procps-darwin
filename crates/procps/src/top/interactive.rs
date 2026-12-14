@@ -29,6 +29,7 @@ use super::{
     screen::{Cursor, Line, Renderer, Style},
     summary::{Screen, Summary},
     terminfo::Capabilities,
+    window::Scroll,
     worker::Worker,
 };
 use crate::output::InteractiveOutput;
@@ -73,6 +74,7 @@ struct Display {
     message: usize,
     has_tasks: bool,
     columns: Vec<Field>,
+    scroll: Scroll,
 }
 
 impl Sort {
@@ -99,12 +101,19 @@ impl Sort {
 }
 
 impl Display {
-    fn overlay(&mut self, view: View, screen: Screen) -> Cursor {
+    fn overlay(&mut self, view: View, screen: Screen, flags: WindowFlags) -> Cursor {
         let row = self.message;
         let Some(line) = self.lines.get_mut(row) else {
             return Cursor::Monitor;
         };
         match view {
+            View::Monitor if flags.contains(WindowFlags::VIEW_SCROLL) => {
+                *line = self.scroll.coordinates(screen.columns);
+                Cursor::Hidden {
+                    row,
+                    column: line.as_bytes().len(),
+                }
+            }
             View::Monitor => {
                 *line = Line::default();
                 Cursor::Monitor
@@ -129,7 +138,7 @@ impl Display {
                 }
                 Cursor::Normal { row, column }
             }
-            View::Help { .. } => unreachable!("help replaces the monitoring window"),
+            View::Help { .. } | View::Fields { .. } => unreachable!("full-screen page"),
         }
     }
 
@@ -157,6 +166,7 @@ impl Display {
                 lines
             },
         );
+        self.scroll = frames.scroll;
     }
 }
 
@@ -230,9 +240,20 @@ impl<'a> Monitor<'a> {
                 Cursor::Normal { row, column },
             );
         }
-        let cursor = self.display.overlay(view, self.screen);
+        if let View::Fields { editor, group } = view {
+            let (lines, cursor) = editor.render(&self.options.window, &group, self.screen);
+            return self.renderer.render(stdout, self.screen, &lines, cursor);
+        }
+        let cursor = self
+            .display
+            .overlay(view, self.screen, self.options.window.flags);
         self.renderer
             .render(stdout, self.screen, &self.display.lines, cursor)
+    }
+
+    fn replan(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.due = Some(Instant::now());
     }
 
     fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
@@ -241,8 +262,31 @@ impl<'a> Monitor<'a> {
             Action::None => (),
             Action::Sort(sort) => {
                 sort.apply(&mut self.options.window, &self.display.columns);
-                self.generation = self.generation.wrapping_add(1);
-                self.due = Some(Instant::now());
+                self.display.scroll.rescan();
+                self.replan();
+            }
+            Action::Scroll(movement) => {
+                self.display
+                    .scroll
+                    .apply(movement, self.options.window.flags);
+                self.replan();
+            }
+            Action::Coordinates => {
+                self.options.window.flags.toggle(WindowFlags::VIEW_SCROLL);
+                self.replan();
+            }
+            Action::Fields => {
+                self.input.open_fields(&self.options.window);
+                self.due = None;
+                self.redraw = true;
+            }
+            Action::Edit(key) => {
+                if self.input.edit_field(key, &mut self.options.window) {
+                    self.display.scroll.reset_fields();
+                    self.display.scroll.rescan();
+                    self.generation = self.generation.wrapping_add(1);
+                }
+                self.redraw = true;
             }
             Action::Save => {
                 let settings = Config::for_save(&self.options, self.input.delay());
@@ -297,7 +341,14 @@ impl<'a> Monitor<'a> {
         let plan = self.processors.map_or_else(
             || Plan::prime(&self.options),
             |processors| {
-                Frames::new(&self.options, self.invocation, self.screen, processors).plan()
+                Frames::with_scroll(
+                    &self.options,
+                    self.invocation,
+                    self.screen,
+                    processors,
+                    self.display.scroll,
+                )
+                .plan()
             },
         );
         self.due = None;
@@ -339,7 +390,13 @@ impl<'a> Monitor<'a> {
         if !monitoring {
             return Ok(false);
         }
-        let mut frames = Frames::new(&self.options, self.invocation, self.screen, processors);
+        let mut frames = Frames::with_scroll(
+            &self.options,
+            self.invocation,
+            self.screen,
+            processors,
+            self.display.scroll,
+        );
         self.display
             .update(&mut frames, &mut self.sampler, &self.options, &reading);
         if let Some(message) = self.startup_message.take() {

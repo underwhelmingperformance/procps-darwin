@@ -146,14 +146,18 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  <,>          Sort by the previous or next column",
         "  M,N,P,T      Sort by memory, PID, CPU or time",
         "  R            Reverse sort order",
+        "  f            Manage fields and select the sort field",
+        "  Arrows       Scroll rows and columns",
+        "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
+        "  C            Toggle scroll coordinates",
         "  W            Write configuration",
         "  q            Quit",
     ]
     .map(|line| format!("|{line:80}|\n"))
     .concat();
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 12,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(13)
+        "{before}help 80x26 cursor 16,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(9)
     );
     Ok(Difference { linux, darwin })
 }

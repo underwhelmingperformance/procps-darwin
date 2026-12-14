@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
 // SPDX-FileCopyrightText: 2002-2026 Jim Warner <james.warner@comcast.net>
+// SPDX-FileCopyrightText: 2011-2025 Jim Warner <james.warner@comcast.net>
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Translated from procps-ng v4.0.7 src/top/top.h, src/top/top.c and
 // src/top/top_nls.c. Widenable fields follow procps-ng v4.0.8 src/top/top.c
-// (`zap_fieldstab` without WIDEN_COLUMN).
+// (`zap_fieldstab` without WIDEN_COLUMN). Field descriptions follow
+// procps-ng v4.0.8 src/top/top_nls.c (`Desc_nlstab`).
 
 /// A field of `top`'s task area, in the order of procps-ng's `enum pflag`,
 /// followed by the Darwin fields.
@@ -248,6 +250,100 @@ impl Field {
         Self::ALL
             .into_iter()
             .find(|field| field.spec().name.as_bytes() == name)
+    }
+
+    /// The description on the Fields Management screen (at most 20 cells).
+    pub(super) const fn description(self) -> &'static str {
+        match self {
+            Self::Pid => "Process Id",
+            Self::Ppid => "Parent Process pid",
+            Self::Euid => "Effective User Id",
+            Self::Euser => "Effective User Name",
+            Self::Ruid => "Real User Id",
+            Self::Ruser => "Real User Name",
+            Self::Suid => "Saved User Id",
+            Self::Suser => "Saved User Name",
+            Self::Egid => "Group Id",
+            Self::Egroup => "Group Name",
+            Self::Pgrp => "Process Group Id",
+            Self::Tty => "Controlling Tty",
+            Self::Tpgid => "Tty Process Grp Id",
+            Self::Sid => "Session Id",
+            Self::Priority => "Priority",
+            Self::Nice => "Nice Value",
+            Self::Threads => "Number of Threads",
+            Self::LastCpu => "Last Used Cpu (SMP)",
+            Self::Cpu => "CPU Usage",
+            Self::Time => "CPU Time",
+            Self::TimeHundredths => "CPU Time, hundredths",
+            Self::Memory => "Memory Usage (RES)",
+            Self::Virtual => "Virtual Image (KiB)",
+            Self::Swap => "Swapped Size (KiB)",
+            Self::Resident => "Resident Size (KiB)",
+            Self::Code => "Code Size (KiB)",
+            Self::Data => "Data+Stack (KiB)",
+            Self::Shared => "Shared Memory (KiB)",
+            Self::MajorFaults => "Major Page Faults",
+            Self::MinorFaults => "Minor Page Faults",
+            Self::DirtyPages => "Dirty Pages Count",
+            Self::State => "Process Status",
+            Self::Command => "Command Name/Line",
+            Self::Wchan => "Sleeping in Function",
+            Self::Flags => "Task Flags <sched.h>",
+            Self::Cgroups => "Control Groups",
+            Self::SupplementaryGids => "Supp Groups IDs",
+            Self::SupplementaryGroups => "Supp Groups Names",
+            Self::Tgid => "Thread Group Id",
+            Self::OomAdjustment => "OOMEM Adjustment",
+            Self::OomScore => "OOMEM Score current",
+            Self::Environment => "Environment vars",
+            Self::MajorFaultsDelta => "Major Faults delta",
+            Self::MinorFaultsDelta => "Minor Faults delta",
+            Self::Used => "Res+Swap Size (KiB)",
+            Self::NamespaceIpc => "IPC namespace Inode",
+            Self::NamespaceMount => "MNT namespace Inode",
+            Self::NamespaceNet => "NET namespace Inode",
+            Self::NamespacePid => "PID namespace Inode",
+            Self::NamespaceUser => "USER namespace Inode",
+            Self::NamespaceUts => "UTS namespace Inode",
+            Self::Lxc => "LXC container name",
+            Self::ResidentAnonymous => "RES Anonymous (KiB)",
+            Self::ResidentFile => "RES File-based (KiB)",
+            Self::ResidentLocked => "RES Locked (KiB)",
+            Self::ResidentShared => "RES Shared (KiB)",
+            Self::CgroupName => "Control Group name",
+            Self::NumaNode => "Last Used NUMA node",
+            Self::LoginId => "Login User Id",
+            Self::Executable => "Executable Path",
+            Self::SmapsResident => "Res Mem (smaps), KiB",
+            Self::Proportional => "Proportion RSS,  KiB",
+            Self::ProportionalAnonymous => "Proportion Anon, KiB",
+            Self::ProportionalFile => "Proportion File, KiB",
+            Self::ProportionalShared => "Proportion Shrd, KiB",
+            Self::Unique => "Unique RSS, KiB",
+            Self::ReadBytes => "I/O Bytes Read",
+            Self::ReadOperations => "I/O Read Operations",
+            Self::WriteBytes => "I/O Bytes Written",
+            Self::WriteOperations => "I/O Write Operations",
+            Self::AutogroupId => "Autogroup Identifier",
+            Self::AutogroupNice => "Autogroup Nice Value",
+            Self::Started => "Start Time from boot",
+            Self::Elapsed => "Elapsed Running Time",
+            Self::Utilization => "CPU Utilization",
+            Self::UtilizationWithChildren => "Utilization + child",
+            Self::NamespaceCgroup => "CGRP namespace Inode",
+            Self::NamespaceTime => "TIME namespace Inode",
+            Self::Class => "Schedule Class",
+            Self::Docker => "Docker container id",
+            Self::OpenFiles => "Number of Open Files",
+            Self::Architecture => "Architecture",
+            Self::ContextSwitches => "Context Switches",
+            Self::Cycles => "CPU Cycles",
+            Self::Energy => "Energy Used (mJ)",
+            Self::Footprint => "Footprint (KiB)",
+            Self::Instructions => "Instructions Retired",
+            Self::MaxFootprint => "Max Footprint (KiB)",
+        }
     }
 
     /// procps-ng's table entry for the field (`Fieldstab` and

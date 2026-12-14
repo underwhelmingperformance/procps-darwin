@@ -15,7 +15,8 @@ use crate::top::{
     text::{delta, embody},
 };
 
-/// The entries of the window's `captab`, in `~1` to `~8` order.
+/// The entries of the window's `captab`, in `~1` to `~8` order, followed by
+/// the combined style of an active field in `display_fields`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Style {
     Normal,
@@ -26,6 +27,7 @@ pub(crate) enum Style {
     Header,
     Highlight,
     Task,
+    BoldHeader,
 }
 
 /// A logical row. Byte offsets keep attributes out of both the text and
@@ -379,7 +381,10 @@ impl<'a> Renderer<'a> {
                 out.extend(&palette.messages);
                 out.extend(&palette.bold);
             }
-            Style::Header => {
+            Style::Header | Style::BoldHeader => {
+                if style == Style::BoldHeader {
+                    out.extend(&palette.bold);
+                }
                 out.extend(&palette.heading);
                 out.extend(self.caps.reverse());
             }
@@ -467,6 +472,7 @@ mod tests {
             Style::Message,
             Style::Prompt,
             Style::Header,
+            Style::BoldHeader,
             Style::Task,
             Style::Highlight,
         ]
@@ -477,7 +483,15 @@ mod tests {
         });
         assert_eq!(
             codes,
-            ["fg6", "fg3reverse", "fg3bold", "reverse", "fg4", "fg5bold"]
+            [
+                "fg6",
+                "fg3reverse",
+                "fg3bold",
+                "reverse",
+                "boldreverse",
+                "fg4",
+                "fg5bold"
+            ]
         );
     }
 

@@ -9,6 +9,7 @@ mod config;
 mod config_file;
 mod entry;
 mod error;
+mod field_editor;
 mod fields;
 mod frame;
 mod getopt;
