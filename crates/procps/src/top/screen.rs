@@ -75,7 +75,8 @@ pub(crate) enum Cursor {
     Visible { row: usize, column: usize },
 }
 
-/// The first window's palette (`DEF_RCFILE`), expanded once by `capsmk`.
+/// The current window's palette, expanded by `capsmk`.
+#[derive(Default, Eq, PartialEq)]
 struct Palette {
     summary: Vec<u8>,
     messages: Vec<u8>,
@@ -97,7 +98,9 @@ impl Palette {
             Vec::new()
         };
         let bold = if flags.contains(WindowFlags::VIEW_NOBOLD) {
-            Vec::new()
+            // `capsmk` substitutes `Cap_norm`, which also cancels the
+            // foreground just selected for a prompt or a bold highlight.
+            caps.reset().to_vec()
         } else {
             caps.bold().to_vec()
         };
@@ -176,13 +179,24 @@ pub(crate) struct Renderer<'a> {
 
 impl<'a> Renderer<'a> {
     pub(crate) fn new(caps: &'a Capabilities, options: &Options) -> Self {
-        Self {
+        let mut renderer = Self {
             caps,
-            palette: Palette::new(caps, options),
+            palette: Palette::default(),
             screen: None,
             previous: Vec::new(),
             last_row_width: 0,
             needs_separator: false,
+        };
+        renderer.set_palette(options);
+        renderer
+    }
+
+    /// A palette change can alter the appearance of otherwise identical lines.
+    pub(super) fn set_palette(&mut self, options: &Options) {
+        let palette = Palette::new(self.caps, options);
+        if palette != self.palette {
+            self.palette = palette;
+            self.invalidate();
         }
     }
 
@@ -404,7 +418,7 @@ mod tests {
         system::testing::FakeSystem,
         top::{
             config::Config,
-            options::Options,
+            options::{Options, WindowFlags},
             summary::Screen,
             terminfo::{self, Capabilities},
         },
@@ -493,6 +507,44 @@ mod tests {
                 "fg5bold"
             ]
         );
+    }
+
+    #[test]
+    fn capsmk_replaces_bold_with_normal_after_the_foreground() {
+        let caps = addressed();
+        let mut options = Options::default();
+        options.window.flags.insert(WindowFlags::VIEW_NOBOLD);
+        let mut renderer = Renderer::new(&caps, &options);
+        let mut output = Vec::new();
+        renderer.attributes(&mut output, Style::Prompt);
+        renderer.attributes(&mut output, Style::Highlight);
+        assert_eq!(output, b"fg1offfg1off");
+        output.clear();
+        options.window.flags.remove(WindowFlags::SHOW_HIBOLD);
+        renderer.set_palette(&options);
+        renderer.attributes(&mut output, Style::Highlight);
+        assert_eq!(output, b"fg1reverse");
+    }
+
+    #[test]
+    fn changing_the_palette_repaints_an_unchanged_preview() -> io::Result<()> {
+        let caps = addressed();
+        let mut options = Options::from(Config::default());
+        let mut renderer = Renderer::new(&caps, &options);
+        let lines = [Line::new(Style::Highlight, "pts/2")];
+        let mut output = Vec::new();
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"offclear<0,0>fg1boldpts/2off<1,0>hide");
+        output.clear();
+        options.saved.as_mut().expect("saved window").windows[0].colours[4] = 5;
+        renderer.set_palette(&options);
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"offclear<0,0>fg5boldpts/2off<1,0>hide");
+        output.clear();
+        renderer.set_palette(&options);
+        renderer.render(&mut output, SCREEN, &lines, Cursor::Monitor)?;
+        assert_eq!(output, b"<1,0>hide");
+        Ok(())
     }
 
     #[test]

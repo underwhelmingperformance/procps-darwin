@@ -13,6 +13,7 @@ use crate::{
     ctype::width,
     program::PROCPS_NG_VERSION,
     top::{
+        colour::{ColourEditor, ColourKey},
         field_editor::{EditKey, FieldEditor},
         fields::Field,
         number::make_float,
@@ -21,6 +22,7 @@ use crate::{
         screen::{Line, Style},
         terminfo::{Capabilities, Key as TerminalKey},
         text::delta,
+        toggle::Toggle,
         window::Movement,
     },
 };
@@ -42,6 +44,9 @@ pub(super) enum Action {
     Refresh,
     Save,
     Sort(Sort),
+    Toggle(Toggle),
+    Colours,
+    Palette(ColourEditor, bool),
     Fields,
     Edit(EditKey),
     Scroll(Movement),
@@ -106,6 +111,10 @@ impl Sort {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum View {
     Monitor,
+    Colours {
+        editor: ColourEditor,
+        group: Vec<u8>,
+    },
     Fields {
         editor: FieldEditor,
         group: Vec<u8>,
@@ -129,6 +138,7 @@ enum Page {
     Monitor,
     Help,
     Fields(FieldEditor),
+    Colours(ColourEditor),
     Editing {
         editor: Editor,
         filter: Option<FilterPrompt>,
@@ -225,6 +235,22 @@ impl Input {
         };
     }
 
+    pub(super) fn open_colours(&mut self, editor: ColourEditor) {
+        self.page = Page::Colours(editor);
+    }
+
+    fn colour(&mut self, key: ColourKey) -> Action {
+        let Page::Colours(editor) = &mut self.page else {
+            return Action::None;
+        };
+        let done = editor.apply(key);
+        let result = Action::Palette(*editor, done);
+        if done {
+            self.page = Page::Monitor;
+        }
+        result
+    }
+
     pub(super) fn open_fields(&mut self, window: &Window) {
         self.page = Page::Fields(FieldEditor::new(window));
     }
@@ -240,6 +266,10 @@ impl Input {
         match &self.page {
             Page::Monitor => View::Monitor,
             Page::Help => View::Help { lines: self.help() },
+            Page::Colours(editor) => View::Colours {
+                editor: *editor,
+                group: self.window.clone(),
+            },
             Page::Fields(editor) => View::Fields {
                 editor: *editor,
                 group: self.window.clone(),
@@ -292,36 +322,47 @@ impl Input {
         lines.extend([
             Line::new(
                 Style::Normal,
-                "  <,>          Sort by the previous or next column",
+                "  <,>,R        Previous or next sort column; reverse sort order",
             ),
             Line::new(
                 Style::Normal,
                 "  M,N,P,T      Sort by memory, PID, CPU or time",
             ),
-            Line::new(Style::Normal, "  R            Reverse sort order"),
             Line::new(
                 Style::Normal,
                 "  f            Manage fields and select the sort field",
             ),
-            Line::new(Style::Normal, "  Arrows       Scroll rows and columns"),
+            Line::new(
+                Style::Normal,
+                "  Arrows,C     Scroll rows and columns; toggle coordinates",
+            ),
             Line::new(
                 Style::Normal,
                 "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
             ),
-            Line::new(Style::Normal, "  C            Toggle scroll coordinates"),
             Line::new(
                 Style::Normal,
-                "  o,O          Filter by column, ignoring or matching case",
+                "  o,O,Ctrl-O   Filter by column (ignore or match case); list filters",
             ),
-            Line::new(Style::Normal, "  Ctrl-O       List column filters"),
             Line::new(
                 Style::Normal,
                 "  u,U          Filter by effective user or any user",
             ),
-            Line::new(Style::Normal, "  i            Toggle idle tasks"),
             Line::new(
                 Style::Normal,
-                "  =            Reset task selection and filters",
+                "  i,=          Toggle idle tasks; reset selection and filters",
+            ),
+            Line::new(
+                Style::Normal,
+                "  c,H,V        Toggle command lines, threads and forest view",
+            ),
+            Line::new(
+                Style::Normal,
+                "  x,y,z,Z      Highlight sort column or running tasks; toggle or edit colours",
+            ),
+            Line::new(
+                Style::Normal,
+                "  1,5,t,m      CPUs, core types, task states and memory",
             ),
             Line::new(Style::Normal, "  W            Write configuration"),
             Line::new(Style::Normal, "  q            Quit"),
@@ -349,6 +390,9 @@ impl Input {
         if incomplete && !matches!(self.page, Page::Monitor) {
             return Action::None;
         }
+        if matches!(self.page, Page::Colours(_)) {
+            return self.colour(ColourKey::Escape);
+        }
         self.page = Page::Monitor;
         Action::Refresh
     }
@@ -358,7 +402,9 @@ impl Input {
     pub(super) fn resize(&mut self) -> Action {
         self.clear_key();
         match self.page {
-            Page::Help | Page::Fields(_) | Page::Message { .. } => Action::Redraw,
+            Page::Help | Page::Fields(_) | Page::Colours(_) | Page::Message { .. } => {
+                Action::Redraw
+            }
             Page::Editing {
                 filter: Some(prompt @ FilterPrompt::User(_)),
                 ..
@@ -411,6 +457,16 @@ impl Input {
                     return Action::Refresh;
                 }
                 Page::Help => return Action::Redraw,
+                Page::Colours(_) => {
+                    let command = match key {
+                        Key::Up => ColourKey::Up,
+                        Key::Down => ColourKey::Down,
+                        Key::Enter => ColourKey::Enter,
+                        Key::Character(ch) => ColourKey::Character(ch),
+                        _ => return Action::Redraw,
+                    };
+                    return self.colour(command);
+                }
                 Page::Fields(_) => return key.edit().map_or(Action::Redraw, Action::Edit),
                 Page::Editing {
                     editor,
@@ -454,6 +510,7 @@ impl Input {
             Key::Character(' ') | Key::Enter => return Action::Refresh,
             Key::Character('h' | '?') => Page::Help,
             Key::Character('f') => return Action::Fields,
+            Key::Character('Z') => return Action::Colours,
             Key::Character('C') => return Action::Coordinates,
             Key::Character('d' | 's') if self.secure => {
                 return self.message("Unavailable in secure mode", now);
@@ -464,6 +521,9 @@ impl Input {
                 label: format!("Change delay from {:.1} to", self.delay.as_secs_f32()),
             },
             _ => {
+                if let Some(toggle) = key.toggle() {
+                    return Action::Toggle(toggle);
+                }
                 if let Some(movement) = key.movement() {
                     return Action::Scroll(movement);
                 }
@@ -543,6 +603,22 @@ enum Key {
 }
 
 impl Key {
+    fn toggle(self) -> Option<Toggle> {
+        Some(match self {
+            Self::Character('c') => Toggle::Command,
+            Self::Character('H') => Toggle::Threads,
+            Self::Character('V') => Toggle::Forest,
+            Self::Character('x') => Toggle::Column,
+            Self::Character('y') => Toggle::Rows,
+            Self::Character('z') => Toggle::Colours,
+            Self::Character('1') => Toggle::Processors,
+            Self::Character('5') => Toggle::CoreTypes,
+            Self::Character('t') => Toggle::States,
+            Self::Character('m') => Toggle::Memory,
+            _ => return None,
+        })
+    }
+
     fn edit(self) -> Option<EditKey> {
         Some(match self {
             Self::Up => EditKey::Up,
@@ -805,18 +881,17 @@ mod tests {
             "  h,?          Show this help".into(),
             "  Enter,Space  Refresh the display".into(),
             "  d,s          Set delay".into(),
-            "  <,>          Sort by the previous or next column".into(),
+            "  <,>,R        Previous or next sort column; reverse sort order".into(),
             "  M,N,P,T      Sort by memory, PID, CPU or time".into(),
-            "  R            Reverse sort order".into(),
             "  f            Manage fields and select the sort field".into(),
-            "  Arrows       Scroll rows and columns".into(),
+            "  Arrows,C     Scroll rows and columns; toggle coordinates".into(),
             "  PgUp/PgDn    Scroll a page; Home/End go to the start or end".into(),
-            "  C            Toggle scroll coordinates".into(),
-            "  o,O          Filter by column, ignoring or matching case".into(),
-            "  Ctrl-O       List column filters".into(),
+            "  o,O,Ctrl-O   Filter by column (ignore or match case); list filters".into(),
             "  u,U          Filter by effective user or any user".into(),
-            "  i            Toggle idle tasks".into(),
-            "  =            Reset task selection and filters".into(),
+            "  i,=          Toggle idle tasks; reset selection and filters".into(),
+            "  c,H,V        Toggle command lines, threads and forest view".into(),
+            "  x,y,z,Z      Highlight sort column or running tasks; toggle or edit colours".into(),
+            "  1,5,t,m      CPUs, core types, task states and memory".into(),
             "  W            Write configuration".into(),
             "  q            Quit".into(),
             String::new(),

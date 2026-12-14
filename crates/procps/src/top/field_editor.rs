@@ -14,9 +14,6 @@ use crate::top::{
     summary::Screen,
 };
 
-/// `fields_utility`'s `unSCRL` clears the saved sort-column highlight.
-const SHOW_HICOLS: WindowFlags = WindowFlags::from_bits_retain(0x0000_0200);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum EditKey {
     Up,
@@ -61,12 +58,12 @@ impl FieldEditor {
             EditKey::Last if !self.moving => self.focus = window.fields.len().saturating_sub(1),
             EditKey::Toggle if !self.moving => {
                 window.fields[self.focus].1 ^= true;
-                window.flags.remove(SHOW_HICOLS);
+                window.flags.remove(WindowFlags::SHOW_HICOLS);
                 return true;
             }
             EditKey::Sort if !self.moving => {
                 let field = window.fields[self.focus].0;
-                let clear = SHOW_HICOLS | WindowFlags::SHOW_FOREST;
+                let clear = WindowFlags::SHOW_HICOLS | WindowFlags::SHOW_FOREST;
                 let changed = window.sort != field || window.flags.intersects(clear);
                 window.sort = field;
                 window.flags.remove(clear);
@@ -76,7 +73,7 @@ impl FieldEditor {
         }
         if self.moving && self.focus != previous {
             window.fields.swap(previous, self.focus);
-            window.flags.remove(SHOW_HICOLS);
+            window.flags.remove(WindowFlags::SHOW_HICOLS);
             return true;
         }
         false

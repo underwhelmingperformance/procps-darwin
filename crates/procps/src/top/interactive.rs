@@ -18,6 +18,7 @@ use rustix::{
 };
 
 use super::{
+    colour::ColourEditor,
     config::Config,
     config_file::ConfigFile,
     error::TopError,
@@ -31,6 +32,7 @@ use super::{
     screen::{Cursor, Line, Renderer, Style},
     summary::{Screen, Summary},
     terminfo::Capabilities,
+    toggle::Toggle,
     window::Scroll,
     worker::Worker,
 };
@@ -147,7 +149,9 @@ impl Display {
                 }
                 Cursor::Normal { row, column }
             }
-            View::Help { .. } | View::Fields { .. } => unreachable!("full-screen page"),
+            View::Help { .. } | View::Fields { .. } | View::Colours { .. } => {
+                unreachable!("full-screen page")
+            }
         }
     }
 
@@ -252,6 +256,10 @@ impl<'a> Monitor<'a> {
                 Cursor::Normal { row, column },
             );
         }
+        if let View::Colours { editor, group } = view {
+            let (lines, cursor) = editor.render(&group, self.screen);
+            return self.renderer.render(stdout, self.screen, &lines, cursor);
+        }
         if let View::Fields { editor, group } = view {
             let (lines, cursor) = editor.render(&self.options.window, &group, self.screen);
             return self.renderer.render(stdout, self.screen, &lines, cursor);
@@ -323,11 +331,62 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    fn toggle(&mut self, command: Toggle) {
+        let types = if command == Toggle::CoreTypes {
+            darwin_proc::Host::processor_types()
+        } else {
+            &[]
+        };
+        let message = command.apply(&mut self.options, types);
+        if command == Toggle::Threads {
+            self.processors = None;
+            self.display.scroll.reset_tasks();
+        }
+        if command == Toggle::Colours {
+            self.renderer.set_palette(&self.options);
+        }
+        self.display.scroll.rescan();
+        self.replan();
+        if let Some(message) = message {
+            self.input.defer_message(message.to_owned());
+            self.redraw = true;
+            self.due = None;
+        }
+    }
+
+    fn palette(&mut self, editor: ColourEditor, done: bool) {
+        let saved = self.options.saved.get_or_insert_with(Default::default);
+        saved.windows[saved.current].colours = editor.colours;
+        self.options.window.flags = editor.flags;
+        self.renderer.set_palette(&self.options);
+        self.redraw = true;
+        self.due = None;
+        if done {
+            self.replan();
+        }
+    }
+
     fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
         match action {
             Action::Quit => return Ok(true),
             Action::None => (),
             Action::Reset => self.reset(),
+            Action::Toggle(command) => self.toggle(command),
+            Action::Colours => {
+                let saved = self.options.saved.get_or_insert_with(Default::default);
+                let colours = saved.windows[saved.current].colours;
+                if let Some(editor) =
+                    ColourEditor::new(self.options.window.flags, colours, self.caps.colours())
+                {
+                    self.input.open_colours(editor);
+                    self.palette(editor, false);
+                } else {
+                    self.input.defer_message("No colors to map!".to_owned());
+                    self.redraw = true;
+                    self.due = None;
+                }
+            }
+            Action::Palette(editor, done) => self.palette(editor, done),
             Action::Idle => {
                 self.display
                     .scroll
@@ -394,7 +453,7 @@ impl<'a> Monitor<'a> {
                 if self.display.repaint_on_refresh {
                     self.paint(stdout)?;
                 }
-                if self.processors.is_some() && self.count != 0 {
+                if self.count != 0 {
                     self.due = Some(Instant::now());
                 }
             }
@@ -444,7 +503,7 @@ impl<'a> Monitor<'a> {
             self.paint(stdout)?;
         }
         // A resize invalidates a frame request, but not the priming read.
-        if self.processors.is_some() && generation != self.generation {
+        if (self.processors.is_some() || self.count != 0) && generation != self.generation {
             if monitoring {
                 self.due = Some(Instant::now());
             }

@@ -143,26 +143,25 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  h,?          Show this help",
         "  Enter,Space  Refresh the display",
         "  d,s          Set delay",
-        "  <,>          Sort by the previous or next column",
+        "  <,>,R        Previous or next sort column; reverse sort order",
         "  M,N,P,T      Sort by memory, PID, CPU or time",
-        "  R            Reverse sort order",
         "  f            Manage fields and select the sort field",
-        "  Arrows       Scroll rows and columns",
+        "  Arrows,C     Scroll rows and columns; toggle coordinates",
         "  PgUp/PgDn    Scroll a page; Home/End go to the start or end",
-        "  C            Toggle scroll coordinates",
-        "  o,O          Filter by column, ignoring or matching case",
-        "  Ctrl-O       List column filters",
+        "  o,O,Ctrl-O   Filter by column (ignore or match case); list filters",
         "  u,U          Filter by effective user or any user",
-        "  i            Toggle idle tasks",
-        "  =            Reset task selection and filters",
+        "  i,=          Toggle idle tasks; reset selection and filters",
+        "  c,H,V        Toggle command lines, threads and forest view",
+        "  x,y,z,Z      Highlight sort column or running tasks; toggle or edit colours",
+        "  1,5,t,m      CPUs, core types, task states and memory",
         "  W            Write configuration",
         "  q            Quit",
     ]
     .map(|line| format!("|{line:80}|\n"))
     .concat();
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 21,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(4)
+        "{before}help 80x26 cursor 20,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(5)
     );
     Ok(Difference { linux, darwin })
 }
