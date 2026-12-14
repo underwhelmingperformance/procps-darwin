@@ -1840,9 +1840,11 @@ modes share one snapshot across the visible task areas.
 the full start time just before acting. Neither command is available in secure
 mode or thread mode.
 
-#### 8.8 Locate and inspect
+#### 8.8 Locate (done)
 
-Locate (`L`, `&`) and inspect (`Y`).
+`L` locates literal text in the current group's formatted rows. `&` repeats
+without wrapping. Inspection (`Y`) requires a separate plan. Keep imported
+inspection entries opaque and never execute them.
 
 #### 8.9 Secure-mode audit
 

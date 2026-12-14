@@ -87,6 +87,10 @@ notifications and one for the snapshot worker. Signal handlers record pending
 events. The main thread restores stdin before stopping the process and reapplies
 the display settings on continuation.
 
+For `L` and `&`, the monitor keeps the last snapshot and its task deltas. It can
+reconstruct rows beyond the bottom of the screen without taking another sample.
+A change to the request discards that snapshot.
+
 Each frame requests the union of the visible windows' columns and sort keys. The
 sampler advances once, before any window filters or sorts rows. The current
 group controls the summary. Each visible group has its own palette and scroll

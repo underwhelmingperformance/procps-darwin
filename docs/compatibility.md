@@ -222,6 +222,12 @@ the Linux page. The comparison keeps the title, settings and return prompt, and
 checks the shorter list and cursor position separately. The complete colour
 editor preview now matches Linux, including the window-switching instructions.
 
+Locate matches literal text in the formatted columns. Each window retains its
+own search. Column filters apply during the search, but a user or idle filter
+can hide a matching row. Inspection (`Y`) is unavailable. Importing a
+configuration does not authorise reading files or running commands from its
+inspection records.
+
 ### `top` process actions
 
 `k` sends a signal and `r` changes a process's nice value. The first displayed
