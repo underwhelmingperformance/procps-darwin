@@ -101,6 +101,13 @@ impl Sort {
 }
 
 impl Display {
+    fn invalidate_fields(&mut self) {
+        self.lines.truncate(self.message + 1);
+        self.columns.clear();
+        self.scroll.reset_fields();
+        self.scroll.rescan();
+    }
+
     fn overlay(&mut self, view: View, screen: Screen, flags: WindowFlags) -> Cursor {
         let row = self.message;
         let Some(line) = self.lines.get_mut(row) else {
@@ -285,8 +292,7 @@ impl<'a> Monitor<'a> {
             }
             Action::Edit(key) => {
                 if self.input.edit_field(key, &mut self.options.window) {
-                    self.display.scroll.reset_fields();
-                    self.display.scroll.rescan();
+                    self.display.invalidate_fields();
                     self.generation = self.generation.wrapping_add(1);
                 }
                 self.redraw = true;
@@ -794,9 +800,16 @@ mod tests {
         }
         assert!(!monitor.action(action, &mut output)?);
         assert_eq!(
-            (output, monitor.count, monitor.due.is_some()),
-            (Vec::<u8>::new(), 1, true)
+            (output.as_slice(), monitor.count, monitor.due.is_some()),
+            (&[][..], 1, true)
         );
+        monitor.resize(&mut output, true)?;
+        let save = monitor.input.feed(b"W", now, true, 100);
+        assert!(!monitor.action(save, &mut output)?);
+        monitor.paint(&mut output)?;
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("Failed"));
+        assert!(!text.contains("PID"), "{text}");
         Ok(())
     }
 

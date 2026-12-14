@@ -307,8 +307,8 @@ impl<'a> Frames<'a> {
         Self::with_scroll(options, invocation, screen, processors, Scroll::default())
     }
 
-    /// Plan and draw with the same horizontal position: moving a field
-    /// into view can change which groups the snapshot must contain.
+    /// Planning and drawing need the same horizontal position because
+    /// the visible columns determine which field groups to request.
     pub(super) fn with_scroll(
         options: &'a Options,
         invocation: &'a Invocation<'a>,
