@@ -50,6 +50,7 @@ enum Step {
     Quit(Checkpoint),
     Help(Checkpoint),
     Delay(Checkpoint),
+    SecureRefusal(char),
     Alternate(Checkpoint),
     NextWindow(Checkpoint),
     PreviousWindow(Checkpoint),
@@ -124,6 +125,8 @@ enum Checkpoint {
     Help,
     #[display("prompt")]
     Prompt,
+    #[display("message")]
+    Message,
     #[display("seconds {_0}")]
     Seconds(u16),
     #[display("exit")]
@@ -367,6 +370,22 @@ impl Checkpoint {
             Self::Prompt => {
                 !screen.hide_cursor() && prompt.is_some_and(|line| line.trim_end().ends_with(" to"))
             }
+            Self::Message => {
+                // show_msg pads the text on both sides and hides the cursor
+                // at its end. Compare the message itself in the golden file.
+                let (row, column) = screen.cursor_position();
+                let mut lines = text.lines().skip(usize::from(row));
+                screen.hide_cursor()
+                    && lines.next().is_some_and(|line| {
+                        line.starts_with(' ')
+                            && line.ends_with(' ')
+                            && !line.trim().is_empty()
+                            && line.len() == usize::from(column)
+                    })
+                    && lines
+                        .next()
+                        .is_some_and(|line| line.trim_start().starts_with("PID "))
+            }
             Self::Seconds(seconds) => {
                 !screen.hide_cursor()
                     && prompt.is_some_and(|line| line.trim_end().ends_with(&format!(" {seconds}")))
@@ -376,7 +395,10 @@ impl Checkpoint {
     }
 }
 
-fn selection_size(command: &[String], fixtures: &[FixtureSpec]) -> Result<usize, &'static str> {
+fn validate_command(
+    command: &[String],
+    fixtures: &[FixtureSpec],
+) -> Result<(usize, bool), &'static str> {
     let [tool, options @ .., select, pid] = command else {
         return Err("expected top ... -p {fixture}");
     };
@@ -393,6 +415,11 @@ fn selection_size(command: &[String], fixtures: &[FixtureSpec]) -> Result<usize,
         }
         selected.push(value);
     }
+    // A secure refusal runs for two frames so it needs no further input,
+    // even to quit. Never infer secure mode from an option's value.
+    if options == ["-1", "-c", "-s", "-n", "2"] {
+        return Ok((selected.len(), true));
+    }
     let mut summary_toggles = 0;
     let mut options = options.iter().map(String::as_str);
     while let Some(option) = options.next() {
@@ -407,7 +434,7 @@ fn selection_size(command: &[String], fixtures: &[FixtureSpec]) -> Result<usize,
     if summary_toggles != 1 {
         return Err("use -1 exactly once to show all processors in one summary row");
     }
-    Ok(selected.len())
+    Ok((selected.len(), false))
 }
 
 impl Terminal {
@@ -427,18 +454,28 @@ impl Terminal {
         fixtures: &[FixtureSpec],
         mask: &Mask,
     ) -> Result<(), &'static str> {
-        let count = selection_size(command, fixtures)?;
+        let (count, secure) = validate_command(command, fixtures)?;
         if mask.top_summary == TopSummary::Collapsed {
             return Err("use top-summary = 'labels' to preserve screen rows");
         }
         if !(1..=16).contains(&self.steps.len()) {
             return Err("expected 1 to 16 steps");
         }
-        self.validate_steps(count)
+        let size = Self::checked_size(self.rows, self.columns)?;
+        if secure {
+            return match self.steps.as_slice() {
+                [Step::SecureRefusal('k' | 'r' | 'd' | 's')] => Ok(()),
+                _ => Err("expected a single secure refusal key: k, r, d or s"),
+            };
+        }
+        self.validate_steps(count, size)
     }
 
-    fn validate_steps(&self, count: usize) -> Result<(), &'static str> {
-        let mut size = Self::checked_size(self.rows, self.columns)?;
+    fn validate_steps(
+        &self,
+        count: usize,
+        mut size: (NonZeroU16, NonZeroU16),
+    ) -> Result<(), &'static str> {
         let mut current = Checkpoint::Monitor;
         let mut group_from = Checkpoint::Monitor;
         let mut criterion_room = 0;
@@ -607,6 +644,10 @@ impl Pty {
             Step::Quit(next) => (b"q", next),
             Step::Help(next) => (b"h", next),
             Step::Delay(next) => (b"d", next),
+            Step::SecureRefusal(key) => (
+                &[u8::try_from(key).expect("validated secure refusal key")],
+                Checkpoint::Message,
+            ),
             Step::Alternate(next) => (b"A", next),
             Step::NextWindow(next) => (b"a", next),
             Step::PreviousWindow(next) => (b"w", next),
@@ -700,9 +741,11 @@ impl Pty {
             if let Some(status) = status {
                 break status;
             }
-            next = session
-                .pty
-                .send(steps.next().expect("validated exit step"))?;
+            next = match steps.next() {
+                Some(step) => session.pty.send(step)?,
+                // After the refusal, -n 2 exits without another keystroke.
+                None => Checkpoint::Exit,
+            };
         };
         if tcgetattr(&session.pty.slave).map_err(io::Error::from)? != original {
             return Err(RunError::Check(
@@ -827,6 +870,26 @@ mod tests {
 
     use super::Checkpoint;
     use crate::{mask::Mask, pids::PidNames};
+
+    #[test]
+    fn messages_require_padding_and_a_hidden_cursor_above_the_task_header() {
+        let mut parser = vt100::Parser::new(
+            4.try_into().expect("rows"),
+            80.try_into().expect("columns"),
+            0,
+        );
+        let message = Checkpoint::Message;
+        parser.process(b"\r\n  PID USER\x1b[HPID to renice ");
+        assert!(!message.reached(parser.screen(), &[], ""));
+        parser.process(b"\r Unavailable in secure mode ");
+        assert!(!message.reached(parser.screen(), &[], ""));
+        parser.process(b"\x1b[?25l");
+        assert!(message.reached(parser.screen(), &[], ""));
+        parser.process(b"\x08\x1b[K");
+        assert!(!message.reached(parser.screen(), &[], ""));
+        parser.process(b" \x1b[J");
+        assert!(!message.reached(parser.screen(), &[], ""));
+    }
 
     #[test]
     fn colours_wait_for_a_changed_preview_and_the_cursor_at_the_end_of_the_footer() {
