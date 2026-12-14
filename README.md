@@ -15,7 +15,7 @@ command lines and output, with [documented differences][compatibility].
 | `ps-ng`         | `ps`          | Process selection, formats, threads, sorting and trees |
 | `pgrep-ng`      | `pgrep`       | Select and list processes or threads                   |
 | `pkill-ng`      | `pkill`       | Signal selected processes as the invoking user         |
-| `top-ng`        | `top`         | Batch mode (`-b`) and one interactive window           |
+| `top-ng`        | `top`         | Batch mode (`-b`) and four interactive windows         |
 
 [compatibility]: docs/compatibility.md
 
@@ -29,7 +29,7 @@ nix run .#pgrep -- -l -P "$$"
 nix run .#top -- -b -n 1 -p "$$"
 ```
 
-To try the interactive window, run `nix run .#top -- -1` in a terminal. Press
+To try the interactive monitor, run `nix run .#top -- -1` in a terminal. Press
 Enter or Space to refresh, `d` or `s` to edit the delay, and `h` or `?` for
 help. Press `f` to edit fields. Use Up and Down to choose a field, Space to show
 or hide it and `s` to sort by it. Press `q` to return to the monitor. Use the
@@ -44,6 +44,9 @@ types, `t` for task and processor statistics and `m` for memory layouts.
 Press `o` and enter `COMMAND=top` to show rows whose visible command contains
 `top`. Press Ctrl-O to list filters or `=` to clear them. Resetting also clears
 any PID or user selection.
+
+Press `A` to see several windows at once. Press `g` followed by a number from 1
+to 4 to choose the current group. Press `h` then `H` for window help.
 
 Press `W` to save settings, including the filters and sort field. Both commands
 can read Linux configuration files, but **saving replaces the personal file with
