@@ -219,7 +219,9 @@ missing intervals. See the [Darwin sampling rules](mappings.md#fields-of-top).
 Compare the visible cells, styles, colours and cursor state. Terminal control
 sequences can differ. Help lists only working commands, so it is shorter than
 the Linux page. The comparison keeps the title, settings and return prompt, and
-checks the shorter list and cursor position separately.
+checks the shorter list and cursor position separately. The colour editor omits
+the window-switching instructions until alternate windows are available. Only
+the footer and its cursor column differ from the Linux preview.
 
 ### `top` configuration
 
@@ -250,10 +252,10 @@ systems.
 
 ## Keeping the reference independent
 
-Seven scenarios need paired outcomes: the five `ps` cases above for repeated
-thread groups, sorting and signal names, `top/interactive-help` and
-`pkill/signal-option-before-signal-value`. Compare `pkill/echo-without-pattern`
-directly with its Linux golden.
+Eight scenarios need paired outcomes: the five `ps` cases above for repeated
+thread groups, sorting and signal names, `top/interactive-help`,
+`top/interactive-colour` and `pkill/signal-option-before-signal-value`. Compare
+`pkill/echo-without-pattern` directly with its Linux golden.
 
 Keep the complete Linux outcome. For each approved scenario difference check
 both the upstream and local standard output, standard error, status and fixture

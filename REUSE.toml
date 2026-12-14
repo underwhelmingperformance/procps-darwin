@@ -238,6 +238,7 @@ SPDX-License-Identifier = "LGPL-2.1-or-later"
 path = [
   "crates/procps-harness/golden/top/help-long.toml",
   "crates/procps-harness/golden/top/help.toml",
+  "crates/procps-harness/golden/top/interactive-colour.toml",
   "crates/procps-harness/golden/top/interactive-help.toml",
   "crates/procps-harness/golden/top/list-fields.toml",
 ]

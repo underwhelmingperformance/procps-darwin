@@ -1,0 +1,432 @@
+status = 0
+stdout = """
+monitor 80x24 cursor 8,0 hidden
+|top - **************************************************************************|
+|Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie              | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|GiB Mem :*****/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..24:fg=1
+|GiB Swap:*****/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..24:fg=1
+|                                                                                |
+|  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           | 0..80:inverse,fg=3
+|{one} ********* 20   0 ***************  0.0 *************** S harness-alpha     |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+monitor 80x24 cursor 8,0 hidden
+|top - **************************************************************************|
+|Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie              | 0..6:fg=1 6..9:bold 9..15:fg=1 15..18:bold 18..26:fg=1 26..29:bold 29..35:fg=1 35..38:bold 38..46:fg=1 46..49:bold 49..57:fg=1 57..60:bold 60..66:fg=1
+|%Cpu(s):******/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..20:fg=1
+|GiB Mem :*****/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..24:fg=1
+|GiB Swap:*****/*********[*****************************************************] | 0..9:fg=1 9..14:bold 14..24:fg=1
+|                                                                                |
+|  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           | 0..80:inverse,fg=3
+|{one} ********* 20   0 ***************  0.0 *************** S harness-alpha     | 0..6:bold,fg=1
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=1 9..14:bold 14..33:fg=1 33..38:bold 38..47:fg=1 47..52:bold 52..60:fg=1
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=1 11..18:bold 18..23:fg=1 23..30:bold 30..37:fg=1 37..44:bold 44..49:fg=1 49..56:bold 56..60:fg=1
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=1 27..39:bold,fg=1
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 9..16:bold,fg=1
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 9..16:bold,fg=1
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  T :              | 12..18:bold 44..58:bold 62..65:inverse,fg=1
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  -1 :             | 45..58:bold 62..66:inverse,fg=1
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=1 9..14:bold 14..33:fg=1 33..38:bold 38..47:fg=1 47..52:bold 52..60:fg=1
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=1 11..18:bold 18..23:fg=1 23..30:bold 30..37:fg=1 37..44:bold 44..49:fg=1 49..56:bold 56..60:fg=1
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=1 27..39:bold,fg=1
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  T :              | 12..18:bold 44..58:bold 62..65:inverse,fg=1
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  4 :              | 45..58:bold 62..65:inverse,fg=1
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=1 9..14:bold 14..33:fg=1 33..38:bold 38..47:fg=1 47..52:bold 52..60:fg=1
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=1 11..18:bold 18..23:fg=1 23..30:bold 30..37:fg=1 37..44:bold 44..49:fg=1 49..56:bold 56..60:fg=1
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=1 27..39:bold,fg=1
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  S :              | 12..18:bold 44..58:bold 62..65:inverse,fg=1
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  1 :              | 45..58:bold 62..65:inverse,fg=1
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=1 27..39:bold,fg=1
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  S :              | 12..18:bold 44..58:bold 62..65:inverse,fg=1
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  2 :              | 45..58:bold 62..65:inverse,fg=1
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=1 27..39:bold,fg=1
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  M :              | 12..18:bold 44..58:bold 62..65:inverse,fg=1
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  1 :              | 45..58:bold 62..65:inverse,fg=1
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  M :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  3 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=3
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=3
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  H :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  3 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=6
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=6
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  H :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  6 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+monitor 80x24 cursor 8,0 hidden
+|top - **************************************************************************|
+|Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie              | 0..6:fg=2 6..9:bold 9..15:fg=2 15..18:bold 18..26:fg=2 26..29:bold 29..35:fg=2 35..38:bold 38..46:fg=2 46..49:bold 49..57:fg=2 57..60:bold 60..66:fg=2
+|%Cpu(s):******/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..20:fg=2
+|GiB Mem :*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|GiB Swap:*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|                                                                                |
+|  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           | 0..80:inverse,fg=6
+|{one} ********* 20   0 ***************  0.0 *************** S harness-alpha     | 0..6:bold,fg=1 6..80:fg=4
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=6
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=6
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=4 9..16:bold,fg=1 16..64:fg=4
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=4 9..16:bold,fg=1 16..63:fg=4
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  T :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  4 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=6
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=6
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=3 9..16:bold,fg=1 16..64:fg=3
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=3 9..16:bold,fg=1 16..63:fg=3
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  T :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  3 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=6
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=6
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=3 9..16:bold,fg=1 16..64:fg=3
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=1
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=3 9..16:bold,fg=1 16..63:fg=3
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  X :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  1 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+colours 80x24 cursor 23,68 visible
+|Help for color mapping - "Current Window" =  1:Def                              | 0..22:bold 44..51:inverse,fg=6
+|                                                                                |
+|   color - 04:25:44 up 8 days, 50 min,  7 users,  load average:                 |
+|   Tasks:  64 total,   2 running,  62 sleeping,   0 stopped,                    | 0..9:fg=2 9..14:bold 14..33:fg=2 33..38:bold 38..47:fg=2 47..52:bold 52..60:fg=2
+|   %Cpu(s):  76.5 user,  11.2 system,   0.0 nice,  12.3 idle                    | 0..11:fg=2 11..18:bold 18..23:fg=2 23..30:bold 30..37:fg=2 37..44:bold 44..49:fg=2 49..56:bold 56..60:fg=2
+|    Nasty Message!   -or-  Input Prompt                                         | 3..19:inverse,fg=3 27..39:bold,fg=3
+|     PID TTY     PR  NI %CPU    TIME+   VIRT SWAP S COMMAND                     | 3..63:inverse,fg=6
+|   17284 pts/2    8   0  0.0   0:00.75  1380    0 S /bin/bash                   | 0..9:fg=3 9..16:bold,fg=5 16..64:fg=3
+|    8601 pts/1    7 -10  0.4   0:00.03   916    0 R color -b -z                 | 3..63:bold,fg=5
+|   11005 ?        9   0  0.0   0:02.50  2852 1008 S amor -sessi                 | 0..9:fg=3 9..16:bold,fg=5 16..63:fg=3
+|   available toggles: B =disable bold globally (Off),                           | 22..23:bold 48..51:bold
+|       z =color/mono (On), b =tasks bold/reverse (On)                           | 7..8:bold 22..24:bold 27..28:bold 50..52:bold
+|                                                                                |
+|1) Select a target as an upper case letter, current target is  X :              | 12..18:bold 44..58:bold 62..65:inverse,fg=3
+|   S = Summary Data,  M = Messages/Prompts,  H = Column Heads                   | 0..4:bold 20..23:bold 43..46:bold
+|   T = Task Information,  X = Task x/y (col/row) Highlights                     | 0..4:bold 24..27:bold
+|2) Select a color as a number (none as @) or use the up/down arrow              | 12..17:bold 31..35:bold
+|   keys to raise/lower the 256 colors value, current color is  5 :              | 45..58:bold 62..65:inverse,fg=3
+|   0 = black,  1 = red,      2 = green,  3 = yellow,                            | 0..4:bold 13..16:bold 27..30:bold 39..42:bold
+|   4 = blue,   5 = magenta,  6 = cyan,   7 = white,  @ = none (-1)              | 0..4:bold 13..16:bold 27..30:bold 39..42:bold 51..54:bold
+|                                                                                |
+|3) Then use these keys when finished:                                           |
+|   'q' or <Esc> to abort changes to window '1:Def'                              | 44..49:bold
+|   'a' or 'w' to commit & change another, <Enter> to commit and end             |
+monitor 80x24 cursor 8,0 hidden
+|top - **************************************************************************|
+|Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie              | 0..6:fg=2 6..9:bold 9..15:fg=2 15..18:bold 18..26:fg=2 26..29:bold 29..35:fg=2 35..38:bold 38..46:fg=2 46..49:bold 49..57:fg=2 57..60:bold 60..66:fg=2
+|%Cpu(s):******/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..20:fg=2
+|GiB Mem :*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|GiB Swap:*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|                                                                                |
+|  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           | 0..80:inverse,fg=6
+|{one} ********* 20   0 ***************  0.0 *************** S harness-alpha     | 0..6:bold,fg=5 6..80:fg=4
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+exit 80x24 cursor 23,0 visible
+|Tasks: 1 total, 0 running, 1 sleep, 0 d-sleep, 0 stopped, 0 zombie              | 0..6:fg=2 6..9:bold 9..15:fg=2 15..18:bold 18..26:fg=2 26..29:bold 29..35:fg=2 35..38:bold 38..46:fg=2 46..49:bold 49..57:fg=2 57..60:bold 60..66:fg=2
+|%Cpu(s):******/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..20:fg=2
+|GiB Mem :*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|GiB Swap:*****/*********[*****************************************************] | 0..9:fg=2 9..14:bold 14..24:fg=2
+|                                                                                |
+|  PID USER      PR  NI    VIRT    RES  %CPU  %MEM     TIME+ S COMMAND           | 0..80:inverse,fg=6
+|{one} ********* 20   0 ***************  0.0 *************** S harness-alpha     | 0..6:bold,fg=5 6..80:fg=4
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+|                                                                                |
+"""
+stderr = ""
+
+[fixtures]
+one = "running"

@@ -57,7 +57,9 @@ fn upstream_licence(tool: &str, contents: &str) -> Option<&'static str> {
         "ps" if contents.lines().any(|line| line == LISTING_START) => Some(LISTING_LICENCE),
         "top"
             if contents.lines().any(|line| {
-                line == FIELD_LISTING_LINE || line.starts_with("|Help for Interactive Commands")
+                line == FIELD_LISTING_LINE
+                    || line.starts_with("|Help for Interactive Commands")
+                    || line.starts_with("|Help for color mapping")
             }) =>
         {
             Some(TOP_LICENCE)
