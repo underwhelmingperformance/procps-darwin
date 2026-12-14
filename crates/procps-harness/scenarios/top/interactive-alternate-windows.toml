@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "A switches modes, a and w wrap, g selects one group and - and _ change visibility"
+command = ["top", "-1", "-d", "60", "-p", "{one},{two}"]
+
+# Saved with W in procps-ng 4.0.8. \u0020 preserves the trailing spaces.
+# Each group has a distinct header, sort and summary colour. Only Def
+# needs -1: the other groups already combine the processors. No load or
+# memory lines and no live measurements in the task areas.
+toprc = """
+top's Config File (Linux processes with windows)
+Id:o, Mode_altscr=0, Mode_irixps=1, Delay_time=1.500, Curwin=0
+Def\tfieldscur=  75   76  150   80  102  104  118  122  128  110  116  114  106  108  137  140  139   78   82   84\u0020
+\t\t    86   88   90   92   94   96   98  100  112  120  124  126  130  132  134  142  144  146  148  152\u0020
+\t\t   154  156  158  160  162  164  166  168  170  172  174  176  178  180  182  184  186  188  190  192\u0020
+\t\t   194  196  198  200  202  204  206  208  210  212  214  216  218  220  222  224  226  228  230  232\u0020
+\t\t   234  236  238  240  242  244  246  248  250  252  254  256  258  260  262  264  266  268  270  272\u0020
+\twinflags=142644, sortindx=0, maxtasks=0, graph_cpus=2, graph_mems=0, double_up=1, combine_cpus=0
+\tsummclr=1, msgsclr=1, headclr=3, taskclr=-1, task_xy=1, core_types=0, cores_vs_cpus=0, swap_off=2
+Job\tfieldscur=  75   77  114  110  116   80  103  105  137  118  122  128  120   78  139   82   84   86   88   90\u0020
+\t\t    92   94   96   98  100  106  108  112  124  126  130  132  134  140  142  144  146  148  150  152\u0020
+\t\t   154  156  158  160  162  164  166  168  170  172  174  176  178  180  182  184  186  188  190  192\u0020
+\t\t   194  196  198  200  202  204  206  208  210  212  214  216  218  220  222  224  226  228  230  232\u0020
+\t\t   234  236  238  240  242  244  246  248  250  252  254  256  258  260  262  264  266  268  270  272\u0020
+\twinflags=175412, sortindx=32, maxtasks=0, graph_cpus=2, graph_mems=0, double_up=0, combine_cpus=0
+\tsummclr=6, msgsclr=6, headclr=7, taskclr=-1, task_xy=6, core_types=0, cores_vs_cpus=0, swap_off=2
+Mem\tfieldscur=  75  116  118  120  122  124  126  128  130  154  132  156  134  136  102  104  110  139   76   78\u0020
+\t\t    80   82   84   86   88   90   92   94   96   98  100  106  108  112  114  140  142  144  146  148\u0020
+\t\t   150  152  158  160  162  164  166  168  170  172  174  176  178  180  182  184  186  188  190  192\u0020
+\t\t   194  196  198  200  202  204  206  208  210  212  214  216  218  220  222  224  226  228  230  232\u0020
+\t\t   234  236  238  240  242  244  246  248  250  252  254  256  258  260  262  264  266  268  270  272\u0020
+\twinflags=175408, sortindx=0, maxtasks=0, graph_cpus=2, graph_mems=0, double_up=0, combine_cpus=0
+\tsummclr=5, msgsclr=5, headclr=4, taskclr=-1, task_xy=5, core_types=0, cores_vs_cpus=0, swap_off=2
+Usr\tfieldscur=  75   77   78   80   84   96  114  110  116  137  139   82   86   88   90   92   94   98  100  102\u0020
+\t\t   104  106  108  112  118  120  122  124  126  128  130  132  134  140  142  144  146  148  150  152\u0020
+\t\t   154  156  158  160  162  164  166  168  170  172  174  176  178  180  182  184  186  188  190  192\u0020
+\t\t   194  196  198  200  202  204  206  208  210  212  214  216  218  220  222  224  226  228  230  232\u0020
+\t\t   234  236  238  240  242  244  246  248  250  252  254  256  258  260  262  264  266  268  270  272\u0020
+\twinflags=175408, sortindx=32, maxtasks=0, graph_cpus=2, graph_mems=0, double_up=0, combine_cpus=0
+\tsummclr=3, msgsclr=3, headclr=2, taskclr=-1, task_xy=3, core_types=0, cores_vs_cpus=0, swap_off=2
+Fixed_widest=0, Summ_mscale=2, Task_mscale=1, Zero_suppress=0, Tics_scaled=0
+"""
+
+[[fixture]]
+name = "one"
+comm = "harness-beta"
+
+[[fixture]]
+name = "two"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+
+[terminal]
+rows = 16
+columns = 72
+steps = [
+  { group = "group" },
+  { choose = { key = "4", wait = "monitor" } },
+  { group = "group" },
+  { choose = { key = "a", wait = "monitor" } },
+  { alternate = { windows = 4 } },
+  { previous-window = { windows = 4 } },
+  { next-window = { windows = 4 } },
+  { invert-windows = { windows = 0 } },
+  { invert-windows = { windows = 4 } },
+  { toggle-window = { windows = 3 } },
+  { group = "group" },
+  { choose = { key = "3", wait = { windows = 3 } } },
+  # Only Def remains visible. Move to Usr while it is still hidden.
+  { invert-windows = { windows = 1 } },
+  { next-window = { windows = 1 } },
+  { alternate = "monitor" },
+  { quit = "exit" },
+]
