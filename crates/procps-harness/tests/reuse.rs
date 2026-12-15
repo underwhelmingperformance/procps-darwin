@@ -60,6 +60,8 @@ fn upstream_licence(tool: &str, contents: &str) -> Option<&'static str> {
                 line == FIELD_LISTING_LINE
                     || line.starts_with("|Help for Interactive Commands")
                     || line.starts_with("|Help for color mapping")
+                    || line.starts_with("|Inspection Pause at:")
+                    || line.starts_with("|to enable 'Y'")
             }) =>
         {
             Some(TOP_LICENCE)

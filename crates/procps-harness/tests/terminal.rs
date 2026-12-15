@@ -301,6 +301,22 @@ fn secure_help_only_allows_help_return_and_quit(
     Ok(())
 }
 
+#[test]
+fn inspections_only_use_the_fixed_private_configuration() -> Result<(), Box<dyn std::error::Error>>
+{
+    let script = include_str!("../scenarios/top/interactive-inspect-entries.toml");
+    let scenario: Scenario = script.parse()?;
+    assert_eq!(toml::to_string(&scenario)?.parse::<Scenario>()?, scenario);
+    assert!(
+        format!("toprc = 'other'\n{script}")
+            .parse::<Scenario>()
+            .is_err()
+    );
+    assert!(script.replace("\"-s\", ", "").parse::<Scenario>().is_err());
+    assert!(script.replace("D.D", "xxx").parse::<Scenario>().is_err());
+    Ok(())
+}
+
 #[rstest]
 #[case::too_long(60, false)]
 #[case::fits(80, true)]
