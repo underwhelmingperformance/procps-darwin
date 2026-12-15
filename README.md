@@ -51,13 +51,41 @@ any PID or user selection.
 Press `A` to see several windows at once. Press `g` followed by a number from 1
 to 4 to choose the current group. Press `h` then `H` for window help.
 
-Press `W` to save settings, including the filters and sort field. Both commands
-can read Linux configuration files, but **saving replaces the personal file with
-a Darwin file** without prompting or keeping a backup. Linux `top` cannot read
-that file. See [configuration paths and formats][settings].
+Press `W` to save settings, including the filters and sort field. Both `top-ng`
+and `top` can read Linux configuration files, but **saving replaces the personal
+file with a Darwin file** without prompting or keeping a backup. Linux `top`
+cannot read that file. See [configuration paths and formats][settings].
 
 [settings]: docs/compatibility.md#top-configuration
 [actions]: docs/compatibility.md#top-process-actions
+
+### Try saving a layout without changing your settings
+
+From the checkout, run this example in a terminal with at least 120 columns and
+32 rows. It uses a temporary home for both runs. The monitor samples itself
+(`-p 0`), reads locally and disables process actions (`-s`).
+
+```sh
+(
+  package=$(nix build --no-link --print-out-paths .#default) || exit 1
+  demo=$(mktemp -d /tmp/top-demo.XXXXXXXX) || exit 1
+  trap 'rm -rf "$demo"' EXIT
+  export HOME="$demo" XDG_CONFIG_HOME="$demo" PROCPS_DARWIN_SOURCE=local
+  "$package/bin/top-ng" -s -1 -p 0
+  "$package/bin/top-ng" -s -p 0
+)
+```
+
+1. Press `h`. Check that secure mode is on, then press `q` to return.
+2. Press `A` to show four task areas. Press `W` and wait for the save message to
+   clear. Press `q` to quit.
+3. The second run should open with the saved layout. Press `h` followed by `H`
+   for window help. Press `q` to return and `q` again to quit.
+
+The subshell removes the temporary directory on exit. System defaults in
+`/etc/topdefaultrc` can change the initial layout.
+
+### Sorted process listing
 
 ![ps-ng listing three controlled processes in descending thread-count order][recording]
 
@@ -155,10 +183,16 @@ For a compatibility report, include the exact arguments, both versions, OS,
 locale, terminal width, exit status, expected result and actual output.
 Reproduce with controlled processes and remove private data before sharing.
 
+The [comparison with uutils/procps][comparison] covers 425 cases on the same
+fixtures. Darwin matched the Linux reference in 415 cases. The [difference
+register][register] accounts for the other ten.
+
 Use `nix develop -c just test` to run the workspace tests. See the
 [roadmap][plan] and [verification guide][verification] for the reference
 harness, release checks and measurement procedure.
 
+[comparison]: docs/verification.md#comparing-uutilsprocps
+[register]: docs/compatibility.md#reference-differences
 [upgrade]: docs/compatibility.md#changes-since-407
 [changes]: docs/compatibility.md#deliberate-differences
 [plan]: PLAN.md

@@ -5,7 +5,7 @@
 .\" Original description of procps-darwin's implementation.
 .\" Interface reference: procps-ng v4.0.8 man/top.1 (Jim Warner, 2002-2026).
 .\" Its notice does not specify a GPL version. No upstream text is copied.
-.Dd December 13, 2026
+.Dd December 15, 2026
 .Dt TOP 1
 .Os
 .Sh NAME
@@ -449,11 +449,33 @@ through
 as well as Darwin v1.
 The limit is 1 MiB.
 Both modes honour the saved window layout, sort keys and column filters.
-Inspection entries are preserved.
+The monitor preserves inspection entries but does not open the files or
+run the commands in them.
 .Sh EXIT STATUS
 Exit 0 after successful reporting or an information request.
 Errors give status 1.
 .Sh EXAMPLES
+Use PID zero to display only
+.Nm top-ng
+itself, with process actions and delay changes disabled:
+.Bd -literal -offset indent
+top-ng -s -1 -p 0
+.Ed
+.Pp
+Press
+.Cm h
+then
+.Cm H
+for window help.
+Press
+.Cm q
+to return, then
+.Cm A
+to switch between one and several task areas.
+Press
+.Cm q
+again to quit.
+.Pp
 Capture three frames with a one-second delay, busiest tasks first:
 .Bd -literal -offset indent
 top-ng -b -n 3 -d 1 -o %CPU -w 160
