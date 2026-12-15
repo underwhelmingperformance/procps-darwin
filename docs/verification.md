@@ -110,12 +110,26 @@ revision and use the reported SHA to reproduce that run.
 scripts/compare-uutils a4a67722ced448d84f27305344a75a2776d86905 > comparison.tsv
 ```
 
+The phase 9 comparison used Darwin commit `fd9e9d2` on arm64 macOS 27.0.1 (build
+`26A434`). Docker ran on arm64 Linux `7.2.12-orbstack-00394-gbecdd6130068`.
+Regenerating the 429 Linux goldens left the files unchanged. All 429 Darwin
+reference tests passed with no pending scenarios. A pass includes the
+[documented differences][differences].
+
+[differences]: compatibility.md#reference-differences
+
 The comparison builds the four standalone binaries with
 `cargo build --locked --release` on arm64 Linux (Debian 12, glibc 2.36, Rust and
 Cargo 1.100.1, uutils/procps 0.0.1). It runs the commands as UID 65534 without
 capabilities in a private PID namespace. The TSV gives each scenario's
 classification and details of mismatches. Compare the first four columns: live
-values in failure diagnostics can vary.
+values in failure diagnostics can vary. Both runs gave the following SHA-256 for
+the classifications, including the header:
+
+```sh
+cut -f1-4 comparison.tsv | shasum -a 256
+# 3c08eaabc337a400b80822740ddc60654f59aa22d0b5773c8199b408d82ff109  -
+```
 
 Two runs agreed on all 429 classifications. Exclude four unscoped `pkill`
 invocations from both scores: `help`, `help-after-unsupported-option`,
@@ -219,7 +233,16 @@ bytes. The kernel still has to enumerate the regions. In a separate fixture with
 bytes with totals alone. The live runs did not measure a running helper or
 separate collection from rendering.
 
-## Reproducing the README example
+## Reproducing the README examples
+
+Run the [layout example][layout] with the default package and a fresh temporary
+directory. On a 120-column, 32-row private PTY, the first run wrote
+`procps/top-ngrc` with mode 0600. The second run displayed the saved task areas
+without another `A`. Both runs restored the terminal settings. The example sets
+`XDG_CONFIG_HOME` to an existing directory. If you supply a different directory,
+create it before saving.
+
+[layout]: ../README.md#try-saving-a-layout-without-changing-your-settings
 
 With Python 3, VHS, FFmpeg and Chrome available, run `just record-ps`. The
 recipe creates a private session of three test processes and checks the
