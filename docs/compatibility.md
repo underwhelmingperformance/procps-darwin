@@ -222,6 +222,14 @@ the Linux page. The comparison keeps the title, settings and return prompt, and
 checks the shorter list and cursor position separately. The complete colour
 editor preview now matches Linux, including the window-switching instructions.
 
+Both `h` and `?` open the main help page. Pressing either again does not open
+the Linux page of specialised keys. Press `H` from help for window commands.
+
+Secure mode removes the delay and process commands from help. The monitor
+refuses `d`, `s`, `k`, `r` and Ctrl-R with `Unavailable in secure mode`. Linux
+uses Ctrl-R to change autogroup priority. Darwin has no autogroups, so outside
+secure mode the monitor reports an unknown command.
+
 Locate matches literal text in the formatted columns. Each window retains its
 own search. Column filters apply during the search, but a user or idle filter
 can hide a matching row. Inspection (`Y`) is unavailable. Importing a
