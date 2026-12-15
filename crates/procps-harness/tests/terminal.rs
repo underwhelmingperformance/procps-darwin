@@ -304,7 +304,8 @@ fn secure_help_only_allows_help_return_and_quit(
 #[test]
 fn inspections_only_use_the_fixed_private_configuration() -> Result<(), Box<dyn std::error::Error>>
 {
-    let script = include_str!("../scenarios/top/interactive-inspect-entries.toml");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+    let script = std::fs::read_to_string(root.join("top/interactive-inspect-entries.toml"))?;
     let scenario: Scenario = script.parse()?;
     assert_eq!(toml::to_string(&scenario)?.parse::<Scenario>()?, scenario);
     assert!(
