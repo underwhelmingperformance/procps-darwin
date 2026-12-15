@@ -1846,10 +1846,11 @@ mode or thread mode.
 without wrapping. Inspection (`Y`) requires a separate plan. Keep imported
 inspection entries opaque and never execute them.
 
-#### 8.9 Secure-mode audit
+#### 8.9 Secure-mode audit (done)
 
-Check every restricted command, alias and help page with `-s` and `/etc/toprc`,
-including the real UID 0 exception for the file.
+Checked both help keys, window help and all five refusals with system and
+command-line restrictions. Real UID 0 bypasses the file but not `-s`. Darwin
+lacks Linux autogroups, so Ctrl-R has no operation outside secure mode.
 
 ### Phase 9: interactive documentation
 
