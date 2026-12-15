@@ -276,12 +276,47 @@ separately and records fractional seconds to nine places. **Linux top cannot
 read a Darwin save.** Keep separate copies if the same dotfiles go to both
 systems.
 
+## Reference differences
+
+The [comparison][comparison] counts these ten cases as deliberate differences.
+The [reference test][reference] checks eight pairs of complete outcomes. For the
+two field listings it checks the complete Linux output followed by the Darwin
+additions.
+
+[comparison]: verification.md#comparing-uutilsprocps
+[reference]: ../crates/procps/tests/reference.rs
+
+| Tool    | Scenario                            | Darwin result                                                                 |
+| ------- | ----------------------------------- | ----------------------------------------------------------------------------- |
+| `pkill` | `signal-option-before-signal-value` | Rejects `-9` as the signal value. Linux reports `harness-alpha`. Both exit 2. |
+| `ps`    | `threads-quick-pid-repeated`        | Prints all threads for each occurrence of a PID.                              |
+| `ps`    | `threads-bsd-m-quick-pid-repeated`  | Repeats the process summary and thread rows together.                         |
+| `ps`    | `threads-sorted`                    | Preserves the thread rows when sorting.                                       |
+| `ps`    | `threads-bsd-m-sorted`              | Includes the matching threads after the process summary.                      |
+| `ps`    | `signal-names-with-thread-rows`     | Prints the signal names on thread rows. Linux exits 1 with an internal error. |
+| `ps`    | `list-specifiers`                   | Appends eight Darwin columns to `ps L`.                                       |
+| `top`   | `list-fields`                       | Appends seven Darwin fields to `top -O`.                                      |
+| `top`   | `interactive-help`                  | Lists supported commands. The return prompt moves up one row.                 |
+| `top`   | `interactive-secure-help`           | Omits restricted commands too. The return prompt moves up two rows.           |
+
+The scenarios do not cover every Linux command or data source. In particular:
+
+- The interactive command list in [the manual][manual] excludes inspection,
+  autogroup changes and the specialised help page. The field editor includes the
+  seven extra fields. Automatic widening uses only the initial widths.
+- Linux `top` cannot read a Darwin save. Use separate personal files.
+- Process actions require a sampled process identity. Thread mode disables them.
+  The final identity check cannot prevent PID reuse during dispatch.
+- The [field mappings][field-mappings] describe unavailable Linux values, Darwin
+  approximations and gaps in counter history. A match on a terminal screen does
+  not compare the live values under its masks.
+
+[manual]: ../man/top.1
+[field-mappings]: mappings.md#fields-of-top
+
 ## Keeping the reference independent
 
-Seven scenarios need paired outcomes: the five `ps` cases above for repeated
-thread groups, sorting and signal names, `top/interactive-help` and
-`pkill/signal-option-before-signal-value`. Compare `pkill/echo-without-pattern`
-directly with its Linux golden.
+Compare `pkill/echo-without-pattern` directly with its Linux golden.
 
 Keep the complete Linux outcome. For each approved scenario difference check
 both the upstream and local standard output, standard error, status and fixture

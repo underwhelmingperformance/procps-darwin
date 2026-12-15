@@ -1769,10 +1769,12 @@ and select them by session. They therefore show the same processes on every
 machine and none of the recording user's own processes. Each image has an entry
 in `REUSE.toml`.
 
-### Phase 8: interactive `top`
+### Phase 8: interactive `top` (done)
 
-Each task adds a group of commands to the interactive display. Later tasks
-extend the settings that `W` saves.
+The [manual][interactive-manual] lists the supported commands. Inspection
+requires a separate design review.
+
+[interactive-manual]: man/top.1
 
 #### 8.1 Terminal (done)
 
@@ -1852,10 +1854,17 @@ Checked both help keys, window help and all five refusals with system and
 command-line restrictions. Real UID 0 bypasses the file but not `-s`. Darwin
 lacks Linux autogroups, so Ctrl-R has no operation outside secure mode.
 
-### Phase 9: interactive documentation
+### Phase 9: interactive documentation and parity (done)
 
-Complete the manual and examples as the remaining commands become available.
-Repeat the Linux and uutils comparisons and review the remaining differences.
+The [layout example][layout-example] uses a temporary home to test a save and
+restart. The [verification guide][parity] records both comparison runs. The
+[difference register][differences] lists all ten deliberate differences in 425
+comparable cases. Installed helper verification and release remain separate
+tasks.
+
+[layout-example]: README.md#try-saving-a-layout-without-changing-your-settings
+[parity]: docs/verification.md#comparing-uutilsprocps
+[differences]: docs/compatibility.md#reference-differences
 
 ## Testing
 
@@ -1890,9 +1899,9 @@ Repeat the Linux and uutils comparisons and review the remaining differences.
   then show `-` even with the helper.
 - CI needs macOS 27 runners. Until they exist, CI runs on the newest available
   runner and some tests may need to be skipped there.
-- Interactive `top` is the largest remaining phase. If it needs cutting, inspect
-  mode (`Y`, task 8.8) and alternate windows (`A`, task 8.6) are the least used
-  parts.
+- Inspection records in imported configurations can request file reads or
+  external commands. Keep them inactive until the inspection design defines how
+  users authorise each operation.
 - Walking memory regions for every process takes several seconds, which is
   longer than `top`'s default refresh interval of 1.5 seconds (task 1.5). `top`
   walks regions only when it shows or sorts by `CODE`, `DATA` or `USS`, and
