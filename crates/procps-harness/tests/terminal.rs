@@ -248,10 +248,13 @@ steps = [{ secure-refusal = "k" }]
 #[case("r")]
 #[case("d")]
 #[case("s")]
+#[case::ctrl_r(r"\u0012")]
 fn a_secure_refusal_is_the_only_input(#[case] key: &str) -> Result<(), toml::de::Error> {
     let script = SECURE.replace(r#""k""#, &format!(r#""{key}""#));
     script.parse::<Scenario>()?;
-    assert!(script.replace(r#""-s", "#, "").parse::<Scenario>().is_err());
+    for required in [r#""-s", "#, r#""-n", "2", "#] {
+        assert!(script.replace(required, "").parse::<Scenario>().is_err());
+    }
     assert!(monitor_script(&format!(r#"{{ secure-refusal = "{key}" }}"#)).is_err());
     Ok(())
 }
@@ -264,9 +267,9 @@ fn a_secure_refusal_is_the_only_input(#[case] key: &str) -> Result<(), toml::de:
 #[case::extra_selection(r#""-s""#, r#""-s", "-p", "12345""#)]
 #[case::option_value(r#""-s""#, r#""-o", "-s""#)]
 #[case::end_of_options(r#""-s""#, r#""--", "-s""#)]
-#[case::no_iteration_limit(r#""-n", "2", "#, "")]
 #[case::other_key(r#""k""#, r#""=""#)]
 #[case::control_key(r#""k""#, r#""\r""#)]
+#[case::ctrl_r_then_quit(r#""k""#, r#""\u0012" }, { quit = "exit""#)]
 #[case::enter(r#""k""#, r#""k" }, { enter = "exit""#)]
 #[case::number(r#""k""#, r#""r" }, { seconds = 1 }, { enter = "exit""#)]
 #[case::preceding_input("{ secure-refusal", r#"{ space = "monitor" }, { secure-refusal"#)]
@@ -274,6 +277,28 @@ fn secure_refusals_reject_unconfined_scripts(#[case] from: &str, #[case] to: &st
     let script = SECURE.replace(from, to);
     assert_ne!(script, SECURE);
     assert!(script.parse::<Scenario>().is_err());
+}
+
+#[rstest]
+#[case::session_leader("{one}", "{session}")]
+#[case::option_value(r#""-s""#, r#""-o", "-s""#)]
+#[case::refusal_command(r#""-s""#, r#""-s", "-n", "2""#)]
+#[case::extra_input("{ help", r#"{ space = "monitor" }, { help"#)]
+#[case::enter(r#"quit = "monitor""#, r#"enter = "monitor""#)]
+#[case::missing_quit(r#", { quit = "exit" }"#, "")]
+fn secure_help_only_allows_help_return_and_quit(
+    #[case] from: &str,
+    #[case] to: &str,
+) -> Result<(), toml::de::Error> {
+    let help = SECURE.replace(r#""-n", "2", "#, "").replace(
+        r#"{ secure-refusal = "k" }"#,
+        r#"{ help = "help" }, { quit = "monitor" }, { quit = "exit" }"#,
+    );
+    help.parse::<Scenario>()?;
+    let script = help.replace(from, to);
+    assert_ne!(script, help);
+    assert!(script.parse::<Scenario>().is_err());
+    Ok(())
 }
 
 #[rstest]

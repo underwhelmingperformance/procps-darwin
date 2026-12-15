@@ -439,10 +439,13 @@ impl Checkpoint {
     }
 }
 
-fn validate_command(
-    command: &[String],
-    fixtures: &[FixtureSpec],
-) -> Result<(usize, bool), &'static str> {
+enum Script {
+    Monitor(usize),
+    SecureRefusal,
+    SecureHelp,
+}
+
+fn validate_command(command: &[String], fixtures: &[FixtureSpec]) -> Result<Script, &'static str> {
     let [tool, options @ .., select, pid] = command else {
         return Err("expected top ... -p {fixture}");
     };
@@ -462,7 +465,10 @@ fn validate_command(
     // A secure refusal runs for two frames so it needs no further input,
     // even to quit. Never infer secure mode from an option's value.
     if options == ["-1", "-c", "-s", "-n", "2"] {
-        return Ok((selected.len(), true));
+        return Ok(Script::SecureRefusal);
+    }
+    if options == ["-1", "-c", "-s"] {
+        return Ok(Script::SecureHelp);
     }
     let mut summary_toggles = 0;
     let mut options = options.iter().map(String::as_str);
@@ -478,7 +484,7 @@ fn validate_command(
     if summary_toggles != 1 {
         return Err("use -1 exactly once to show all processors in one summary row");
     }
-    Ok((selected.len(), false))
+    Ok(Script::Monitor(selected.len()))
 }
 
 impl Terminal {
@@ -498,7 +504,7 @@ impl Terminal {
         fixtures: &[FixtureSpec],
         mask: &Mask,
     ) -> Result<(), &'static str> {
-        let (count, secure) = validate_command(command, fixtures)?;
+        let script = validate_command(command, fixtures)?;
         if mask.top_summary == TopSummary::Collapsed {
             return Err("use top-summary = 'labels' to preserve screen rows");
         }
@@ -506,13 +512,21 @@ impl Terminal {
             return Err("expected 1 to 16 steps");
         }
         let size = Self::checked_size(self.rows, self.columns)?;
-        if secure {
-            return match self.steps.as_slice() {
-                [Step::SecureRefusal('k' | 'r' | 'd' | 's')] => Ok(()),
-                _ => Err("expected a single secure refusal key: k, r, d or s"),
-            };
+        match script {
+            Script::Monitor(count) => self.validate_steps(count, size),
+            Script::SecureRefusal => match self.steps.as_slice() {
+                [Step::SecureRefusal('k' | 'r' | 'd' | 's' | '\x12')] => Ok(()),
+                _ => Err("expected a single secure refusal key: k, r, d, s or Ctrl-R"),
+            },
+            Script::SecureHelp => match self.steps.as_slice() {
+                [
+                    Step::Help(Checkpoint::Help),
+                    Step::Quit(Checkpoint::Monitor),
+                    Step::Quit(Checkpoint::Exit),
+                ] => Ok(()),
+                _ => Err("expected h to open secure help, q to return and q to quit"),
+            },
         }
-        self.validate_steps(count, size)
     }
 
     fn validate_steps(
