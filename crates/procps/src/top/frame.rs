@@ -421,16 +421,30 @@ impl<'a> Frames<'a> {
 
     /// The monitor's lines, including a blank message row, and its index.
     pub(super) fn find(&mut self, last: &LastSample, query: &[u8], found: &mut bool) -> bool {
+        self.find_in(
+            &last.sample(self.options),
+            last.reading.peers.as_ref(),
+            query,
+            found,
+        )
+    }
+
+    pub(super) fn find_in(
+        &mut self,
+        sample: &Sample<'_>,
+        peers: Option<&Snapshot>,
+        query: &[u8],
+        found: &mut bool,
+    ) -> bool {
         if query.is_empty() {
             return false;
         }
-        let current = self.options.current();
-        self.layouts.retain(|(index, _)| *index == current);
         let mut located = false;
         self.tasks(
-            &last.sample(self.options),
-            last.reading.peers.as_ref(),
+            sample,
+            peers,
             0,
+            Some(self.options.current()),
             |area, rows, scroll, context| {
                 located = area.find(rows, scroll, context, query, found);
                 0
@@ -450,7 +464,7 @@ impl<'a> Frames<'a> {
         let (mut lines, used) = self.summary(sample, Summary::styled);
         let message = lines.len();
         lines.push(Line::default());
-        self.tasks(sample, peers, used, |area, rows, scroll, context| {
+        self.tasks(sample, peers, used, None, |area, rows, scroll, context| {
             area.styled(rows, scroll, context, &mut lines)
         });
         (lines, message)
@@ -458,7 +472,7 @@ impl<'a> Frames<'a> {
 
     pub(super) fn write(&mut self, sample: &Sample<'_>, peers: Option<&Snapshot>) -> Vec<u8> {
         let (mut bytes, used) = self.summary(sample, Summary::write);
-        self.tasks(sample, peers, used, |area, rows, scroll, context| {
+        self.tasks(sample, peers, used, None, |area, rows, scroll, context| {
             area.write(rows, scroll, context, &mut bytes)
         });
         bytes.extend_from_slice(b"\n\n");
@@ -519,6 +533,7 @@ impl<'a> Frames<'a> {
         sample: &Sample<'_>,
         peers: Option<&Snapshot>,
         summary_rows: i64,
+        only_group: Option<usize>,
         mut draw: impl FnMut(&TaskArea<'_>, Vec<Row<'_>>, &mut Scroll, &mut Frame<'_>) -> i64,
     ) {
         let invocation = self.invocation;
@@ -532,6 +547,9 @@ impl<'a> Frames<'a> {
         };
         let mut remaining = self.screen.rows - summary_rows - 1;
         for (position, (index, columns)) in self.layouts.iter().enumerate() {
+            if only_group.is_some_and(|group| group != *index) {
+                continue;
+            }
             if remaining <= 0 && self.options.alternate() {
                 break;
             }
@@ -627,7 +645,7 @@ pub(super) mod tests {
         let snapshot = snapshot(3_723.0, vec![process], host(&[]));
         let sample = Sampler::default().sample(&snapshot, &selection(options), options.cpu_mode);
         let mut bytes = Vec::new();
-        frames.tasks(&sample, None, 0, |area, rows, scroll, context| {
+        frames.tasks(&sample, None, 0, None, |area, rows, scroll, context| {
             area.write(rows, scroll, context, &mut bytes)
         });
         String::from_utf8(bytes).expect("ASCII task area")
@@ -773,7 +791,7 @@ pub(super) mod tests {
             let sample =
                 Sampler::default().sample(&snapshot, &selection(&options), options.cpu_mode);
             let mut lines = Vec::new();
-            frames.tasks(&sample, None, 0, |area, rows, scroll, context| {
+            frames.tasks(&sample, None, 0, None, |area, rows, scroll, context| {
                 area.styled(rows, scroll, context, &mut lines)
             });
             scroll = frames.scroll;
