@@ -124,12 +124,17 @@ fn running(fixtures: &[&str], stdout: &str) -> Outcome {
     }
 }
 
-fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
-    let linux = Outcome::read(&golden.join("top/interactive-help.toml"))?;
+fn interactive_help(golden: &Path, secure: bool) -> Result<Difference, ReferenceError> {
+    let (file, linux_footer, darwin_footer) = if secure {
+        ("interactive-secure-help.toml", 23, 21)
+    } else {
+        ("interactive-help.toml", 24, 23)
+    };
+    let linux = Outcome::read(&golden.join("top").join(file))?;
     let mut darwin = linux.clone();
     let (before, page) = linux
         .stdout
-        .split_once("help 80x26 cursor 24,30 visible\n")
+        .split_once(&format!("help 80x26 cursor {linux_footer},30 visible\n"))
         .expect("the Linux help screen");
     let (help, after) = page
         .split_once("monitor 80x26 cursor")
@@ -137,13 +142,20 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
     let rows: Vec<_> = help.lines().collect();
     assert_eq!(rows.len(), 26);
     let title = rows[..3].join("\n");
-    let footer = rows[24];
+    let footer = rows[linux_footer];
     let blank = format!("|{:80}|\n", "");
-    let commands = [
-        "  h,?          Show this help",
-        "  Enter,Space  Refresh the display",
-        "  d,s          Set delay",
-        "  k,r          Signal a process or change its nice value",
+    let mut commands = String::new();
+    let mut command = |line: &str| {
+        use std::fmt::Write as _;
+        writeln!(commands, "|{line:80}|").expect("write to a string");
+    };
+    command("  h,?          Show this help");
+    command("  Enter,Space  Refresh the display");
+    if !secure {
+        command("  d,s          Set delay");
+        command("  k,r          Signal a process or change its nice value");
+    }
+    for line in [
         "  <,>,R        Previous or next sort column; reverse sort order",
         "  M,N,P,T      Sort by memory, PID, CPU or time",
         "  f            Manage fields and select the sort field",
@@ -159,12 +171,12 @@ fn interactive_help(golden: &Path) -> Result<Difference, ReferenceError> {
         "  -,_          Toggle one window or invert all; H for window help",
         "  W            Write configuration",
         "  q            Quit",
-    ]
-    .map(|line| format!("|{line:80}|\n"))
-    .concat();
+    ] {
+        command(line);
+    }
     darwin.stdout = format!(
-        "{before}help 80x26 cursor 23,30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
-        blank.repeat(2)
+        "{before}help 80x26 cursor {darwin_footer},30 visible\n{title}\n{commands}{blank}{footer}\n{}monitor 80x26 cursor{after}",
+        blank.repeat(25 - darwin_footer)
     );
     Ok(Difference { linux, darwin })
 }
@@ -185,7 +197,11 @@ fn differences(golden: &Path) -> Result<BTreeMap<&'static str, Difference>, Refe
     };
 
     Ok(BTreeMap::from([
-        ("top/interactive-help", interactive_help(golden)?),
+        ("top/interactive-help", interactive_help(golden, false)?),
+        (
+            "top/interactive-secure-help",
+            interactive_help(golden, true)?,
+        ),
         (
             "ps/threads-quick-pid-repeated",
             Difference {

@@ -240,6 +240,7 @@ path = [
   "crates/procps-harness/golden/top/help.toml",
   "crates/procps-harness/golden/top/interactive-colour.toml",
   "crates/procps-harness/golden/top/interactive-help.toml",
+  "crates/procps-harness/golden/top/interactive-secure-help.toml",
   "crates/procps-harness/golden/top/list-fields.toml",
 ]
 SPDX-FileCopyrightText = "2011-2025 Jim Warner <james.warner@comcast.net>"
