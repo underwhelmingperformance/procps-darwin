@@ -72,10 +72,24 @@ fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
 }
 
 #[derive(Default)]
-struct Display {
-    last: Option<LastSample>,
+struct Search {
     queries: [String; 4],
     found: bool,
+    pending: bool,
+}
+
+impl Search {
+    fn miss(&self, current: usize) -> String {
+        let query = &self.queries[current];
+        let prefix = if self.found { "another " } else { "" };
+        format!("{prefix}\"{query}\" not found")
+    }
+}
+
+#[derive(Default)]
+struct Display {
+    last: Option<LastSample>,
+    search: Search,
     terminal_log_writes: u64,
     repaint_on_refresh: bool,
     lines: Vec<Line>,
@@ -168,7 +182,7 @@ impl Display {
         sampler: &mut Sampler,
         options: &Options,
         reading: Reading,
-    ) {
+    ) -> Option<String> {
         let sample = sampler.sample(&reading.snapshot, &selection(options), options.cpu_mode);
         self.has_tasks = !sample.tasks.is_empty();
         self.targets.clear();
@@ -180,17 +194,26 @@ impl Display {
                     .filter_map(|(task, _)| Target::new(&task.process().info)),
             );
         }
+        let current = options.current();
+        let missed = std::mem::take(&mut self.search.pending)
+            && !frames.find_in(
+                &sample,
+                reading.peers.as_ref(),
+                self.search.queries[current].as_bytes(),
+                &mut self.search.found,
+            );
         (self.lines, self.message) = frames.styled(&sample, reading.peers.as_ref());
         self.columns.clear();
         self.columns.extend(frames.columns());
         self.scroll = frames.scroll;
         for line in &mut self.lines[self.message + 1..] {
-            line.highlight_matches(&self.queries, options.current());
+            line.highlight_matches(&self.search.queries, options.current());
         }
         let deltas = sample.tasks.iter().map(|(_, delta)| *delta).collect();
         let scale = sample.scale;
         let memory = sample.memory;
         self.last = Some(LastSample::new(reading, deltas, scale, memory));
+        missed.then(|| self.search.miss(current))
     }
 }
 
@@ -317,7 +340,7 @@ impl<'a> Monitor<'a> {
         self.options.filter = Filter::All;
         self.display.invalidate_fields(self.options.current());
         self.display.scroll[self.options.current()] = Scroll::default();
-        self.display.queries[self.options.current()].clear();
+        self.display.search.queries[self.options.current()].clear();
         self.replan();
     }
 
@@ -411,6 +434,7 @@ impl<'a> Monitor<'a> {
         self.generation = self.generation.wrapping_add(1);
         self.display.targets.clear();
         self.display.last = None;
+        self.display.search.pending = false;
     }
 
     fn start_process(&self, operation: Operation) -> Result<Option<ProcessPrompt>, String> {
@@ -444,34 +468,38 @@ impl<'a> Monitor<'a> {
 
     fn locate(&mut self, query: Option<String>) {
         let current = self.options.current();
+        let search = &mut self.display.search;
         if let Some(query) = query {
-            self.display.queries[current] = query;
-            self.display.found = false;
-            if self.display.queries[current].is_empty() {
+            search.queries[current] = query;
+            search.found = false;
+            if search.queries[current].is_empty() {
                 self.replan();
                 return;
             }
         }
-        let query = &self.display.queries[current];
+        let query = &search.queries[current];
         let message = if query.is_empty() {
             "Locate next inactive, use \"L\"".to_owned()
         } else {
-            if let (Some(last), Some(processors)) = (&self.display.last, self.processors) {
-                let mut frames = Frames::with_scroll(
-                    &self.options,
-                    self.invocation,
-                    self.screen,
-                    processors,
-                    self.display.scroll,
-                );
-                if frames.find(last, query.as_bytes(), &mut self.display.found) {
-                    self.display.scroll[current] = frames.scroll[current];
-                    self.replan();
-                    return;
-                }
+            let (Some(last), Some(processors)) = (&self.display.last, self.processors) else {
+                search.pending = true;
+                self.due = Some(Instant::now());
+                return;
+            };
+            let mut frames = Frames::with_scroll(
+                &self.options,
+                self.invocation,
+                self.screen,
+                processors,
+                self.display.scroll,
+            );
+            if frames.find(last, query.as_bytes(), &mut search.found) {
+                self.display.scroll[current] = frames.scroll[current];
+                self.display.targets.clear();
+                self.due = Some(Instant::now());
+                return;
             }
-            let prefix = if self.display.found { "another " } else { "" };
-            format!("{prefix}\"{query}\" not found")
+            search.miss(current)
         };
         self.input.defer_message(message);
         self.redraw = true;
@@ -715,9 +743,10 @@ impl<'a> Monitor<'a> {
             processors,
             self.display.scroll,
         );
-        self.display
+        let miss = self
+            .display
             .update(&mut frames, &mut self.sampler, &self.options, reading);
-        if let Some(message) = self.startup_message.take() {
+        if let Some(message) = self.startup_message.take().or(miss) {
             self.input.defer_message(message);
             self.due = None;
         }
@@ -1204,6 +1233,58 @@ mod tests {
             Err("Switch to process mode first".to_owned())
         );
         Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::same_sample(false)]
+    #[case::new_request(true)]
+    fn repeating_locate_does_not_report_an_unsearched_miss(#[case] replan: bool) {
+        use procps_core::testing::process;
+
+        use crate::top::sample::tests::{snapshot, system as host};
+        let mut system = system();
+        let (invocation, caps) = dumb_terminal(&mut system);
+        let mut options = Options::default();
+        options.window.fields = vec![(Field::Pid, true), (Field::Command, true)];
+        options
+            .window
+            .flags
+            .remove(WindowFlags::SHOW_FOREST | WindowFlags::SHOW_CMDLIN | WindowFlags::QSRT_NORMAL);
+        options.window.sort = Field::Pid;
+        let mut monitor = Monitor::new(options, &invocation, &caps, super::ConfigFile::default());
+        monitor.processors = Some(1);
+        let refresh = |monitor: &mut Monitor<'_>| {
+            let reading = super::Reading {
+                snapshot: snapshot(
+                    100.0,
+                    vec![process(10, "A"), process(20, "B"), process(30, "B")],
+                    host(&[]),
+                ),
+                peers: None,
+            };
+            let mut frames = super::Frames::with_scroll(
+                &monitor.options,
+                monitor.invocation,
+                monitor.screen,
+                1,
+                monitor.display.scroll,
+            );
+            monitor
+                .display
+                .update(&mut frames, &mut monitor.sampler, &monitor.options, reading);
+        };
+        refresh(&mut monitor);
+        monitor.locate(Some("B".into()));
+        if replan {
+            monitor.replan();
+        }
+        monitor.locate(None);
+        assert_eq!(monitor.input.view(80), super::View::Monitor);
+        refresh(&mut monitor);
+        assert_eq!(
+            monitor.display.scroll[0].first_pid,
+            Some(darwin_proc::Pid::from(30))
+        );
     }
 
     #[test]
