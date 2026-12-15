@@ -51,11 +51,16 @@ any PID or user selection.
 Press `A` to see several windows at once. Press `g` followed by a number from 1
 to 4 to choose the current group. Press `h` then `H` for window help.
 
+Press `Y` to [inspect a process][inspect]. **Check the configuration before
+selecting an inspection.** A pipe entry runs a shell command with your
+privileges, even in secure mode. Loading or saving settings does not run it.
+
 Press `W` to save settings, including the filters and sort field. Both `top-ng`
 and `top` can read Linux configuration files, but **saving replaces the personal
 file with a Darwin file** without prompting or keeping a backup. Linux `top`
 cannot read that file. See [configuration paths and formats][settings].
 
+[inspect]: docs/compatibility.md#top-inspections
 [settings]: docs/compatibility.md#top-configuration
 [actions]: docs/compatibility.md#top-process-actions
 
@@ -183,8 +188,8 @@ For a compatibility report, include the exact arguments, both versions, OS,
 locale, terminal width, exit status, expected result and actual output.
 Reproduce with controlled processes and remove private data before sharing.
 
-The [comparison with uutils/procps][comparison] covers 425 cases on the same
-fixtures. Darwin matched the Linux reference in 415 cases. The [difference
+The [comparison with uutils/procps][comparison] covers 428 cases on the same
+fixtures. Darwin matched the Linux reference in 418 cases. The [difference
 register][register] accounts for the other ten.
 
 Use `nix develop -c just test` to run the workspace tests. See the
