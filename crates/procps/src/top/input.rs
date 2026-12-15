@@ -683,7 +683,7 @@ impl Input {
             Key::Character('+') => return Action::Groups(Groups::ResetAll),
             Key::Character('Z') => return Action::Colours,
             Key::Character('C') => return Action::Coordinates,
-            Key::Character('d' | 's' | 'k' | 'r') if self.secure => {
+            Key::Character('d' | 's' | 'k' | 'r') | Key::ControlR if self.secure => {
                 return self.message("Unavailable in secure mode", now);
             }
             Key::Character('k') => return Action::Process(Operation::Signal),
@@ -762,6 +762,7 @@ fn prompt(text: &str, columns: usize) -> String {
 enum Key {
     Character(char),
     ControlO,
+    ControlR,
     Enter,
     Backspace,
     Delete,
@@ -856,6 +857,7 @@ fn decode(bytes: &[u8]) -> Option<Key> {
     Some(match bytes {
         b"\n" | b"\r" => Key::Enter,
         b"\x0f" => Key::ControlO,
+        b"\x12" => Key::ControlR,
         b"\x08" | b"\x7f" => Key::Backspace,
         b"\x1b[2~" => Key::Insert,
         b"\x1b[3~" => Key::Delete,
@@ -1156,6 +1158,7 @@ mod tests {
     #[case::seconds(b"s")]
     #[case::signal(b"k")]
     #[case::renice(b"r")]
+    #[case::autogroup(b"\x12")]
     fn secure_mode_omits_and_refuses_restricted_keys(#[case] key: &[u8]) {
         let now = Instant::now();
         let mut input = Input::new(&Options {
@@ -1184,11 +1187,104 @@ mod tests {
         assert_eq!(input.delay(), Duration::from_millis(1500));
     }
 
-    #[test]
-    fn unknown_command_has_a_bounded_non_blocking_message() {
+    #[rstest]
+    #[case::system(501, Some("s\n5"), &[], true, 5000)]
+    #[case::system_defaults(501, Some("s\n5"), &["-A"], true, 5000)]
+    #[case::root(0, Some("s\n5"), &[], false, 750)]
+    #[case::root_delay(0, Some("s\n5"), &["-d0"], false, 0)]
+    #[case::root_secure(0, Some("s\n5"), &["-s"], true, 750)]
+    #[case::root_long_option(0, Some("s\n5"), &["--secure-mode"], true, 750)]
+    #[case::secure_then_defaults(501, None, &["-sA"], true, 750)]
+    #[case::defaults_first(501, None, &["-As"], false, 1500)]
+    fn interactive_policy(
+        #[case] uid: u32,
+        #[case] policy: Option<&str>,
+        #[case] args: &[&str],
+        #[case] secure: bool,
+        #[case] millis: u64,
+    ) {
+        use crate::{
+            system::testing::FakeSystem,
+            top::{
+                options::Command,
+                parser::{Context, Restrictions, parse},
+            },
+        };
+
+        let context = Context {
+            system: &FakeSystem::default(),
+            myself: 4321,
+            restrictions: Restrictions::read(uid, policy.map(str::as_bytes)),
+        };
+        let initial = Options {
+            delay: Duration::from_millis(750),
+            ..Options::default()
+        };
+        let argv = std::iter::once("top")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        let Command::Run(options) = parse(argv, &context, initial).expect("valid command") else {
+            panic!("expected an interactive command")
+        };
+        let now = Instant::now();
+        let mut input = Input::new(&options);
+        let delay = Duration::from_millis(millis);
+        assert_eq!((options.secure, input.delay()), (secure, delay));
+        let expected = Input::new(&Options {
+            delay,
+            secure,
+            ..Options::default()
+        });
+        for help in [b"h", b"?"] {
+            let mut page = Input::new(&options);
+            page.feed(help, now, true, 80);
+            assert_eq!(
+                page.view(80),
+                View::Help {
+                    lines: expected.help()
+                }
+            );
+            assert_eq!(page.feed(b"H", now, true, 80), Action::WindowHelp);
+            let groups = ["Def", "Job", "Mem", "Usr"].map(|label| label.as_bytes().to_vec());
+            page.windows(groups.clone());
+            assert_eq!(
+                page.view(80),
+                View::Help {
+                    lines: expected.window_help(&groups)
+                }
+            );
+        }
+        if !secure {
+            assert_eq!(
+                input.feed(b"k", now, true, 80),
+                Action::Process(Operation::Signal)
+            );
+            return;
+        }
+        for key in [b"k", b"r", b"d", b"s", b"\x12"] {
+            let mut input = Input::new(&options);
+            let action = input.feed(key, now, true, 80);
+            assert_eq!(
+                (action, input.view(80), input.delay()),
+                (
+                    Action::Redraw,
+                    View::Message {
+                        text: " Unavailable in secure mode ".into()
+                    },
+                    delay
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::unknown(b"~")]
+    #[case::autogroup(b"\x12")]
+    fn unknown_command_has_a_bounded_non_blocking_message(#[case] key: &[u8]) {
         let now = Instant::now();
         let mut input = Input::new(&Options::default());
-        assert_eq!(input.feed(b"~", now, true, 80), Action::Redraw);
+        assert_eq!(input.feed(key, now, true, 80), Action::Redraw);
         let end = now + Duration::from_millis(1250);
         assert_eq!(input.deadline(), Some(end));
         assert_matches!(

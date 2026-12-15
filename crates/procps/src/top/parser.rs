@@ -747,6 +747,7 @@ mod tests {
         options.filter = Filter::User(UserFilter { uid: 0, matching: UserMatch::Effective, include: false });
     }))]
     #[case::help(&["-h", "-x"], Command::Help)]
+    #[case::help_before_secure_delay_check(&["-s", "-d1", "-h"], Command::Help)]
     #[case::version(&["-V"], Command::Version)]
     #[case::fields(&["-O"], Command::ListFields)]
     #[case::defaults(&["-A"], run(|_| {}))]
@@ -803,6 +804,8 @@ mod tests {
     #[case::alone(&["-A", "-b"], usage(UsageError::Alone("-A".into())))]
     #[case::alone_in_cluster(&["-Ab", "x"], usage(UsageError::Alone("top".into())))]
     #[case::secure_delay(&["-d", "1", "-s"], usage(UsageError::SecureDelay))]
+    #[case::secure_first(&["--secure-mode", "--delay=0"], usage(UsageError::SecureDelay))]
+    #[case::secure_bad_delay(&["-s", "-dabc"], usage(UsageError::Delay("abc".into())))]
     fn errors_are_found_where_procps_ng_finds_them(
         #[case] arguments: &[&str],
         #[case] expected: String,
