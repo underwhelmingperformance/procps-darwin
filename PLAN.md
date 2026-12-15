@@ -1857,10 +1857,10 @@ lacks Linux autogroups, so Ctrl-R has no operation outside secure mode.
 ### Phase 9: interactive documentation and parity (done)
 
 The [layout example][layout-example] uses a temporary home to test a save and
-restart. The [verification guide][parity] records both comparison runs. The
-[difference register][differences] lists all ten deliberate differences in 425
-comparable cases. Installed helper verification and release remain separate
-tasks.
+restart. Both runs of the [uutils comparison][parity] agreed on all 429
+classifications. Of the 425 comparable cases, 415 matched Linux exactly on
+Darwin. See the [difference register][differences] for the other ten. Installed
+helper verification and release remain separate tasks.
 
 [layout-example]: README.md#try-saving-a-layout-without-changing-your-settings
 [parity]: docs/verification.md#comparing-uutilsprocps
