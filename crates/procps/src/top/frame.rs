@@ -259,6 +259,21 @@ impl LastSample {
         }
     }
 
+    pub(super) fn inspection_command(
+        &self,
+        options: &Options,
+        pid: i32,
+        charset: Charset,
+    ) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStringExt;
+
+        selection(options)
+            .tasks(&self.reading.snapshot)
+            .into_iter()
+            .find(|task| task.process().info.pid.as_raw() == pid)
+            .map(|task| task.command(charset).into_vec())
+    }
+
     fn sample(&self, options: &Options) -> Sample<'_> {
         let snapshot = &self.reading.snapshot;
         Sample {

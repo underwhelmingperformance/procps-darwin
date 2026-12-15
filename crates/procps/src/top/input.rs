@@ -60,6 +60,10 @@ pub(super) enum Action {
     ApplyFilter(FilterPrompt, String),
     Idle,
     Reset,
+    OpenInspection,
+    SelectInspection(i32, String),
+    Inspect(Key),
+    FindInspection(String),
     OpenLocate,
     Locate(Option<String>),
     Quit,
@@ -152,6 +156,7 @@ impl Sort {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum View {
     Monitor,
+    Inspection,
     Colours {
         editor: ColourEditor,
         group: Vec<u8>,
@@ -177,6 +182,9 @@ pub(super) enum View {
 #[derive(Clone, Copy, Debug)]
 enum Purpose {
     Delay,
+    EnableInspection,
+    InspectPid(i32),
+    InspectSearch,
     Locate,
     Filter(FilterPrompt),
     Process(ProcessPrompt),
@@ -185,6 +193,7 @@ enum Purpose {
 #[derive(Debug)]
 enum Page {
     Monitor,
+    Inspection,
     Help,
     Choose,
     Windows([Vec<u8>; 4]),
@@ -271,6 +280,44 @@ impl Input {
         self.delay
     }
 
+    pub(super) fn inspect_prompt(&mut self, pid: Option<i32>) {
+        let (label, purpose) = pid.map_or_else(
+            || {
+                (
+                    "to enable 'Y' press <Enter> then type 'W' and restart top".to_owned(),
+                    Purpose::EnableInspection,
+                )
+            },
+            |pid| {
+                (
+                    format!("inspect at PID [default pid = {pid}]"),
+                    Purpose::InspectPid(pid),
+                )
+            },
+        );
+        self.page = Page::Editing {
+            editor: Editor::default(),
+            purpose,
+            label,
+        };
+    }
+
+    pub(super) fn inspect(&mut self) {
+        self.page = Page::Inspection;
+    }
+
+    pub(super) fn resume(&mut self) {
+        self.page = Page::Monitor;
+    }
+
+    pub(super) fn inspect_search(&mut self) {
+        self.page = Page::Editing {
+            editor: Editor::default(),
+            purpose: Purpose::InspectSearch,
+            label: "Locate string".to_owned(),
+        };
+    }
+
     pub(super) fn open_locate(&mut self) {
         self.page = Page::Editing {
             editor: Editor::default(),
@@ -340,6 +387,7 @@ impl Input {
     pub(super) fn view(&self, columns: usize) -> View {
         match &self.page {
             Page::Monitor => View::Monitor,
+            Page::Inspection => View::Inspection,
             Page::Help => View::Help { lines: self.help() },
             Page::Windows(groups) => View::Help {
                 lines: self.window_help(groups),
@@ -463,8 +511,8 @@ impl Input {
                 Style::Normal,
                 "  -,_          Toggle one window or invert all; H for window help",
             ),
-            Line::new(Style::Normal, "  W            Write configuration"),
-            Line::new(Style::Normal, "  q            Quit"),
+            Line::new(Style::Normal, "  Y            Inspect a process"),
+            Line::new(Style::Normal, "  W,q          Write configuration; quit"),
             Line::default(),
             Line::new(Style::Normal, "Type 'q' or <Esc> to continue "),
         ]);
@@ -528,6 +576,16 @@ impl Input {
         if incomplete && !matches!(self.page, Page::Monitor) {
             return Action::None;
         }
+        if matches!(
+            self.page,
+            Page::Editing {
+                purpose: Purpose::InspectSearch,
+                ..
+            }
+        ) {
+            self.inspect();
+            return Action::Redraw;
+        }
         if matches!(self.page, Page::Colours(_)) {
             return self.colour(ColourKey::Escape);
         }
@@ -540,7 +598,15 @@ impl Input {
     pub(super) fn resize(&mut self) -> Action {
         self.clear_key();
         match self.page {
-            Page::Help
+            Page::Editing {
+                purpose: Purpose::InspectSearch,
+                ..
+            } => {
+                self.inspect();
+                Action::Redraw
+            }
+            Page::Inspection
+            | Page::Help
             | Page::Windows(_)
             | Page::Choose
             | Page::Fields(_)
@@ -593,6 +659,7 @@ impl Input {
             };
             self.clear_key();
             match &mut self.page {
+                Page::Inspection => return Action::Inspect(key),
                 Page::Help | Page::Fields(_) if key == Key::Character('q') => {
                     self.page = Page::Monitor;
                     return Action::Refresh;
@@ -628,7 +695,9 @@ impl Input {
                     label,
                 } => {
                     if key == Key::Enter {
-                        if matches!(purpose, Purpose::Process(_)) && editor.truncated {
+                        if matches!(purpose, Purpose::Process(_) | Purpose::InspectPid(_))
+                            && editor.truncated
+                        {
                             return self.message("Process input too long", now);
                         }
                         let line = std::mem::take(&mut editor.text);
@@ -638,7 +707,7 @@ impl Input {
                     let available = room.get_or_insert_with(|| {
                         // A truncated PID can select another process. Scroll
                         // the input independently of the width of the prompt.
-                        if matches!(purpose, Purpose::Process(_)) {
+                        if matches!(purpose, Purpose::Process(_) | Purpose::InspectPid(_)) {
                             return usize::MAX;
                         }
                         columns.saturating_sub(cells(&prompt(label, columns)))
@@ -658,6 +727,7 @@ impl Input {
             Key::Character('W') => return Action::Save,
             Key::Character('=') => return Action::Reset,
             _ if !has_tasks => return Action::Refresh,
+            Key::Character('Y') => return Action::OpenInspection,
             Key::Character('L') => return Action::OpenLocate,
             Key::Character('&') => return Action::Locate(None),
             Key::Character('i') => return Action::Idle,
@@ -735,9 +805,16 @@ impl Input {
             self.history.truncate(50);
         }
         match purpose {
+            Purpose::InspectPid(pid) => return Action::SelectInspection(pid, line),
+            Purpose::InspectSearch => {
+                self.inspect();
+                return Action::FindInspection(line);
+            }
             Purpose::Locate => return Action::Locate(Some(line)),
             Purpose::Process(prompt) => return Action::SubmitProcess(prompt, line),
-            Purpose::Filter(FilterPrompt::Summary) => return Action::Refresh,
+            Purpose::EnableInspection | Purpose::Filter(FilterPrompt::Summary) => {
+                return Action::Refresh;
+            }
             Purpose::Filter(prompt) => return Action::ApplyFilter(prompt, line),
             Purpose::Delay if line.is_empty() => return Action::Refresh,
             Purpose::Delay => (),
@@ -759,7 +836,7 @@ fn prompt(text: &str, columns: usize) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Key {
+pub(super) enum Key {
     Character(char),
     ControlO,
     ControlR,
@@ -1140,8 +1217,8 @@ mod tests {
             "  1,5,t,m      CPUs, core types, task states and memory".into(),
             "  A,g,a,w      Toggle windows, select a group or cycle groups".into(),
             "  -,_          Toggle one window or invert all; H for window help".into(),
-            "  W            Write configuration".into(),
-            "  q            Quit".into(),
+            "  Y            Inspect a process".into(),
+            "  W,q          Write configuration; quit".into(),
             String::new(),
             "Type 'q' or <Esc> to continue ".into(),
         ];

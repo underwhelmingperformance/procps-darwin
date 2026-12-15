@@ -169,8 +169,8 @@ fn interactive_help(golden: &Path, secure: bool) -> Result<Difference, Reference
         "  1,5,t,m      CPUs, core types, task states and memory",
         "  A,g,a,w      Toggle windows, select a group or cycle groups",
         "  -,_          Toggle one window or invert all; H for window help",
-        "  W            Write configuration",
-        "  q            Quit",
+        "  Y            Inspect a process",
+        "  W,q          Write configuration; quit",
     ] {
         command(line);
     }
