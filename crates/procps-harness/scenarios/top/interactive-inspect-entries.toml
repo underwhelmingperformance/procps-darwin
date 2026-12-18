@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Y inspects a fixed pipeline and an empty file in secure mode"
+command = ["top", "-1", "-c", "-s", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { inspect = "entries" },
+  { enter = "menu" },
+  { enter = "view" },
+  { locate = "search" },
+  { query = "D.D" },
+  { enter = "match" },
+  { enter = "menu" },
+  { right = "menu" },
+  { enter = "view" },
+  { quit = "monitor" },
+  { quit = "exit" },
+]

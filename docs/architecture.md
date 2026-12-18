@@ -91,6 +91,13 @@ For `L` and `&`, the monitor keeps the last snapshot and its task deltas. It can
 reconstruct rows beyond the bottom of the screen without taking another sample.
 A change to the request discards that snapshot.
 
+`Y` looks up the process in the last sample. Inspection has its own menu and
+viewer. A reader thread collects the file contents or the shell's standard
+output while the terminal loop continues to process signals. The shell starts in
+a separate process group. The monitor forwards Ctrl-C to that group and waits
+for the pipe to close before reaping the shell. The helper takes no part in the
+operation.
+
 Each frame requests the union of the visible windows' columns and sort keys. The
 sampler advances once, before any window filters or sorts rows. The current
 group controls the summary. Each visible group has its own palette and scroll

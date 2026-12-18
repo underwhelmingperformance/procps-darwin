@@ -240,6 +240,9 @@ path = [
   "crates/procps-harness/golden/top/help.toml",
   "crates/procps-harness/golden/top/interactive-colour.toml",
   "crates/procps-harness/golden/top/interactive-help.toml",
+  "crates/procps-harness/golden/top/interactive-inspect-demo.toml",
+  "crates/procps-harness/golden/top/interactive-inspect-enable.toml",
+  "crates/procps-harness/golden/top/interactive-inspect-entries.toml",
   "crates/procps-harness/golden/top/interactive-secure-help.toml",
   "crates/procps-harness/golden/top/list-fields.toml",
 ]

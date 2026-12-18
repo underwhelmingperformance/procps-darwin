@@ -380,6 +380,45 @@ fn write_saves_live_settings_and_replaces_the_personal_file() -> io::Result<()> 
     Ok(())
 }
 
+#[test]
+fn a_pipe_runs_only_after_selection_and_ctrl_c_returns_its_output() -> io::Result<()> {
+    let mut first = Top::start(&["-1", "-s"], "local", false)?;
+    first.frame()?;
+    first.controller.write_all(b"W")?;
+    first.wait_for_text("Wrote configuration")?;
+    first.controller.write_all(b"q")?;
+    first.exit(0)?;
+
+    let mut config = fs::read(first.home.path().join(".config/procps/toprc"))?;
+    let home = tempfile::tempdir()?;
+    let file = home.path().join(".toprc");
+    let marker = home.path().join("ready");
+    let entries =
+        b"\npipe\tOutput\tprintf 'sample %d\\n'; : > \"$HOME/ready\"; exec /bin/sleep 30\n";
+    config.extend_from_slice(entries);
+    fs::write(&file, config)?;
+
+    let mut top = Top::launch(&["-s"], "local", false, None, None, home)?;
+    top.frame()?;
+    top.controller.write_all(b"W")?;
+    top.wait_for_text("Wrote configuration")?;
+    assert!(fs::read(&file)?.ends_with(entries));
+    top.controller.write_all(b"Y")?;
+    top.wait_for_text("inspect at PID")?;
+    top.controller.write_all(b"\r")?;
+    top.wait_for_text("Options")?;
+    assert!(!marker.exists());
+    top.controller.write_all(b"\r")?;
+    wait_for("inspection command", || Ok(marker.exists().then_some(())))?;
+    top.signal(Signal::INT)?;
+    top.wait_for_text(&format!("sample {}", top.child.id()))?;
+    top.controller.write_all(b"q")?;
+    top.frame()?;
+    top.controller.write_all(b"q")?;
+    top.exit(0)?;
+    Ok(())
+}
+
 fn fill_pipe(writer: &io::PipeWriter) -> io::Result<usize> {
     rustix::io::ioctl_fionbio(writer, true)?;
     let mut count = 0;

@@ -1771,8 +1771,7 @@ in `REUSE.toml`.
 
 ### Phase 8: interactive `top` (done)
 
-The [manual][interactive-manual] lists the supported commands. Inspection
-requires a separate design review.
+The [manual][interactive-manual] lists the supported commands.
 
 [interactive-manual]: man/top.1
 
@@ -1842,11 +1841,15 @@ modes share one snapshot across the visible task areas.
 the full start time just before acting. Neither command is available in secure
 mode or thread mode.
 
-#### 8.8 Locate (done)
+#### 8.8 Locate and inspect (done)
 
 `L` locates literal text in the current group's formatted rows. `&` repeats
-without wrapping. Inspection (`Y`) requires a separate plan. Keep imported
-inspection entries opaque and never execute them.
+without wrapping.
+
+`Y` offers the configured files and shell commands, including in secure mode.
+Read the records at startup and preserve them on save. Open a file or run a
+command as the invoking user only when the user selects the entry with Enter.
+Offer the Linux demos when a configuration has no valid entries.
 
 #### 8.9 Secure-mode audit (done)
 
@@ -1899,9 +1902,9 @@ helper verification and release remain separate tasks.
   then show `-` even with the helper.
 - CI needs macOS 27 runners. Until they exist, CI runs on the newest available
   runner and some tests may need to be skipped there.
-- Inspection records in imported configurations can request file reads or
-  external commands. Keep them inactive until the inspection design defines how
-  users authorise each operation.
+- Inspection commands in imported configurations run with the invoking user's
+  privileges. Secure mode does not prevent this. Review the configuration before
+  using `Y`, especially when running as root.
 - Walking memory regions for every process takes several seconds, which is
   longer than `top`'s default refresh interval of 1.5 seconds (task 1.5). `top`
   walks regions only when it shows or sorts by `CODE`, `DATA` or `USS`, and
