@@ -180,6 +180,11 @@ Locate text in the current window or repeat the last search.
 The search matches case, starts after the current row and does not wrap.
 An empty line clears the search.
 Escape cancels without changing the search.
+.It Cm Y
+Choose a PID and an inspection.
+See
+.Sx INSPECTIONS
+before using a configuration from another source.
 .It Cm k
 Select a PID and send a signal.
 Press Enter to accept the first displayed PID or the default signal
@@ -227,7 +232,9 @@ Disallow delay changes and the interactive commands
 and
 .Cm r ,
 even for root.
-This does not change access to process data.
+Secure mode does not restrict
+.Cm Y
+or change access to process data.
 .It Fl A , Fl Fl apply-defaults
 Request built-in settings.
 No other command-line argument is allowed.
@@ -449,8 +456,57 @@ through
 as well as Darwin v1.
 The limit is 1 MiB.
 Both modes honour the saved window layout, sort keys and column filters.
-The monitor preserves inspection entries but does not open the files or
-run the commands in them.
+The monitor preserves inspection entries when saving.
+.Sh INSPECTIONS
+.Bf -emphasis
+Review the configuration before selecting an inspection.
+.Ef
+A pipe entry runs a shell command with the privileges of the invoking user,
+even in secure mode.
+Running as root also runs the command as root.
+Neither loading nor saving the configuration runs a command.
+.Pp
+Press
+.Cm Y
+and enter a sampled PID, or press Enter for the default process.
+Select an entry with Left or Right and press Enter to open it.
+In the viewer, use the arrows, Page Up, Page Down, Home and End to scroll.
+Use
+.Cm L
+or
+.Cm /
+to search and
+.Cm &
+or
+.Cm n
+to repeat.
+Press
+.Cm =
+to show the entry, Enter to return to the menu, or
+.Cm q
+or Escape to return to the monitor.
+.Pp
+Without a configuration, press Enter at the instructions, save with
+.Cm W
+and restart.
+A configuration without valid entries offers simulated output.
+To add an inspection, append a line with three tab-separated fields:
+the type, the menu label and the path or command.
+The type
+.Cm file
+reads a path and
+.Cm pipe
+runs a command with
+.Pa /bin/sh .
+Use
+.Li %d
+for the selected PID and
+.Li %%
+for a literal percent sign.
+Ctrl-C interrupts a running pipeline.
+Linux paths under
+.Pa /proc
+are not translated.
 .Sh EXIT STATUS
 Exit 0 after successful reporting or an information request.
 Errors give status 1.
