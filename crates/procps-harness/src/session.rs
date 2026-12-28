@@ -21,7 +21,7 @@ use crate::{
     pids::{MASKED_PIDS, PidNames},
     scenario::{COMMAND, SESSION},
     spawn::SpawnAlone,
-    terminal::{Pty, RunError},
+    terminal::{Pty, RunError, Terminal},
 };
 
 /// The argument that makes a host binary run as a session leader.
@@ -51,7 +51,12 @@ impl Request {
                 .map_err(|source| Error::Io { path, source })?;
         }
 
-        if let Some(contents) = &self.scenario.toprc {
+        let inspection = self
+            .scenario
+            .terminal
+            .as_ref()
+            .and_then(Terminal::inspection_rc);
+        if let Some(contents) = inspection.as_ref().or(self.scenario.toprc.as_ref()) {
             let path = self.home.join(".toprc");
             std::fs::File::options()
                 .write(true)

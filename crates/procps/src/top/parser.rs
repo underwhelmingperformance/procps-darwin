@@ -18,6 +18,7 @@ use crate::{
     c_number::{Base, strtol, whole_strtoul},
     system::System,
     top::{
+        config::Config,
         error::{TopError, UsageError},
         fields::Field,
         getopt::{Found, Getopt, HasArgument, LongOption},
@@ -340,6 +341,12 @@ impl Parser<'_, '_> {
             } else {
                 Options::default().delay
             },
+            saved: self.options.saved.as_ref().map(|config| {
+                Box::new(Config {
+                    trailing: config.trailing.clone(),
+                    ..Config::default()
+                })
+            }),
             ..Options::default()
         })))
     }
@@ -633,6 +640,37 @@ mod tests {
                 options.secure = secure;
                 options.delay = Duration::from_millis(millis);
             })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn defaults_reset_the_windows_but_keep_inspection_entries() -> Result<(), TopError> {
+        use crate::top::config::Config;
+        let system = FakeSystem::default();
+        let context = Context {
+            system: &system,
+            myself: MYSELF,
+            restrictions: super::Restrictions::None,
+        };
+        let trailing = b"\nfile\tEmpty\t/dev/null\n".to_vec();
+        let saved = Config {
+            current: 2,
+            alternate: true,
+            trailing: trailing.clone(),
+            ..Config::default()
+        };
+        let reset = Config {
+            trailing,
+            ..Config::default()
+        };
+        assert_eq!(
+            parse(
+                vec!["top".into(), "-A".into()],
+                &context,
+                Options::from(saved)
+            )?,
+            Command::Run(Options::from(reset))
         );
         Ok(())
     }

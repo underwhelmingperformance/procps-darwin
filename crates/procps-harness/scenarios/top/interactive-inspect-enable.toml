@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Iain Lane <iain@orangesquash.org.uk>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+description = "Y explains how to enable inspections without a configuration"
+command = ["top", "-1", "-c", "-s", "-p", "{one}"]
+
+[[fixture]]
+name = "one"
+comm = "harness-alpha"
+
+[mask]
+top-summary = "labels"
+top-columns = ["USER", "VIRT", "RES", "%MEM", "TIME+"]
+
+[terminal]
+rows = 12
+columns = 80
+steps = [
+  { inspect = "enable" },
+  { enter = "monitor" },
+  { quit = "exit" },
+]

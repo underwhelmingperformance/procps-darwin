@@ -73,6 +73,13 @@ returns to the monitor and quits. Unit tests inject the system policy and real
 UID, and replace the local identity read, signal and priority calls with test
 operations.
 
+Three inspection scenarios compare the prompt without a configuration, the
+built-in demo and a secure session with two fixed entries. The harness rejects a
+scenario-supplied configuration for `Y`. It generates a private file with a
+`printf` command and `/dev/null` for the last case. A separate Darwin PTY test
+checks that loading, saving and opening the menu do not run the command. After
+selection, Ctrl-C interrupts the child and the viewer shows the output so far.
+
 The alternate-window scenarios use configurations saved on Linux. They check
 group selection and visibility, including an empty task area, and how the
 windows share the available rows in a batch frame.
@@ -110,9 +117,9 @@ revision and use the reported SHA to reproduce that run.
 scripts/compare-uutils a4a67722ced448d84f27305344a75a2776d86905 > comparison.tsv
 ```
 
-The phase 9 comparison used Darwin commit `fd9e9d2` on arm64 macOS 27.0.1 (build
+The comparison with inspection enabled ran on arm64 macOS 27.0.1 (build
 `26A434`). Docker ran on arm64 Linux `7.2.12-orbstack-00394-gbecdd6130068`.
-Regenerating the 429 Linux goldens left the files unchanged. All 429 Darwin
+Regenerating the 432 Linux goldens left the files unchanged. All 432 Darwin
 reference tests passed with no pending scenarios. A pass includes the
 [documented differences][differences].
 
@@ -128,13 +135,13 @@ the classifications, including the header:
 
 ```sh
 cut -f1-4 comparison.tsv | shasum -a 256
-# 3c08eaabc337a400b80822740ddc60654f59aa22d0b5773c8199b408d82ff109  -
+# 7f6fee8eddcfd1c5018509a7f3c2f54fdb433915e486bd257fe2b3dc231a8f3e  -
 ```
 
-Two runs agreed on all 429 classifications. Exclude four unscoped `pkill`
+Two runs agreed on all 432 classifications. Exclude four unscoped `pkill`
 invocations from both scores: `help`, `help-after-unsupported-option`,
-`no-criteria` and `signal-without-criteria`. On the remaining **425 cases**,
-Darwin matched **415** exactly and uutils matched **54**. This measures only
+`no-criteria` and `signal-without-criteria`. On the remaining **428 cases**,
+Darwin matched **418** exactly and uutils matched **54**. This measures only
 these fixtures, not platform support. The ten Darwin differences comprise the
 eight paired outcomes and the extra Darwin fields in `ps L` and `top -O`. Darwin
 had no failures or unsupported cases on this corpus. No deliberate uutils
@@ -163,12 +170,12 @@ messages, count as failures.
 | `top`   | configuration       |            3 |          0 |            0 |           3 |      0 |        0 |
 | `top`   | diagnostics         |           22 |          0 |            1 |           0 |     21 |        0 |
 | `top`   | help                |            2 |          1 |            0 |           0 |      3 |        0 |
-| `top`   | pty                 |           27 |          2 |            0 |          29 |      0 |        0 |
+| `top`   | pty                 |           30 |          2 |            0 |          32 |      0 |        0 |
 | `top`   | terminal-validation |            5 |          0 |            0 |           0 |      5 |        0 |
-| Total   | All                 |          415 |         10 |           54 |         120 |    251 |        4 |
+| Total   | All                 |          418 |         10 |           54 |         123 |    251 |        4 |
 
 The uutils `top` rejected `-b` in all 21 batch cases and three configuration
-cases. It rejected `-1` before the first frame in all 29 PTY cases. Those
+cases. It rejected `-1` before the first frame in all 32 PTY cases. Those
 results do not test its key handling. The uutils `ps` rejected 14 ordering cases
 and 16 thread or signal cases. The uutils `pgrep` matched five of the 30 regular
 expression cases.

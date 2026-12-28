@@ -367,7 +367,16 @@ impl<'a> Renderer<'a> {
             | Cursor::Normal { row, column }
             | Cursor::Visible { row, column } => (row, column),
         };
-        out.extend(caps.address(row.min(rows - 1), column.min(columns - 1))?);
+        if matches!(cursor, Cursor::Hidden { .. })
+            && column == columns
+            && let Some(line) = lines.get(row)
+        {
+            // Addressing the last column loses the terminal's pending wrap.
+            out.extend(caps.address(row, 0)?);
+            self.line(&mut out, line, columns);
+        } else {
+            out.extend(caps.address(row.min(rows - 1), column.min(columns - 1))?);
+        }
         out.extend(self.visibility(cursor));
         Some(out)
     }

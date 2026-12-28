@@ -43,6 +43,8 @@ pub enum TerminalEvent {
     Continue = 4,
     /// Read the new screen dimensions and repaint.
     Resize = 8,
+    /// Interrupt the foreground operation or quit the monitor.
+    Interrupt = 16,
 }
 
 impl TerminalEvent {
@@ -52,7 +54,7 @@ impl TerminalEvent {
         let cancel = match self {
             Self::Continue => Self::Suspend as u8,
             Self::Suspend => Self::Continue as u8,
-            Self::Quit | Self::Resize => 0,
+            Self::Quit | Self::Resize | Self::Interrupt => 0,
         };
         pending.update(Ordering::Release, Ordering::Relaxed, |bits| {
             (bits & !cancel) | self as u8
@@ -64,6 +66,7 @@ fn take_events(pending: &AtomicU8) -> Vec<TerminalEvent> {
     let bits = pending.swap(0, Ordering::Acquire);
     [
         TerminalEvent::Quit,
+        TerminalEvent::Interrupt,
         TerminalEvent::Suspend,
         TerminalEvent::Continue,
         TerminalEvent::Resize,
@@ -547,7 +550,9 @@ impl TerminalGuard {
         Self::with_continue_blocked(|| {
             // No continue handler can run between this check and SIGSTOP.
             // Check the bits, not the socket: a wakeup may be in flight.
-            let cancel = TerminalEvent::Continue as u8 | TerminalEvent::Quit as u8;
+            let cancel = TerminalEvent::Continue as u8
+                | TerminalEvent::Quit as u8
+                | TerminalEvent::Interrupt as u8;
             if self.session.pending.load(Ordering::Acquire) & cancel != 0 {
                 return Ok(());
             }

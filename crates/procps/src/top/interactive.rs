@@ -25,7 +25,8 @@ use super::{
     fields::Field,
     filters::Filters,
     frame::{Frames, Invocation, LastSample, PRIMING, Plan, Reading, selection},
-    input::{Action, FilterPrompt, Groups, Input, Sort, View},
+    input::{Action, FilterPrompt, Groups, Input, Key, Sort, View},
+    inspection::{Inspections, Response},
     options::{Filter, Options, Tasks, Window, WindowFlags},
     parser::user_filter,
     process_action::{Operation, ProcessPrompt, Target},
@@ -46,6 +47,9 @@ fn signals(responses: Vec<(i32, SignalResponse)>) -> impl Iterator<Item = (i32, 
         .into_iter()
         .map(|(signal, response)| {
             let action = match response {
+                SignalResponse::Exit { .. } if signal == libc::SIGINT => {
+                    Notify(TerminalEvent::Interrupt)
+                }
                 SignalResponse::Exit { .. } => Notify(Quit),
                 SignalResponse::Default { message } => TerminalSignal::Default { message },
             };
@@ -62,7 +66,7 @@ fn signals(responses: Vec<(i32, SignalResponse)>) -> impl Iterator<Item = (i32, 
 }
 
 fn after_restore(pending: &[TerminalEvent]) -> TerminalEvent {
-    if pending.contains(&TerminalEvent::Quit) {
+    if pending.contains(&TerminalEvent::Quit) || pending.contains(&TerminalEvent::Interrupt) {
         return TerminalEvent::Quit;
     }
     if pending.contains(&TerminalEvent::Continue) {
@@ -170,7 +174,7 @@ impl Display {
                 }
                 Cursor::Normal { row, column }
             }
-            View::Help { .. } | View::Fields { .. } | View::Colours { .. } => {
+            View::Inspection | View::Help { .. } | View::Fields { .. } | View::Colours { .. } => {
                 unreachable!("full-screen page")
             }
         }
@@ -225,6 +229,7 @@ struct Monitor<'a> {
     screen: Screen,
     display: Display,
     input: Input,
+    inspections: Inspections,
     file: ConfigFile,
     startup_message: Option<String>,
     redraw: bool,
@@ -249,6 +254,12 @@ impl<'a> Monitor<'a> {
             screen: caps.screen(options.width, invocation.system),
             display: Display::default(),
             input: Input::with_terminal(&options, caps),
+            inspections: Inspections::new(
+                options
+                    .saved
+                    .as_ref()
+                    .map(|config| config.trailing.as_slice()),
+            ),
             options,
             file,
             startup_message: None,
@@ -280,6 +291,25 @@ impl<'a> Monitor<'a> {
             view,
             View::Help { .. } | View::Message { .. } | View::Prompt { .. }
         );
+        if let Some((mut lines, mut cursor)) = self.inspections.render(self.screen) {
+            if let View::Prompt {
+                label,
+                text,
+                cursor: column,
+                overwrite,
+            } = view
+            {
+                let mut prompt = Line::new(Style::Prompt, label);
+                prompt.push(Style::Normal, text);
+                lines[3] = prompt;
+                cursor = if overwrite {
+                    Cursor::Visible { row: 3, column }
+                } else {
+                    Cursor::Normal { row: 3, column }
+                };
+            }
+            return self.renderer.render(stdout, self.screen, &lines, cursor);
+        }
         if let View::Help { lines } = view {
             let row = lines.len().saturating_sub(1);
             let column = lines.last().map_or(0, |line| line.as_bytes().len());
@@ -305,6 +335,9 @@ impl<'a> Monitor<'a> {
 
     fn feed(&mut self, bytes: &[u8], now: Instant) -> Action {
         let expired = self.input.expire(now);
+        if expired == Action::Refresh {
+            self.inspections.close();
+        }
         if let Action::Palette(editor, done) = expired {
             self.palette(editor, done);
         }
@@ -466,6 +499,51 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    fn inspect(&mut self) {
+        self.due = None;
+        self.redraw = true;
+        if !self.inspections.enabled() {
+            self.input.inspect_prompt(None);
+            return;
+        }
+        let pid = self.display.scroll[self.options.current()].first_pid;
+        if let Some(pid) = pid
+            && self.display.last.is_some()
+        {
+            self.input.inspect_prompt(Some(pid.as_raw()));
+        } else {
+            self.input.defer_message("No process selected".into());
+        }
+    }
+
+    fn select_inspection(&mut self, default: i32, line: &str) {
+        self.redraw = true;
+        let pid = if line.is_empty() {
+            Ok(default)
+        } else {
+            line.parse::<i32>()
+        };
+        let Ok(pid) = pid else {
+            self.input.defer_message("Unacceptable integer".into());
+            return;
+        };
+        if pid == 0 {
+            self.due = Some(Instant::now());
+            return;
+        }
+        let Some(command) =
+            self.display.last.as_ref().and_then(|last| {
+                last.inspection_command(&self.options, pid, self.invocation.charset)
+            })
+        else {
+            self.input
+                .defer_message(format!("unable to inspect, pid {pid} not found"));
+            return;
+        };
+        self.inspections.open(pid, command);
+        self.input.inspect();
+    }
+
     fn locate(&mut self, query: Option<String>) {
         let current = self.options.current();
         let search = &mut self.display.search;
@@ -568,6 +646,31 @@ impl<'a> Monitor<'a> {
         self.input.change_group(&self.options)
     }
 
+    fn refresh(&mut self, stdout: &mut impl Write) -> io::Result<()> {
+        self.inspections.close();
+        self.redraw = false;
+        if self.display.repaint_on_refresh {
+            self.paint(stdout)?;
+        }
+        if self.count != 0 {
+            self.due = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn inspection_key(&mut self, key: Key, stdout: &mut impl Write) -> io::Result<()> {
+        match self.inspections.key(key, self.screen) {
+            Response::Return => {
+                self.input.resume();
+                return self.refresh(stdout);
+            }
+            Response::Search => self.input.inspect_search(),
+            Response::Redraw => (),
+        }
+        self.redraw = true;
+        Ok(())
+    }
+
     fn action(&mut self, action: Action, stdout: &mut impl Write) -> io::Result<bool> {
         if !self.options.visible() && action.needs_visible_window() {
             let label = self.options.group_label();
@@ -644,6 +747,13 @@ impl<'a> Monitor<'a> {
                     self.options.secure,
                 ));
             }
+            Action::OpenInspection => self.inspect(),
+            Action::SelectInspection(pid, text) => self.select_inspection(pid, &text),
+            Action::Inspect(key) => self.inspection_key(key, stdout)?,
+            Action::FindInspection(query) => {
+                self.inspections.locate(Some(query));
+                self.redraw = true;
+            }
             Action::OpenLocate => {
                 self.input.open_locate();
                 self.due = None;
@@ -655,15 +765,7 @@ impl<'a> Monitor<'a> {
                 self.due = None;
                 self.paint(stdout)?;
             }
-            Action::Refresh => {
-                self.redraw = false;
-                if self.display.repaint_on_refresh {
-                    self.paint(stdout)?;
-                }
-                if self.count != 0 {
-                    self.due = Some(Instant::now());
-                }
-            }
+            Action::Refresh => self.refresh(stdout)?,
         }
         Ok(false)
     }
@@ -766,6 +868,7 @@ impl<'a> Monitor<'a> {
             .filter(|_| !busy)
             .into_iter()
             .chain(self.input.deadline())
+            .chain(self.inspections.deadline())
             .min()
             .map(|until| until.saturating_duration_since(Instant::now()))
             .and_then(|duration| Timespec::try_from(duration.min(Duration::from_hours(24))).ok())
@@ -786,7 +889,8 @@ impl<'a> Monitor<'a> {
             event
         };
         match event {
-            TerminalEvent::Quit => return Ok(true),
+            TerminalEvent::Interrupt if self.inspections.interrupt() => (),
+            TerminalEvent::Quit | TerminalEvent::Interrupt => return Ok(true),
             TerminalEvent::Suspend => guard.stop_unless_continued()?,
             TerminalEvent::Continue => {
                 guard.enter()?;
@@ -811,6 +915,10 @@ impl<'a> Monitor<'a> {
         loop {
             // Do not collect more frames while a pipe is full. Keep polling
             // input and signals, even during setup and the last frame of -n.
+            if self.inspections.poll() {
+                self.renderer.invalidate();
+                self.redraw = true;
+            }
             let pending = stdout.pending();
             if pending.is_none() {
                 if self.redraw {

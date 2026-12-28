@@ -287,6 +287,26 @@ fn check_variable(name: &str, value: &str) -> Result<(), ScenarioError> {
     Ok(())
 }
 
+impl ScenarioDocument {
+    fn validate_terminal(&self) -> Result<(), ScenarioError> {
+        if let Some(terminal) = &self.terminal {
+            if !self.environment.is_empty() || self.pidfile.is_some() {
+                return Err(ScenarioError::Terminal("the terminal environment is fixed"));
+            }
+            terminal
+                .validate(
+                    &self.command,
+                    &self.fixtures,
+                    &self.mask,
+                    self.toprc.is_some(),
+                )
+                .map_err(ScenarioError::Terminal)?;
+        }
+
+        Ok(())
+    }
+}
+
 impl TryFrom<ScenarioDocument> for Scenario {
     type Error = ScenarioError;
 
@@ -365,14 +385,7 @@ impl TryFrom<ScenarioDocument> for Scenario {
             }
         }
 
-        if let Some(terminal) = &document.terminal {
-            if !document.environment.is_empty() || document.pidfile.is_some() {
-                return Err(ScenarioError::Terminal("the terminal environment is fixed"));
-            }
-            terminal
-                .validate(&document.command, &document.fixtures, &document.mask)
-                .map_err(ScenarioError::Terminal)?;
-        }
+        document.validate_terminal()?;
 
         let checked = |text: &String| {
             let argument: Argument = text.parse()?;

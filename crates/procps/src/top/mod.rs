@@ -16,6 +16,7 @@ mod filters;
 mod frame;
 mod getopt;
 mod input;
+mod inspection;
 mod interactive;
 mod number;
 mod options;

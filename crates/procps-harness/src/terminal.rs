@@ -44,6 +44,14 @@ const LOCATE_PROMPT: &str = "Locate string ";
 // Neither byte is a top command, even if the prompt is interrupted.
 const LOCATE_QUERY: &str = "D.D";
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Inspection {
+    Enable,
+    Demo,
+    Entries,
+}
+
 /// Wait for the specified screen after each keystroke.
 /// A resize is [rows, columns] in the monitoring window.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -55,6 +63,7 @@ enum Step {
     Help(Checkpoint),
     Delay(Checkpoint),
     SecureRefusal(char),
+    Inspect(Inspection),
     Alternate(Checkpoint),
     NextWindow(Checkpoint),
     PreviousWindow(Checkpoint),
@@ -119,6 +128,18 @@ enum Checkpoint {
     Criterion(usize),
     #[display("filters")]
     Filters,
+    #[display("enable")]
+    Enable,
+    #[display("inspect")]
+    Inspect,
+    #[display("menu")]
+    Menu,
+    #[display("view")]
+    View,
+    #[display("search")]
+    Search,
+    #[display("match")]
+    Match,
     #[display("locate")]
     Locate,
     #[display("query")]
@@ -245,6 +266,21 @@ fn windows_ready(screen: &vt100::Screen, pids: &[&str], visible: u8) -> bool {
     lines.all(|(_, line)| line.trim().is_empty()) && monitor_cursor(screen, last)
 }
 
+fn columns_ready(screen: &vt100::Screen) -> bool {
+    let (rows, columns) = screen.size();
+    let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
+    let Some((_, header)) = lines.find(|(_, line)| line.starts_with("USER ")) else {
+        return false;
+    };
+    screen.hide_cursor()
+        && lines.next().is_some_and(|(task, line)| {
+            header
+                .find(" S ")
+                .is_some_and(|state| line.find(" S ") == Some(state))
+                && monitor_cursor(screen, task)
+        })
+}
+
 /// `show_msg` pads the text on both sides and hides the cursor at its end.
 /// Compare the message itself in the golden file.
 fn message_ready(screen: &vt100::Screen, text: &str) -> bool {
@@ -336,7 +372,7 @@ impl Checkpoint {
         match self {
             Self::Reordered => monitor_order(screen, pids, pids.len()).unwrap_or_default(),
             // Navigation often changes only the highlight, not the text.
-            Self::Fields => screen.contents_formatted_basic(),
+            Self::Fields | Self::Menu => screen.contents_formatted_basic(),
             Self::Colours => screen.contents(),
             _ => String::new(),
         }
@@ -368,7 +404,26 @@ impl Checkpoint {
             Self::Windows(count) => screen.hide_cursor() && windows_ready(screen, pids, count),
             Self::Group => input() == Some("Choose field group (1 - 4) "),
             Self::User => input() == Some("Which user (blank for all) "),
-            Self::Locate => input() == Some(LOCATE_PROMPT),
+            Self::Enable => input().is_some_and(|s| s.starts_with("to enable 'Y'")),
+            Self::Inspect => {
+                input().is_some_and(|s| s.starts_with("inspect at PID [default pid = "))
+            }
+            Self::Menu => {
+                screen.hide_cursor()
+                    && text.contains("Options:")
+                    && screen.contents_formatted_basic() != before
+            }
+            Self::View => {
+                screen.hide_cursor()
+                    && text.contains("Inspection View")
+                    && text.contains("bytes read")
+            }
+            Self::Match => {
+                screen.hide_cursor()
+                    && text.contains("Locating: D.D")
+                    && text.contains("bytes read")
+            }
+            Self::Locate | Self::Search => input() == Some(LOCATE_PROMPT),
             Self::Query => {
                 input().and_then(|line| line.strip_prefix(LOCATE_PROMPT)) == Some(LOCATE_QUERY)
             }
@@ -390,21 +445,7 @@ impl Checkpoint {
                         .split_once("[!]FLD?VAL ")
                         .is_some_and(|(_, value)| value.len() == length)
             }),
-            Self::Columns => {
-                let (rows, columns) = screen.size();
-                let mut lines = (0..rows.get()).zip(screen.rows(0, columns.get()));
-                let Some((_, header)) = lines.find(|(_, line)| line.starts_with("USER ")) else {
-                    return false;
-                };
-                prompt.is_none()
-                    && screen.hide_cursor()
-                    && lines.next().is_some_and(|(task, line)| {
-                        header
-                            .find(" S ")
-                            .is_some_and(|state| line.find(" S ") == Some(state))
-                            && monitor_cursor(screen, task)
-                    })
-            }
+            Self::Columns => prompt.is_none() && columns_ready(screen),
             Self::Fields => {
                 text.contains("Fields Management")
                     && text.contains("* PID")
@@ -442,7 +483,7 @@ impl Checkpoint {
 enum Script {
     Monitor(usize),
     SecureRefusal,
-    SecureHelp,
+    SecureInteractive,
 }
 
 fn validate_command(command: &[String], fixtures: &[FixtureSpec]) -> Result<Script, &'static str> {
@@ -468,7 +509,7 @@ fn validate_command(command: &[String], fixtures: &[FixtureSpec]) -> Result<Scri
         return Ok(Script::SecureRefusal);
     }
     if options == ["-1", "-c", "-s"] {
-        return Ok(Script::SecureHelp);
+        return Ok(Script::SecureInteractive);
     }
     let mut summary_toggles = 0;
     let mut options = options.iter().map(String::as_str);
@@ -498,11 +539,40 @@ impl Terminal {
         Ok((rows, columns))
     }
 
+    // Never send Y with a scenario-supplied command or file path.
+    pub(crate) fn inspection_rc(&self) -> Option<String> {
+        use std::fmt::Write as _;
+
+        let Step::Inspect(kind @ (Inspection::Demo | Inspection::Entries)) = self.steps.first()?
+        else {
+            return None;
+        };
+        let mut rc =
+            "top\nId:o, Mode_altscr=0, Mode_irixps=1, Delay_time=1.500, Curwin=0\n".to_owned();
+        for group in ["Def", "Job", "Mem", "Usr"] {
+            write!(rc, "{group}\tfieldscur= 75 103").expect("write fields");
+            for field in (76..=272).step_by(2).filter(|&field| field != 102) {
+                write!(rc, " {field}").expect("write field");
+            }
+            rc.push_str("\n\twinflags=163254, sortindx=0, maxtasks=0, graph_cpus=2, graph_mems=2, double_up=1, combine_cpus=0\n\tsummclr=1, msgsclr=1, headclr=3, taskclr=-1, task_xy=1, core_types=0, cores_vs_cpus=0, swap_off=0\n");
+        }
+        rc.push_str(
+            "Fixed_widest=0, Summ_mscale=2, Task_mscale=1, Zero_suppress=0, Tics_scaled=0\n",
+        );
+        if *kind == Inspection::Entries {
+            rc.push_str(
+                "\npipe\tSample\tprintf 'sample %d\\nD.D\\nend\\n'\nfile\tEmpty\t/dev/null\n",
+            );
+        }
+        Some(rc)
+    }
+
     pub(crate) fn validate(
         &self,
         command: &[String],
         fixtures: &[FixtureSpec],
         mask: &Mask,
+        has_config: bool,
     ) -> Result<(), &'static str> {
         let script = validate_command(command, fixtures)?;
         if mask.top_summary == TopSummary::Collapsed {
@@ -518,7 +588,38 @@ impl Terminal {
                 [Step::SecureRefusal('k' | 'r' | 'd' | 's' | '\x12')] => Ok(()),
                 _ => Err("expected a single secure refusal key: k, r, d, s or Ctrl-R"),
             },
-            Script::SecureHelp => match self.steps.as_slice() {
+            Script::SecureInteractive if matches!(self.steps.first(), Some(Step::Inspect(_))) => {
+                use Checkpoint::{Exit, Match, Menu, Monitor, Search, View};
+                use Step::{Enter, Inspect, Locate, Query, Quit, Right};
+                if has_config || size.1.get() < 80 {
+                    return Err("inspection requires a private configuration and 80 columns");
+                }
+                match self.steps.as_slice() {
+                    [Inspect(Inspection::Enable), Enter(Monitor), Quit(Exit)]
+                    | [
+                        Inspect(Inspection::Demo),
+                        Enter(Menu),
+                        Enter(View),
+                        Quit(Monitor),
+                        Quit(Exit),
+                    ] => Ok(()),
+                    [
+                        Inspect(Inspection::Entries),
+                        Enter(Menu),
+                        Enter(View),
+                        Locate(Search),
+                        Query(value),
+                        Enter(Match),
+                        Enter(Menu),
+                        Right(Menu),
+                        Enter(View),
+                        Quit(Monitor),
+                        Quit(Exit),
+                    ] if value == LOCATE_QUERY => Ok(()),
+                    _ => Err("expected a fixed inspection script"),
+                }
+            }
+            Script::SecureInteractive => match self.steps.as_slice() {
                 [
                     Step::Help(Checkpoint::Help),
                     Step::Quit(Checkpoint::Monitor),
@@ -702,6 +803,8 @@ impl Pty {
             Step::Enter(next) => (b"\r", next),
             Step::Quit(next) => (b"q", next),
             Step::Help(next) => (b"h", next),
+            Step::Inspect(Inspection::Enable) => (b"Y", Checkpoint::Enable),
+            Step::Inspect(_) => (b"Y", Checkpoint::Inspect),
             Step::Delay(next) => (b"d", next),
             Step::SecureRefusal(key) => (
                 &[u8::try_from(key).expect("validated secure refusal key")],

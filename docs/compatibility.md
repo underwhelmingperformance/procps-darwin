@@ -232,9 +232,39 @@ secure mode the monitor reports an unknown command.
 
 Locate matches literal text in the formatted columns. Each window retains its
 own search. Column filters apply during the search, but a user or idle filter
-can hide a matching row. Inspection (`Y`) is unavailable. Importing a
-configuration does not authorise reading files or running commands from its
-inspection records.
+can hide a matching row.
+
+### `top` inspections
+
+**Review inspection entries before using `Y`.** As in procps-ng, secure mode
+does not restrict inspection. Selecting a pipe entry with Enter runs its command
+through `/bin/sh -c` with the privileges of the invoking user. If you run the
+monitor as root, the command runs as root too. The helper does not open
+inspection files or run commands. Loading, saving and opening the menu do not
+execute entries.
+
+With no configuration file, `Y` explains how to save and restart. A saved
+configuration with no valid entries offers the three Linux demos. To add
+entries, append one per line after the window settings and filters. Separate the
+type, label and path or command with tabs. For example, these shell commands
+print two entries with the required tabs. The first displays the PID and the
+second opens an empty file:
+
+```sh
+printf '%s\t%s\t%s\n' pipe Sample 'printf "sample %d\n"'
+printf '%s\t%s\t%s\n' file Empty /dev/null
+```
+
+The PID must occur in the sample. In thread mode use the owner's PID, not a
+Darwin thread ID. The menu does not reserve that PID. A process can exit and its
+PID can be reused before the command runs. The monitor replaces `%d` with the
+PID and `%%` with a literal percent sign. Other conversions fail.
+
+The viewer shows standard output. The shell has no input from the terminal.
+Ctrl-C interrupts the pipeline. Use commands that finish and produce a finite
+amount of data: the viewer reads the whole result into memory. A Linux path such
+as `/proc/%d/status` usually fails on Darwin. The monitor reports the file error
+without substituting a Darwin data source.
 
 ### `top` process actions
 
@@ -264,9 +294,9 @@ takes precedence over a personal delay.
 Import Linux versions `a` and `f` through `o`. Both modes honour the saved
 display mode, current group and visibility of each task window. Both apply saved
 column filters to visible cells. A hidden field or a column outside the current
-view does not restrict the rows. Malformed filter blocks and inspection records
-are preserved without applying filters from those blocks or running commands.
-Automatic widening (`Fixed_widest=-1`) uses the initial widths.
+view does not restrict the rows. The monitor preserves malformed filter blocks
+without applying them. `-A` resets display settings but preserves inspection
+entries. Automatic widening (`Fixed_widest=-1`) uses the initial widths.
 
 `W` replaces the personal file with a private file in the same directory. It
 does not prompt or create a backup. Files are limited to 1 MiB. A failed save
@@ -301,9 +331,9 @@ additions.
 
 The scenarios do not cover every Linux command or data source. In particular:
 
-- The interactive command list in [the manual][manual] excludes inspection,
-  autogroup changes and the specialised help page. The field editor includes the
-  seven extra fields. Automatic widening uses only the initial widths.
+- The interactive command list in [the manual][manual] excludes autogroup
+  changes and the specialised help page. The field editor includes the seven
+  extra fields. Automatic widening uses only the initial widths.
 - Linux `top` cannot read a Darwin save. Use separate personal files.
 - Process actions require a sampled process identity. Thread mode disables them.
   The final identity check cannot prevent PID reuse during dispatch.
